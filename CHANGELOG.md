@@ -7,6 +7,22 @@
 再由 matrix 并行构建并上传（Windows：NSIS `.exe` + MSI `.msi`；macOS：Apple Silicon 与 Intel 各一份 `.dmg`），
 **本文件里对应版本的段落会被自动提取为 Release 说明**，README 顶部的版本号与平台对照表也会同步刷新。
 
+## [Unreleased] - 2026-12-05
+
+### 安全与可靠性加固（阶段 1–6 审计修复）
+
+- **提权与安全边界**：netopt 提权解释器按受信 SID 校验、`sanitize_home` 阻止 HOME 注入、内嵌脚本 SHA-256 完整性校验；Windows 提权载荷独占读消除 TOCTOU；Windows 命名互斥体加受限安全描述符；macOS helper socket 改为并发受限 + 任务白名单 + 超时 + 1MiB 上限；helper 安装改为完整性校验 + fsync + 原子替换 + 失败回滚。
+- **事务与回滚**：新增统一事务模型（七态 + 四结局）与逐操作审计记录；DNS/代理部分成功后按逆序回滚并逐项回读；代理关闭/还原改为完整回读比对，回读失败不再报成功；快照读取失败即中止、不降级为空快照。
+- **平台适配**：Windows DNS 读取区分 DHCP/静态/未知，读取失败不再误判；Windows Hosts 原子替换优先 `ReplaceFileW` 并保留 ACL；macOS 默认网络服务按真实默认路由识别；统一错误模型 `SysErrorKind`。
+- **订阅与网络优化**：敏感域名增改删强制人工确认；订阅客户端复用连接池、限 8MB、单次重试；netopt 自动回滚不再把空回滚视为成功、快照加校验和与排他原子写；DNS 探测校验事务 ID/来源/rcode 并限并发；系统命令按可信绝对路径解析。
+- **前端交互**：同一标签页后台刷新改为增量更新，保留输入焦点与草稿；大列表分页渲染；关键按钮防重复提交；新增 XSS 转义回归。
+- **发布流程**：CI 权限最小化（默认只读，构建与发布分离）；第三方 Action 固定 commit SHA；流水线补齐 cargo test/clippy、前端单测/UI、Python 测试；发布附 CycloneDX SBOM、依赖清单、构建环境与 SHA256 校验文件。
+- **已知遗留**：3 项低危（strict_verify 死字段、少量静默吞错、快照可用性回退）与 macOS 实机/签名公证待完成，详见 `docs/audit/KNOWN_ISSUES.md`。
+
+### 测试
+
+- Rust 测试 119 → 144（+25）；Python 27 → 32（+5）；UI 回归 14 → 19（+5）。
+
 ## [0.0.7] - 2026-11-21
 
 ### 修复（macOS 系统代理：本次重点）

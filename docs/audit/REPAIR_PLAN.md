@@ -231,4 +231,4 @@
 | 4 订阅与网络优化 | ✅ 完成 | 577d832 | PHASE4_SUBSCRIPTION_REPORT.md |
 | 5 前端状态与交互 | ✅ 完成 | 见 git log（阶段5） | PHASE5_FRONTEND_REPORT.md；npm check/test/test:ui 全绿（19 UI 用例） |
 | 6 依赖与发布安全 | ✅ 完成 | 见 git log（阶段6） | PHASE6_RELEASE_SECURITY_REPORT.md；release.yml 权限最小化+构建发布分离+SHA 固定+SBOM/SHA256；macOS 正式签名未配置（ad-hoc），未创建真实 Release |
-| 7 全量回归与交付 | ⏳ 待开始 | — | — |
+| 7 全量回归与交付 | ✅ 完成 | 见 git log（阶段7） | FINAL_AUDIT / TEST_REPORT / SECURITY_REPORT / KNOWN_ISSUES / RELEASE_CHECKLIST / CHANGELOG；自动化全绿，macOS 与真实系统写入 NOT RUN |
