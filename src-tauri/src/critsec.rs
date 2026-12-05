@@ -17,10 +17,11 @@ use crate::os::winapi::*;
 #[cfg(target_os = "windows")]
 const IPC_MUTEX: &str = r"Local\SuNet.HostsDns.CriticalSection";
 
-/// macOS 的跨进程锁文件。放在 `/tmp` 而不是 `~/Library/...`：
-/// 提权 helper 的 HOME 是 `/var/root`，两边路径不同就变成"各锁各的"，等于没锁。
+/// macOS 的跨进程锁文件。放在 root 控制的 `/var/run` 而不是公共 `/tmp`：
+/// 普通用户无法在其中预置文件/符号链接；提权 helper 首次以 root 创建后设为 0666，
+/// 主进程（普通用户）即可打开同一文件，两边共享同一把 flock。
 #[cfg(target_os = "macos")]
-const LOCK_PATH: &std::ffi::CStr = c"/tmp/sunet-critsec.lock";
+const LOCK_PATH: &std::ffi::CStr = c"/var/run/sunet-critsec.lock";
 
 // ---------------------------------------------------------------------------
 // Windows：命名互斥体
@@ -133,8 +134,8 @@ pub fn with_critical_section<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
         let _busy = BusyGuard;
         return f();
     }
-    // chmod 前必须确认刚打开的是普通锁文件，且属主是本用户或 root。
-    // /tmp 路径可被预置；O_NOFOLLOW 挡链接，fstat 挡打开后的类型/属主检查。
+    // 打开后基于同一 fd 校验：普通文件、单硬链接、属主可信。用 fstat 而非 stat，
+    // 防止 open 与 stat 之间被替换；O_NOFOLLOW 已在 open 时拒绝符号链接。
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
     if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
         unsafe { libc::close(fd) };
@@ -144,18 +145,37 @@ pub fn with_critical_section<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
         )));
     }
     let stat = unsafe { stat.assume_init() };
-    if stat.st_mode & libc::S_IFMT != libc::S_IFREG
-        || stat.st_nlink != 1
-        || (stat.st_uid != 0 && stat.st_uid != unsafe { libc::geteuid() })
-    {
+    let euid = unsafe { libc::geteuid() };
+    if stat.st_mode & libc::S_IFMT != libc::S_IFREG || stat.st_nlink != 1 {
         unsafe { libc::close(fd) };
         return Err(AppError::internal(
-            "临界区锁文件类型或属主不可信，已拒绝使用",
+            "临界区锁文件类型不可信（非普通文件或多硬链接），已拒绝使用",
         ));
     }
-    // 权限修正：helper 以 root 建的文件得让用户进程也能打开（反之亦然）
-    unsafe {
-        libc::fchmod(fd, 0o666 as libc::mode_t);
+    if stat.st_uid != 0 && stat.st_uid != euid {
+        unsafe { libc::close(fd) };
+        return Err(AppError::internal("临界区锁文件属主不可信，已拒绝使用"));
+    }
+    let mode = stat.st_mode & 0o777;
+    if euid == 0 {
+        // 唯一允许修改既有文件权限的路径：仅 root（helper）把锁文件放宽到 0666，
+        // 让普通用户进程也能打开；只补足读写位，绝不因错误状态无条件重复 chmod。
+        if mode & 0o666 != 0o666 {
+            if unsafe { libc::fchmod(fd, 0o666 as libc::mode_t) } != 0 {
+                unsafe { libc::close(fd) };
+                return Err(AppError::internal(format!(
+                    "修正临界区锁文件权限失败：{}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+        }
+    } else if stat.st_uid != 0 || mode & 0o666 != 0o666 {
+        // 非 root 进程：锁文件必须由 root 创建且对其它位可读写，否则不参与跨进程锁，
+        // 直接拒绝而不是悄悄退化成进程内锁（那等于放弃跨进程互斥保护）。
+        unsafe { libc::close(fd) };
+        return Err(AppError::internal(
+            "临界区锁文件权限不足或属主非 root（需提权 helper 先初始化），已拒绝使用",
+        ));
     }
 
     let started = std::time::Instant::now();

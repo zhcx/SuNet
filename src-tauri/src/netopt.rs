@@ -51,6 +51,137 @@ const SCRIPTS: &[(&str, &str)] = &[
     ),
 ];
 
+/// 内嵌模块的 SHA-256 清单。脚本在编译期以 `include_str!` 内嵌、运行时只在内存中
+/// 加载，正常路径下不存在磁盘脚本可被替换的问题；这里再加一道**内容完整性**校验，
+/// 覆盖**全部 5 个模块**（不允许只验入口 `netopt.py` 而放过 backend_*），
+/// 一旦二进制被篡改或源码与清单不一致即拒绝运行。
+const SCRIPT_MANIFEST: &[(&str, &str)] = &[
+    (
+        "netopt.py",
+        "4a4ccf189cbda5959c393ab541878ca5bf3e466cb3aa330a16f7b8e8cf83a2e7",
+    ),
+    (
+        "netopt_core.py",
+        "3aa0944fe3878db2bf5cca65677f104e6afe77b71b3a1b4fe8307dc2b57c4f55",
+    ),
+    (
+        "backend_macos.py",
+        "0d5ea1d833cf13f2f68b4d7348ef81b47db5538c5efe594601b2505a2f71fe82",
+    ),
+    (
+        "backend_linux.py",
+        "47e641da3f3666b636dba5f16e5c9bb1fa011b99b6179374b4ad9c25ee3cb85a",
+    ),
+    (
+        "backend_windows.py",
+        "595b75aec42131f28fb97ca1d373d0d6d565d73ece160d766aa7024dc53eef80",
+    ),
+];
+
+/// 校验全部内嵌模块与清单一致（审计项：全模块可信性验证）。
+pub fn ensure_scripts() -> Result<()> {
+    for (name, _expected) in SCRIPT_MANIFEST {
+        let Some((_, source)) = SCRIPTS.iter().find(|(n, _)| n == name) else {
+            return Err(AppError::coded(crate::error::E7001)
+                .with_detail(format!("内嵌 netopt 模块缺失：{name}")));
+        };
+        if !validate_script(name, source) {
+            return Err(AppError::coded(crate::error::E7001)
+                .with_detail(format!("内嵌 netopt 模块完整性校验失败：{name}")));
+        }
+    }
+    Ok(())
+}
+
+/// 单个模块的完整性校验（名称 + 内容哈希）
+fn validate_script(name: &str, source: &str) -> bool {
+    match SCRIPT_MANIFEST.iter().find(|(n, _)| *n == name) {
+        Some((_, expected)) => &sha256_hex(source.as_bytes()) == expected,
+        None => false,
+    }
+}
+
+/// 手写 SHA-256：零依赖实现，避免为一个哈希改动 Cargo.lock、扩大供应链面。
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut msg = data.to_vec();
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = String::with_capacity(64);
+    for x in h {
+        out.push_str(&format!("{x:08x}"));
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // 解释器定位
 // ---------------------------------------------------------------------------
@@ -187,6 +318,13 @@ fn elevated_python_candidates() -> Vec<String> {
     vec!["/usr/bin/python3".into()]
 }
 
+#[cfg(target_os = "windows")]
+const TRUSTED_PYTHON_SIDS: &[&str] = &[
+    "S-1-5-18",                                                       // NT AUTHORITY\SYSTEM
+    "S-1-5-32-544",                                                   // BUILTIN\Administrators
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", // TrustedInstaller
+];
+
 fn is_trusted_elevated_python(bin: &str) -> bool {
     // 候选路径本身也必须是普通文件；macOS 上不接受任何符号链接，
     // 即使它当前指向 root 文件（链接可在后续被替换成用户可写目标）。
@@ -209,7 +347,18 @@ fn is_trusted_elevated_python(bin: &str) -> bool {
         let Ok(meta) = path.metadata() else {
             return false;
         };
-        meta.file_attributes() & 0x400 == 0
+        // 属性带重解析点（符号链接/挂载点）一律拒绝
+        if meta.file_attributes() & 0x400 != 0 {
+            return false;
+        }
+        // 仅信任系统级主体拥有的解释器：用户可写目录里的「python.exe」即使
+        // 名字正常也拒绝（审计项：Windows 提权解释器信任链缺属主校验）
+        match crate::os::fs_security::file_owner_sid(&path) {
+            Some(sid) => TRUSTED_PYTHON_SIDS
+                .iter()
+                .any(|trusted| sid.eq_ignore_ascii_case(trusted)),
+            None => false,
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -271,6 +420,60 @@ module, source = modules["netopt.py"]
 exec(compile(source, module.__file__, "exec"),
      {"__name__": "__main__", "__file__": module.__file__})
 "#;
+
+/// 校验提权载荷里的 home：必须是绝对目录、非符号链接、属主与运行身份一致。
+/// Windows 上提权 worker 与用户同身份，USERPROFILE 由系统给出，只接受一致值；
+/// macOS 上 helper 是 root，HOME 必须是用户家目录且不能是 root 拥有，
+/// 否则拒绝（审计项：netopt home 注入，防止把 root 的 HOME/快照目录写穿到别处）。
+fn sanitize_home(home: Option<String>) -> Result<Option<String>> {
+    let Some(raw) = home else {
+        return Ok(None);
+    };
+    let path = Path::new(&raw);
+    if !path.is_absolute() {
+        return Err(AppError::coded(crate::error::E1004).with_detail("home 必须是绝对路径"));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(AppError::coded(crate::error::E1004).with_detail("home 不能是符号链接"));
+        }
+    }
+    let canon = path.canonicalize().map_err(|e| {
+        AppError::coded(crate::error::E1004).with_detail(format!("home 无法解析：{e}"))
+    })?;
+    if !canon.is_dir() {
+        return Err(AppError::coded(crate::error::E1004).with_detail("home 不是目录"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // 两边都先 canonicalize 再比较：Windows 的 canonicalize 会加 `\\?\` 前缀，
+        // 直接与 USERPROFILE 原文比对会误判。
+        let real = std::env::var("USERPROFILE").unwrap_or_default();
+        let real_canon = std::fs::canonicalize(&real).ok();
+        if real_canon.as_deref() != Some(canon.as_path()) {
+            return Err(AppError::coded(crate::error::E1004)
+                .with_detail("home 与当前用户目录不一致，已拒绝"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(meta) = std::fs::metadata(&canon) else {
+            return Err(AppError::coded(crate::error::E1004).with_detail("home 元数据读取失败"));
+        };
+        if meta.uid() == 0 {
+            return Err(
+                AppError::coded(crate::error::E1004).with_detail("home 不能是 root 拥有的目录")
+            );
+        }
+        if !canon.to_string_lossy().starts_with("/Users/") {
+            return Err(
+                AppError::coded(crate::error::E1004).with_detail("home 不在 /Users 下，已拒绝")
+            );
+        }
+    }
+    Ok(Some(raw))
+}
 
 /// 一次 netopt 调用的完整参数。脚本永远来自 `SCRIPTS`，不保存可执行路径。
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -341,7 +544,8 @@ impl Invocation {
         } else {
             TrustMode::Audit
         };
-        Self::with_mode(request.only, mode, request.plan_fingerprint, request.home)
+        let home = sanitize_home(request.home)?;
+        Self::with_mode(request.only, mode, request.plan_fingerprint, home)
     }
 
     fn command(&self) -> std::process::Command {
@@ -357,6 +561,8 @@ impl Invocation {
     }
 
     fn bundle(&self, sub: &str, commit: bool, to: Option<&str>) -> Result<Vec<u8>> {
+        // 执行前先校验全部内嵌模块完整性（覆盖 5 个模块，不只入口脚本）
+        ensure_scripts()?;
         let mut args = vec!["--json".to_string(), sub.to_string()];
         if let Some(only) = self.only.as_deref() {
             args.push("--only".to_string());
@@ -993,5 +1199,61 @@ mod tests {
         let v = View::unavailable("未找到 Python 3");
         assert!(!v.available);
         assert_eq!(v.error.as_deref(), Some("未找到 Python 3"));
+    }
+
+    #[test]
+    fn sha256_matches_known_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn embedded_manifest_covers_all_modules_and_matches_sources() {
+        // 清单必须覆盖全部 5 个内嵌模块，且每个哈希与源一致
+        assert_eq!(SCRIPT_MANIFEST.len(), SCRIPTS.len());
+        for (name, expected) in SCRIPT_MANIFEST {
+            let (_, source) = SCRIPTS
+                .iter()
+                .find(|(n, _)| n == name)
+                .unwrap_or_else(|| panic!("清单模块 {name} 不在 SCRIPTS"));
+            assert_eq!(
+                &sha256_hex(source.as_bytes()),
+                expected,
+                "模块 {name} 的内容与清单哈希不一致"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_script_detects_tampering() {
+        let (_, source) = SCRIPTS.iter().find(|(n, _)| *n == "netopt.py").unwrap();
+        assert!(validate_script("netopt.py", source));
+        assert!(!validate_script("netopt.py", "tampered"));
+        assert!(!validate_script("unknown.py", ""));
+    }
+
+    #[test]
+    fn ensure_scripts_passes_for_embedded_sources() {
+        assert!(ensure_scripts().is_ok());
+    }
+
+    #[test]
+    fn sanitize_home_rejects_relative_and_foreign_paths() {
+        assert!(sanitize_home(Some("relative/path".into())).is_err());
+        assert!(sanitize_home(None).unwrap().is_none());
+        #[cfg(target_os = "windows")]
+        {
+            let real = std::env::var("USERPROFILE").unwrap_or_default();
+            if !real.is_empty() {
+                assert!(sanitize_home(Some(real)).is_ok());
+            }
+            assert!(sanitize_home(Some("C:\\Windows\\System32".into())).is_err());
+        }
     }
 }

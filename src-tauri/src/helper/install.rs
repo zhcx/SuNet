@@ -6,11 +6,15 @@
 //! 安装动作（对齐 Apple 的 PrivilegedHelperTools 惯例）：
 //!   1. 把当前可执行文件拷到 `/Library/PrivilegedHelperTools/com.sunet.helper`（root:wheel 0755）
 //!   2. 写 `/Library/LaunchDaemons/com.sunet.helper.plist`（root:wheel 0644）
-//!   3. `launchctl bootout`（清理旧实例）→ `launchctl bootstrap system <plist>`
-//!   4. 等 socket 出现，确认真的起来了
+//!   3. 初始化跨进程锁文件 `/var/run/sunet-critsec.lock`（root:wheel 0666）
+//!   4. `launchctl bootout`（清理旧实例）→ `launchctl bootstrap system <plist>`
+//!   5. `launchctl print` 确认服务状态，等 socket 出现
+//!
+//! 任何一步失败都回滚到安装前的旧版本（`.old` 备份），不会留下半装状态。
 
 use crate::error::{AppError, Result};
 use crate::os::macos::net;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
@@ -25,23 +29,23 @@ pub fn plist_xml() -> String {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>Label</key>
-	<string>{label}</string>
-	<key>ProgramArguments</key>
-	<array>
-		<string>{bin}</string>
-		<string>--helper-daemon</string>
-	</array>
-	<key>RunAtLoad</key>
-	<true/>
-	<key>KeepAlive</key>
-	<true/>
-	<key>ProcessType</key>
-	<string>Background</string>
-	<key>StandardOutPath</key>
-	<string>{log}</string>
-	<key>StandardErrorPath</key>
-	<string>{log}</string>
+\t<key>Label</key>
+\t<string>{label}</string>
+\t<key>ProgramArguments</key>
+\t<array>
+\t\t<string>{bin}</string>
+\t\t<string>--helper-daemon</string>
+\t</array>
+\t<key>RunAtLoad</key>
+\t<true/>
+\t<key>KeepAlive</key>
+\t<true/>
+\t<key>ProcessType</key>
+\t<string>Background</string>
+\t<key>StandardOutPath</key>
+\t<string>{log}</string>
+\t<key>StandardErrorPath</key>
+\t<string>{log}</string>
 </dict>
 </plist>
 "#
@@ -69,15 +73,24 @@ pub fn install() -> Result<String> {
             .map_err(|e| AppError::internal(format!("创建 {} 失败：{e}", dir.display())))?;
         set_owner_mode(dir, 0o755)?;
     }
-    // 原子安装：先写到同目录临时文件并设好属主/权限，再 rename 覆盖，
-    // 避免旧 helper 在拷贝中途被读到半截（审计项 3 加固）。
+
+    // 先在临时文件里准备好新二进制：拷贝 → 内容完整性校验 → fsync → 设属主/权限。
     let tmp_bin = bin.with_extension("new");
     let _ = std::fs::remove_file(&tmp_bin);
     std::fs::copy(&src, &tmp_bin)
         .map_err(|e| AppError::internal(format!("拷贝 helper 到临时文件失败：{e}")))?;
+    let src_bytes = std::fs::read(&src)
+        .map_err(|e| AppError::internal(format!("读取源可执行文件失败：{e}")))?;
+    let tmp_bytes = std::fs::read(&tmp_bin)
+        .map_err(|e| AppError::internal(format!("读取临时 helper 失败：{e}")))?;
+    if src_bytes != tmp_bytes {
+        let _ = std::fs::remove_file(&tmp_bin);
+        return Err(AppError::internal(
+            "helper 拷贝完整性校验失败（内容不一致）",
+        ));
+    }
+    fsync_file(&tmp_bin)?;
     set_owner_mode(&tmp_bin, 0o755)?;
-    std::fs::rename(&tmp_bin, bin)
-        .map_err(|e| AppError::internal(format!("原子替换 helper 失败：{e}")))?;
 
     let plist = Path::new(crate::helper::PLIST_PATH);
     if let Some(dir) = plist.parent() {
@@ -85,11 +98,52 @@ pub fn install() -> Result<String> {
     }
     let tmp_plist = plist.with_extension("plist.new");
     let _ = std::fs::remove_file(&tmp_plist);
-    std::fs::write(&tmp_plist, plist_xml().as_bytes())
-        .map_err(|e| AppError::internal(format!("写临时 plist 失败：{e}")))?;
+    {
+        let mut f = std::fs::File::create(&tmp_plist)
+            .map_err(|e| AppError::internal(format!("写临时 plist 失败：{e}")))?;
+        f.write_all(plist_xml().as_bytes())
+            .map_err(|e| AppError::internal(format!("写临时 plist 失败：{e}")))?;
+        f.sync_all()
+            .map_err(|e| AppError::internal(format!("同步临时 plist 失败：{e}")))?;
+    }
     set_owner_mode(&tmp_plist, 0o644)?;
-    std::fs::rename(&tmp_plist, plist)
-        .map_err(|e| AppError::internal(format!("原子替换 plist 失败：{e}")))?;
+
+    // 准备回滚：把旧版本挪到 .old 备份，失败时可原样恢复。
+    let old_bin = bin.with_extension("old");
+    let old_plist = plist.with_extension("plist.old");
+    let had_bin = bin.exists();
+    let had_plist = plist.exists();
+    if had_bin {
+        let _ = std::fs::remove_file(&old_bin);
+        std::fs::rename(bin, &old_bin)
+            .map_err(|e| AppError::internal(format!("备份旧 helper 失败：{e}")))?;
+    }
+    if had_plist {
+        let _ = std::fs::remove_file(&old_plist);
+        std::fs::rename(plist, &old_plist)
+            .map_err(|e| AppError::internal(format!("备份旧 plist 失败：{e}")))?;
+    }
+
+    // 落位（原子 rename）
+    let place = (|| -> Result<()> {
+        std::fs::rename(&tmp_bin, bin)
+            .map_err(|e| AppError::internal(format!("原子替换 helper 失败：{e}")))?;
+        std::fs::rename(&tmp_plist, plist)
+            .map_err(|e| AppError::internal(format!("原子替换 plist 失败：{e}")))?;
+        Ok(())
+    })();
+    if let Err(e) = place {
+        restore(&old_bin, &old_plist, bin, plist, had_bin, had_plist);
+        let _ = std::fs::remove_file(&tmp_bin);
+        let _ = std::fs::remove_file(&tmp_plist);
+        return Err(e);
+    }
+
+    // 初始化跨进程锁文件（root 控制目录，0666，普通用户进程才能打开）
+    if let Err(e) = ensure_critsec_lock() {
+        restore(&old_bin, &old_plist, bin, plist, had_bin, had_plist);
+        return Err(e);
+    }
 
     // 清理旧实例：bootout 目标可能不存在，失败忽略
     let _ = net::try_run(
@@ -122,12 +176,44 @@ pub fn install() -> Result<String> {
         } else {
             err.trim().to_string()
         };
+        restore(&old_bin, &old_plist, bin, plist, had_bin, had_plist);
         return Err(AppError::internal(format!(
             "launchctl bootstrap 失败：{detail}"
         )));
     }
 
-    // 等 socket 出现（最多 5 秒）
+    // 状态检查：bootstrap 成功不代表服务真的在跑，用 `launchctl print` 复核。
+    match net::try_run(
+        net::LAUNCHCTL,
+        &[
+            "print".to_string(),
+            format!("system/{}", crate::helper::LABEL),
+        ],
+    ) {
+        Ok((true, _, _)) => {}
+        Ok((false, _, perr)) => {
+            let _ = net::try_run(
+                net::LAUNCHCTL,
+                &[
+                    "bootout".to_string(),
+                    format!("system/{}", crate::helper::LABEL),
+                ],
+            );
+            restore(&old_bin, &old_plist, bin, plist, had_bin, had_plist);
+            return Err(AppError::internal(format!(
+                "launchctl print 显示 helper 未运行：{}",
+                perr.trim()
+            )));
+        }
+        Err(e) => {
+            restore(&old_bin, &old_plist, bin, plist, had_bin, had_plist);
+            return Err(e);
+        }
+    }
+
+    // 成功：清理备份，等 socket 出现（最多 5 秒）
+    let _ = std::fs::remove_file(&old_bin);
+    let _ = std::fs::remove_file(&old_plist);
     for _ in 0..50 {
         if crate::helper::available() {
             return Ok("常驻 helper 已安装并运行，之后切换方案不再需要管理员授权".to_string());
@@ -195,13 +281,73 @@ pub fn status() -> String {
     )
 }
 
+/// 恢复旧版本（失败路径统一调用）
+fn restore(
+    old_bin: &Path,
+    old_plist: &Path,
+    bin: &Path,
+    plist: &Path,
+    had_bin: bool,
+    had_plist: bool,
+) {
+    let _ = std::fs::remove_file(bin);
+    let _ = std::fs::remove_file(plist);
+    if had_bin {
+        let _ = std::fs::rename(old_bin, bin);
+    }
+    if had_plist {
+        let _ = std::fs::rename(old_plist, plist);
+    }
+}
+
+/// 初始化跨进程锁文件：位于 root 控制的 /var/run，root:wheel 0666，
+/// 供普通用户进程与 root helper 打开同一把 flock。
+fn ensure_critsec_lock() -> Result<()> {
+    let path = "/var/run/sunet-critsec.lock";
+    let c = std::ffi::CString::new(path).map_err(|_| AppError::internal("锁路径含非法字符"))?;
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            0o666 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(AppError::internal(format!(
+            "创建跨进程锁文件失败：{}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let rc = unsafe { libc::fchmod(fd, 0o666 as libc::mode_t) };
+    unsafe { libc::close(fd) };
+    if rc != 0 {
+        return Err(AppError::internal(format!(
+            "设置跨进程锁文件权限失败：{}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
+fn fsync_file(path: &Path) -> Result<()> {
+    let f = std::fs::File::open(path)
+        .map_err(|e| AppError::internal(format!("打开 {} 失败：{e}", path.display())))?;
+    f.sync_all()
+        .map_err(|e| AppError::internal(format!("fsync {} 失败：{e}", path.display())))
+}
+
 fn set_owner_mode(path: &Path, mode: u32) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes())
         .map_err(|_| AppError::internal("路径含非法字符"))?;
+    // 权限/属主设置失败必须返回错误（审计项：安装失败要能中止并回滚，不能只 warn）
     let rc = unsafe { libc::chown(c.as_ptr(), 0, 0) }; // root:wheel（wheel gid = 0）
     if rc != 0 {
-        log::warn!(target: "helper", "chown({}) 失败", path.display());
+        return Err(AppError::internal(format!(
+            "chown({}, root:wheel) 失败：{}",
+            path.display(),
+            std::io::Error::last_os_error()
+        )));
     }
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|e| {
         AppError::internal(format!("chmod({}, {mode:o}) 失败：{e}", path.display()))

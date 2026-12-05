@@ -215,15 +215,20 @@ mod imp {
     /// 任务本身的失败通过 `TaskOutput::ok = false` 正常返回。
     pub fn run(task: &str, payload: serde_json::Value, timeout: Duration) -> Result<TaskOutput> {
         let (in_path, out_path) = ipc::prepare(task, payload)?;
+        // 写「待办标记」（原子 create_new）：worker 靠它发现作业，而不是靠「最新修改时间」猜。
+        if let Err(e) = mark_pending(&in_path) {
+            cleanup_job(&in_path, &out_path);
+            return Err(e);
+        }
         let started = Instant::now();
         if let Err(e) = trigger() {
-            ipc::cleanup(&in_path, &out_path);
+            cleanup_job(&in_path, &out_path);
             return Err(e);
         }
         loop {
             if out_path.exists() {
                 let out = ipc::collect_out(&out_path, 0);
-                ipc::cleanup(&in_path, &out_path);
+                cleanup_job(&in_path, &out_path);
                 log::info!(
                     target: "elevation",
                     "静默通道任务 {task}：ok={}，耗时 {}ms",
@@ -233,7 +238,7 @@ mod imp {
                 return Ok(out);
             }
             if started.elapsed() > timeout {
-                ipc::cleanup(&in_path, &out_path);
+                cleanup_job(&in_path, &out_path);
                 return Err(AppError::coded(crate::error::E1003).with_detail(format!(
                     "静默提权任务 {task} 超过 {} 秒未返回结果",
                     timeout.as_secs()
@@ -274,13 +279,14 @@ mod imp {
             return 6;
         }
 
-        let Some((in_path, out_path)) = wait_for_job() else {
+        let Some(job) = wait_for_job() else {
             log::info!(target: "elevation", "静默提权工作进程：没有等待中的作业，退出");
             return 0;
         };
 
         let result = (|| -> Result<TaskOutput> {
-            let payload = ipc::read_payload(&in_path.to_string_lossy())?;
+            // 独占句柄「校验 + 读取」一步到位，消除 verify→read 的 TOCTOU 窗口
+            let payload = ipc::read_payload(&job.in_path.to_string_lossy())?;
             Ok(crate::task_runner::execute(&payload.task, &payload.data))
         })();
 
@@ -298,19 +304,23 @@ mod imp {
                 (TaskOutput::fail(e), c)
             }
         };
-        if let Err(e) = ipc::write_output(&out_path.to_string_lossy(), &out) {
+        if let Err(e) = ipc::write_output(&job.out_path.to_string_lossy(), &out) {
             log::error!(target: "elevation", "静默提权工作进程写结果失败：{e}");
         }
+        // 任务状态机收尾：claimed → done，撤掉 claim / pending / 载荷，防重复执行
+        let _ = std::fs::remove_file(&job.claim);
+        let _ = std::fs::remove_file(&job.pending);
+        let _ = std::fs::remove_file(&job.in_path);
         log::info!(target: "elevation", "静默提权工作进程退出：code={code}");
         code
     }
 
-    fn wait_for_job() -> Option<(PathBuf, PathBuf)> {
+    fn wait_for_job() -> Option<Job> {
         let dir = crate::paths::ipc_dir();
         let deadline = Instant::now() + WORKER_WAIT;
         loop {
-            if let Some(hit) = scan_job(&dir) {
-                return Some(hit);
+            if let Some(job) = scan_job(&dir) {
+                return Some(job);
             }
             if Instant::now() >= deadline {
                 return None;
@@ -319,33 +329,172 @@ mod imp {
         }
     }
 
-    /// 取「最新且够新」的载荷；顺带清掉过期的崩溃残留
-    fn scan_job(dir: &Path) -> Option<(PathBuf, PathBuf)> {
-        let mut best: Option<(SystemTime, PathBuf)> = None;
+    /// 一个待执行作业的完整路径集合。Job ID 取自载荷文件名里的 uuid，
+    /// worker 由它**显式**定位作业，不再靠目录里「最新修改时间」猜测（审计项 4）。
+    struct Job {
+        in_path: PathBuf,
+        out_path: PathBuf,
+        pending: PathBuf,
+        claim: PathBuf,
+    }
+
+    fn job_id_from_in(in_path: &Path) -> Option<String> {
+        let name = in_path.file_name()?.to_string_lossy().to_string();
+        let id = name.strip_prefix("task-")?.strip_suffix(".in.json")?;
+        // 只接受合法 uuid，防止用任意文件名构造 Job ID
+        uuid::Uuid::parse_str(id).ok()?;
+        Some(id.to_string())
+    }
+
+    fn job_paths(in_path: &Path) -> Option<Job> {
+        let id = job_id_from_in(in_path)?;
+        let dir = in_path.parent()?;
+        Some(Job {
+            in_path: in_path.to_path_buf(),
+            out_path: dir.join(format!("task-{id}.out.json")),
+            pending: dir.join(format!("task-{id}.pending")),
+            claim: dir.join(format!("task-{id}.claim")),
+        })
+    }
+
+    /// 父进程侧：为刚写好的载荷立「待办标记」。create_new 保证独占，失败即回退。
+    fn mark_pending(in_path: &Path) -> Result<()> {
+        let job =
+            job_paths(in_path).ok_or_else(|| AppError::internal("无法从载荷路径推导作业 ID"))?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&job.pending)
+            .map_err(|e| AppError::internal(format!("创建作业待办标记失败：{e}")))?;
+        use std::io::Write;
+        let _ = f.write_all(job_id_from_in(in_path).unwrap_or_default().as_bytes());
+        let _ = f.sync_all();
+        Ok(())
+    }
+
+    /// 父进程侧：清理作业的全部落盘状态（超时 / 异常回退时用）。
+    fn cleanup_job(in_path: &Path, out_path: &Path) {
+        let _ = std::fs::remove_file(in_path);
+        let _ = std::fs::remove_file(out_path);
+        if let Some(job) = job_paths(in_path) {
+            let _ = std::fs::remove_file(&job.pending);
+            let _ = std::fs::remove_file(&job.claim);
+        }
+        let _ = std::fs::remove_file(out_path.with_extension("tmp"));
+    }
+
+    /// 选出一个待办作业并**原子独占认领**；返回 None 表示当前没有可执行作业。
+    fn scan_job(dir: &Path) -> Option<Job> {
+        let mut cands: Vec<(SystemTime, Job)> = Vec::new();
         for entry in std::fs::read_dir(dir).ok()?.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if !name.starts_with("task-") || !name.ends_with(".in.json") {
+            if !name.starts_with("task-") || !name.ends_with(".pending") {
                 continue;
             }
+            let in_path = dir.join(name.trim_end_matches(".pending").to_string() + ".in.json");
+            let Some(job) = job_paths(&in_path) else {
+                continue;
+            };
             let Ok(meta) = entry.metadata() else { continue };
             let Ok(mtime) = meta.modified() else { continue };
             let age = SystemTime::now().duration_since(mtime).unwrap_or_default();
-            let path = entry.path();
             if age > FRESH_WINDOW {
-                let _ = std::fs::remove_file(&path);
+                // 过期崩溃残留：连载荷与认领一起清掉
+                let _ = std::fs::remove_file(&job.pending);
+                let _ = std::fs::remove_file(&job.in_path);
+                let _ = std::fs::remove_file(&job.claim);
+                continue;
+            }
+            if !job.in_path.is_file() {
                 continue;
             }
             // 与提权子进程同一套校验：属主 / 目录形状 / 非重解析点
-            if crate::os::fs_security::verify_payload_file(&path).is_err() {
+            if crate::os::fs_security::verify_payload_file(&job.in_path).is_err() {
                 continue;
             }
-            if best.as_ref().map_or(true, |(t, _)| mtime > *t) {
-                best = Some((mtime, path));
+            // 已被别的 worker 认领的跳过
+            if job.claim.exists() {
+                continue;
+            }
+            cands.push((mtime, job));
+        }
+        // 按进入时间先到先服务
+        cands.sort_by_key(|(t, _)| *t);
+        for (_, job) in cands {
+            if try_claim(&job) {
+                // pending → claimed：撤掉待办标记，claim 文件即「已认领」状态。
+                // 认领后即使另有 worker 扫描到残影，也会因 claim 已存在而跳过，杜绝重复执行。
+                let _ = std::fs::remove_file(&job.pending);
+                return Some(job);
             }
         }
-        let (_, in_path) = best?;
-        let out_path = PathBuf::from(in_path.to_string_lossy().replace(".in.json", ".out.json"));
-        Some((in_path, out_path))
+        None
+    }
+
+    /// 原子独占认领：用 create_new 创建 `task-<id>.claim`，只有第一个成功的 worker 执行。
+    fn try_claim(job: &Job) -> bool {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&job.claim)
+        {
+            Ok(mut f) => {
+                use std::io::Write;
+                let _ = write!(
+                    f,
+                    "pid={} at={}",
+                    std::process::id(),
+                    chrono::Local::now().to_rfc3339()
+                );
+                let _ = f.sync_all();
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(e) => {
+                log::warn!(target: "elevation", "认领作业失败：{e}");
+                false
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn temp_dir() -> PathBuf {
+            let p = std::env::temp_dir().join(format!("sunet-job-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&p).unwrap();
+            p
+        }
+
+        #[test]
+        fn job_id_and_paths_roundtrip() {
+            let id = uuid::Uuid::new_v4().to_string();
+            let dir = temp_dir();
+            let in_path = dir.join(format!("task-{id}.in.json"));
+            std::fs::write(&in_path, b"{}").unwrap();
+            let job = job_paths(&in_path).expect("应能推导作业路径");
+            assert_eq!(job_id_from_in(&in_path).as_deref(), Some(id.as_str()));
+            assert_eq!(job.out_path, dir.join(format!("task-{id}.out.json")));
+            assert_eq!(job.pending, dir.join(format!("task-{id}.pending")));
+            assert_eq!(job.claim, dir.join(format!("task-{id}.claim")));
+            // 非法文件名（非 uuid）不能构造 Job
+            assert!(job_id_from_in(&dir.join("task-notauuid.in.json")).is_none());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn try_claim_is_exclusive() {
+            let id = uuid::Uuid::new_v4().to_string();
+            let dir = temp_dir();
+            let in_path = dir.join(format!("task-{id}.in.json"));
+            std::fs::write(&in_path, b"{}").unwrap();
+            let job = job_paths(&in_path).unwrap();
+            // 第一个 worker 认领成功，第二个必须失败（防重复执行）
+            assert!(try_claim(&job));
+            assert!(!try_claim(&job));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
 
