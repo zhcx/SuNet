@@ -923,8 +923,23 @@ fn verify_manual_proxy_protocols(write: &ProxyWrite) -> Result<()> {
         .iter()
         .map(|(protocol, host, port)| (*protocol, host.as_str(), *port))
         .collect();
-    let results = probe::probe_endpoints_protocol(&refs, probe::PROXY_PROBE_TIMEOUT);
-    if let Some(index) = results.iter().position(|ok| !ok) {
+    // 写入刚生效的瞬间，系统网络栈 / 代理进程可能有短暂抖动：单次 800ms 探测
+    // 失败就整单回滚过于敏感（点「切换」时偶发误判，把可用的代理回滚掉）。
+    // 这里做 3 轮、轮间 300ms 的重试，任一协议在某一轮全部通过即视为通过；
+    // 真正不可用的代理仍会在约 3 秒后失败，不改变「绝不把系统留在坏代理上」的安全语义。
+    let probe_timeout = std::time::Duration::from_millis(1000);
+    let mut last_failed: Option<usize> = None;
+    for round in 0..3 {
+        if round > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        let results = probe::probe_endpoints_protocol(&refs, probe_timeout);
+        match results.iter().position(|ok| !ok) {
+            None => return Ok(()),
+            Some(index) => last_failed = Some(index),
+        }
+    }
+    if let Some(index) = last_failed {
         let (protocol, ref host, port) = owned[index];
         return Err(AppError::coded(E3002).with_detail(format!(
             "{} 代理 {}:{} 写入后协议复检失败，已自动回滚",
