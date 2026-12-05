@@ -23,6 +23,21 @@
 
 - Rust 测试 119 → 144（+25）；Python 27 → 32（+5）；UI 回归 14 → 19（+5）。
 
+## [0.0.8] - 2026-12-05
+
+### 修复
+
+- **macOS 提权助手安装失败**：`plist_xml()` 误用 Rust 原始字符串却又写 `\t` 缩进，`\t` 变成字面「反斜杠 + t」，生成的 `/Library/LaunchDaemons/com.sunet.helper.plist` 不合法，`launchctl bootstrap` 报 `5: Input/output error`。改用空格缩进，并新增 `plist_xml_is_well_formed` 与 macOS `plutil -lint` 校验测试。
+- **切换方案偶发 `E3002` 回滚**：写入后协议复检原先对每个协议只探测一次、超时 800ms，代理/网络瞬时抖动会把可用代理误判失败并整单回滚。改为 3 轮重试（每轮 1000ms、轮间 300ms），任一协议某轮通过即成功；真不可用的代理仍会在约 3 秒内判定失败。
+
+### 平台
+
+- **完善 macOS 支持**：修复 macOS 下 `hosts_io.rs` 权限位类型（`mode as libc::mode_t`）与 `netopt.rs` 未用 `PathBuf` 导入，macOS 全量构建与测试（Rust / Python / 前端 / UI）通过，Apple Silicon 与 Intel 两种架构均可打包 DMG。
+
+### 其他
+
+- 版本号 0.0.7 → 0.0.8。
+
 ## [0.0.7] - 2026-11-21
 
 ### 修复（macOS 系统代理：本次重点）
