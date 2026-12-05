@@ -68,6 +68,7 @@ pub async fn netopt_optimize(
                 snapshot_id: None,
                 message: "网络配置已符合建议，没有需要执行的变更".into(),
                 prompted: false,
+                txn: Default::default(),
             });
         }
         let out = if view.needs_admin {
@@ -149,6 +150,7 @@ fn plan_changed_report() -> ApplyReport {
         snapshot_id: None,
         message: crate::error::text(crate::error::E4005).into(),
         prompted: false,
+        txn: Default::default(),
     }
 }
 
@@ -168,5 +170,6 @@ fn to_report(out: crate::ipc::TaskOutput, ok_message: &str) -> ApplyReport {
                 .unwrap_or_else(|| "网络优化未完成".to_string())
         },
         prompted: crate::elevation::take_prompted(),
+        txn: Default::default(),
     }
 }

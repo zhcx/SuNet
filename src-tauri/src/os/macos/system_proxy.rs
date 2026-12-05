@@ -594,8 +594,31 @@ pub fn write_manual(p: &crate::os::ManualProxy) -> Result<()> {
     // 若代理地址不在绕过名单里就会代理套代理（慢到不可用 / 连不上）。这里不信任用户
     // 的绕过名单，逐协议把落点 host 补进去。
     let bypass = bypass_with_proxy_hosts(&plan, &p.bypass);
+    // 逐服务独立记录：任一服务失败都不能让前面已成功服务的记录丢失；
+    // 失败时把已修改的服务按**逆序**写回操作前状态，避免留下半套代理。
+    // （阶段 2：Proxy 部分成功回滚 —— 用纯逻辑 helper `proxy_multi` 实现，便于单测）
+    let mut before_states: std::collections::BTreeMap<String, ServiceProxy> =
+        std::collections::BTreeMap::new();
     for svc in &services {
-        write_service_manual(svc, &plan, &bypass)?;
+        // 本服务尚未修改，先留操作前状态（只读）
+        before_states.insert(svc.clone(), read_service(svc)?);
+    }
+    let outcome = crate::proxy_multi::run_services(&services, |svc| {
+        write_service_manual(svc, &plan, &bypass)
+    });
+    if outcome.failed() {
+        let applied = outcome.applied_ids();
+        let _ = crate::proxy_multi::restore_applied_reverse(&applied, |svc| {
+            match before_states.get(svc) {
+                Some(b) => write_service_full(b),
+                None => Ok(()),
+            }
+        });
+        return Err(AppError::coded(crate::error::E3002).with_detail(format!(
+            "写入网络服务代理失败（已逆序回滚 {} 个已修改服务）：{}",
+            applied.len(),
+            outcome.first_error().unwrap_or("未知错误")
+        )));
     }
     if p.enable {
         // 写成功之后才记「我们写下去的是什么」：下次据此判断旧还原点还成不成立。
@@ -616,7 +639,8 @@ pub fn restore(state: &ProxyState) -> Result<()> {
     // 优先用"写入前逐服务留的还原点"：各服务原本的设置可能不同
     if let Some(prev) = take_snapshot()? {
         let mut first_err = None;
-        for p in prev {
+        // 逆序还原：与执行顺序相反，逐服务记录每条结果（阶段 2）
+        for p in prev.iter().rev() {
             if let Err(e) = write_service_full(&p) {
                 log::warn!(target: "proxy", "还原服务 {} 失败：{e}", p.service);
                 if first_err.is_none() {
@@ -639,9 +663,23 @@ pub fn restore(state: &ProxyState) -> Result<()> {
     // 一起还原回来（见 [`state_to_manual`]）。
     let plan = manual_plan(&state_to_manual(state))?;
     let services = active_services()?;
+    let mut done: Vec<ServiceProxy> = Vec::new();
     for svc in &services {
-        write_service_manual(svc, &plan, &state.bypass)?;
-        write_pac(svc, state.autoconfig_url.as_deref(), state.pac_present)?;
+        let before = read_service(svc)?;
+        let r = write_service_manual(svc, &plan, &state.bypass)
+            .and_then(|_| write_pac(svc, state.autoconfig_url.as_deref(), state.pac_present));
+        match r {
+            Ok(()) => done.push(before),
+            Err(e) => {
+                // 兜底还原同样要按逆序恢复已修改服务，绝不丢下前面的半套配置
+                for b in done.iter().rev() {
+                    if let Err(re) = write_service_full(b) {
+                        log::warn!(target: "proxy", "回滚服务 {} 失败：{re}", b.service);
+                    }
+                }
+                return Err(e);
+            }
+        }
     }
     drop_last_applied();
     invalidate_cache();

@@ -21,6 +21,7 @@ use crate::os::ManualProxy;
 use crate::paths;
 use crate::probe;
 use crate::state::AppState;
+use crate::txn::{TxnOp, TxnOutcome, TxnState, TxnTrace};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::time::Duration;
@@ -40,6 +41,10 @@ pub struct ApplyReport {
     /// 这次事务里**弹过系统授权框 / UAC**（用户输了密码）。
     /// 界面据此提示"装一次免密通道（macOS 免密助手 / Windows 静默通道）就不用再输密码"。
     pub prompted: bool,
+    /// 统一事务轨迹（阶段 2）：逐对象记录 + 四选一结局。
+    /// 默认值保证旧调用点 / 旧前端不受影响。
+    #[serde(default)]
+    pub txn: TxnTrace,
 }
 
 /// 一个代理落点（逐协议代理用）。
@@ -303,6 +308,11 @@ pub fn apply(state: &AppState, targets: &ApplyTargets, reason: &str) -> Result<A
             snapshot_id: None,
             message: "没有需要变更的项目".into(),
             prompted: false,
+            txn: TxnTrace {
+                state: TxnState::Committed,
+                outcome: TxnOutcome::Success,
+                ops: Vec::new(),
+            },
         });
     }
 
@@ -517,6 +527,24 @@ pub fn apply(state: &AppState, targets: &ApplyTargets, reason: &str) -> Result<A
         (None, _) => "切换完成".to_string(),
     };
 
+    let txn = {
+        let outcome = TxnOutcome::derive(ok, rolled_back, recovery_required);
+        let state = if ok {
+            TxnState::Committed
+        } else if rolled_back && !recovery_required {
+            TxnState::RolledBack
+        } else if rolled_back && recovery_required {
+            TxnState::RollbackFailed
+        } else {
+            TxnState::Prepared
+        };
+        TxnTrace {
+            state,
+            outcome,
+            ops: build_txn_ops(targets, &snap, &steps),
+        }
+    };
+
     Ok(ApplyReport {
         ok,
         steps,
@@ -525,6 +553,7 @@ pub fn apply(state: &AppState, targets: &ApplyTargets, reason: &str) -> Result<A
         snapshot_id: Some(snap.id),
         message,
         prompted: elevation::take_prompted(),
+        txn,
     })
 }
 
@@ -1026,7 +1055,12 @@ fn proxy_step(plan: &ProxyPlan, notified: bool) -> ApplyStep {
             probe,
             extra_protocols,
         } => {
-            let verified = plan.write.verify().unwrap_or(false);
+            // 区分「回读不一致」与「回读读取失败」：两者都不能报成功。
+            let (verified, verify_note) = match plan.write.verify() {
+                Ok(true) => (true, String::new()),
+                Ok(false) => (false, "（回读不一致）".to_string()),
+                Err(e) => (false, format!("（回读读取失败：{e}）")),
+            };
             // 主落点是 HTTP 时保持历史文案（只有一个协议在起作用时它最自然），
             // HTTP 留空时把协议名报出来，否则会以为开的是 HTTP
             let head = match label {
@@ -1046,7 +1080,7 @@ fn proxy_step(plan: &ProxyPlan, notified: bool) -> ApplyStep {
                     }
                 )
             } else {
-                format!("代理已写入但回读校验不通过（***:{}）", port)
+                format!("代理已写入但回读校验不通过{verify_note}（***:{}）", port)
             };
             log::info!(
                 target: "proxy",
@@ -1069,7 +1103,21 @@ fn proxy_step(plan: &ProxyPlan, notified: bool) -> ApplyStep {
             enable,
             pac_present,
         } => {
-            let verified = system_proxy::verify(*enable).unwrap_or(false);
+            // 还原必须校验**完整状态**（总开关 + 逐协议 + PAC），不能只看总开关。
+            let (verified, note) = match (&plan.write, system_proxy::read()) {
+                (ProxyWrite::Restore(snap), Ok(now)) => {
+                    if same_proxy_state(snap, &now) {
+                        (true, String::new())
+                    } else {
+                        (false, "（回读与快照不一致）".to_string())
+                    }
+                }
+                (_, Ok(_)) => (
+                    system_proxy::verify(*enable).unwrap_or(false),
+                    String::new(),
+                ),
+                (_, Err(e)) => (false, format!("（回读读取失败：{e}）")),
+            };
             log::info!(
                 target: "proxy",
                 "代理已按接管前快照还原：enable={} pac={} 回读={}",
@@ -1081,30 +1129,38 @@ fn proxy_step(plan: &ProxyPlan, notified: bool) -> ApplyStep {
                 kind: "proxy".into(),
                 applied: true,
                 verified,
-                message: if *pac_present {
-                    "已还原为接管前的代理配置（含 PAC）".into()
+                message: if verified {
+                    if *pac_present {
+                        "已还原为接管前的代理配置（含 PAC）".into()
+                    } else {
+                        "已还原为接管前的代理配置".into()
+                    }
                 } else {
-                    "已还原为接管前的代理配置".into()
+                    format!("已写入还原状态，但回读未通过{note}")
                 },
             }
         }
         ProxyReport::Disabled { pac_present } => {
-            // 关闭后按**总开关**回读一次：PAC 存在时手动代理确实不生效，但 PAC
-            // 自己也是一个"代理开着"的状态，不能报成"已关闭"（旧实现直接给
-            // step_ok，界面显示"系统代理已关闭"，而实际所有应用还在走 PAC）。
-            let verified = system_proxy::verify(false).unwrap_or(false);
-            // 显式停用 PAC 后，原来的 pac_present 只是操作前事实；此时是否仍被
-            // PAC 覆盖必须看写后 verify 的结果，不能拿旧状态永久判失败。
+            // 关闭后按**总开关**回读一次；PAC 语义单独处理（见下）。
+            let vres = system_proxy::verify(false);
+            let verified = vres.as_ref().map(|b| *b).unwrap_or(false);
+            let read_err = vres.err();
             let pac_blocks =
                 *pac_present && !matches!(&plan.write, ProxyWrite::Manual(p) if p.disable_pac);
             if pac_blocks {
-                // 诚实报告：PAC 接管时 ProxyEnable=0 并不生效
+                // 显式停用 PAC 后，原来的 pac_present 只是操作前事实；
+                // 未停用 PAC 时 ProxyEnable=0 并不生效，必须诚实报告。
                 step_soft(
                     "proxy",
                     "[E3004] 已关闭手动代理，但系统存在 PAC（AutoConfigURL），代理仍由 PAC 接管；如需彻底清除请使用「清除代理设置」",
                 )
             } else if verified {
                 step_ok("proxy", "系统代理已关闭")
+            } else if let Some(e) = read_err {
+                step_soft(
+                    "proxy",
+                    format!("[E3002] 已写入关闭状态，但回读读取失败：{e}"),
+                )
             } else {
                 step_soft("proxy", "已写入关闭状态，但回读显示代理仍开着，请刷新确认")
             }
@@ -1235,8 +1291,126 @@ fn resolve_dns_alias(t: &DnsTarget) -> Result<String> {
 }
 
 // ---------------------------------------------------------------------------
+// 统一事务轨迹（阶段 2）
+// ---------------------------------------------------------------------------
+
+/// 由「已执行步骤 + 快照 + 目标」推导逐对象事务记录。
+///
+/// 只做**如实汇总**：没有出现的层不编造记录；没有 verified 的步骤记成未通过；
+/// 回滚结果原样并入，绝不把“没发现错误”写成“操作成功”。
+fn build_txn_ops(targets: &ApplyTargets, snap: &Snapshot, steps: &[ApplyStep]) -> Vec<TxnOp> {
+    let mut ops: Vec<TxnOp> = Vec::new();
+    let rollback_msgs: Vec<String> = steps
+        .iter()
+        .filter(|s| s.kind == "rollback")
+        .map(|s| s.message.clone())
+        .collect();
+
+    if let Some(p) = targets.proxy.as_ref() {
+        let mut op = TxnOp::new("op-proxy", "proxy", "系统代理");
+        op.before = snap
+            .proxy
+            .as_ref()
+            .map(|s| format!("enable={} pac={}", s.enable, s.pac_present));
+        // 开启代理时快照必须完整；关闭代理且无快照也允许（会退回只关开关）。
+        op.before_complete = snap.proxy.is_some() || !p.enable;
+        for s in steps.iter().filter(|s| s.kind == "proxy") {
+            if s.applied {
+                op.attempted = true;
+                if !op.changed.iter().any(|c| c == "系统代理") {
+                    op.changed.push("系统代理".to_string());
+                }
+            }
+            op.write_result = Some(s.message.clone());
+            op.verify_result = Some(if s.verified {
+                "回读通过".to_string()
+            } else {
+                "回读未通过".to_string()
+            });
+        }
+        ops.push(op);
+    }
+
+    if targets.hosts.is_some() {
+        let mut op = TxnOp::new("op-hosts", "hosts", "hosts 文件");
+        op.before = snap
+            .hosts_raw
+            .as_ref()
+            .map(|h| format!("原始内容 {} 字节", h.len() / 2));
+        op.before_complete = snap.hosts_raw.is_some();
+        for s in steps.iter().filter(|s| s.kind == "hosts") {
+            if s.applied {
+                op.attempted = true;
+                if !op.changed.iter().any(|c| c == "hosts") {
+                    op.changed.push("hosts".to_string());
+                }
+            }
+            op.write_result = Some(s.message.clone());
+            op.verify_result = Some(if s.verified {
+                "回读通过".to_string()
+            } else {
+                "回读未通过".to_string()
+            });
+        }
+        ops.push(op);
+    }
+
+    if let Some(d) = targets.dns.as_ref() {
+        let mut op = TxnOp::new("op-dns", "dns", format!("DNS 网卡「{}」", d.alias));
+        op.before = snap
+            .dns
+            .first()
+            .map(|x| format!("IPv4={:?} IPv6={:?}", x.v4.servers, x.v6.servers));
+        op.before_complete = !snap.dns.is_empty();
+        for s in steps.iter().filter(|s| s.kind == "dns") {
+            if s.applied {
+                op.attempted = true;
+                if s.message.contains("IPv4") && !op.changed.iter().any(|c| c == "IPv4") {
+                    op.changed.push("IPv4".to_string());
+                }
+                if s.message.contains("IPv6") && !op.changed.iter().any(|c| c == "IPv6") {
+                    op.changed.push("IPv6".to_string());
+                }
+            }
+            op.write_result = Some(s.message.clone());
+            op.verify_result = Some(if s.verified {
+                "回读通过".to_string()
+            } else {
+                "回读未通过".to_string()
+            });
+        }
+        ops.push(op);
+    }
+
+    if !rollback_msgs.is_empty() {
+        let joined = rollback_msgs.join("；");
+        for op in ops.iter_mut() {
+            op.rollback_result = Some(joined.clone());
+        }
+    }
+    ops
+}
+
+// ---------------------------------------------------------------------------
 // 回滚（逆序）
 // ---------------------------------------------------------------------------
+
+/// 判断两族 DNS 状态是否一致（回滚后回读确认用）。
+/// `is_dhcp=true` 只要求对方也是自动获取（DHCP 下发的地址本身可能变化）；
+/// 手动模式则按地址集合比较（顺序无关）。
+fn dns_family_matches(a: &DnsFamilyState, b: &DnsFamilyState) -> bool {
+    if a.is_dhcp {
+        return b.is_dhcp;
+    }
+    if b.is_dhcp {
+        return false;
+    }
+    let mut x = a.servers.clone();
+    let mut y = b.servers.clone();
+    x.sort();
+    y.sort();
+    x == y
+}
 
 fn rollback_layers(snap: &Snapshot, applied: &[&str]) -> (Vec<ApplyStep>, bool) {
     let mut steps = Vec::new();
@@ -1245,64 +1419,74 @@ fn rollback_layers(snap: &Snapshot, applied: &[&str]) -> (Vec<ApplyStep>, bool) 
     for layer in applied.iter().rev() {
         match *layer {
             "dns" => {
-                let mut all_ok = true;
-                for d in &snap.dns {
-                    let v4 = Some(if d.v4.is_dhcp {
+                // 逐网卡、逐协议族分别还原并分别记录结果（逆序：先 IPv6 再 IPv4）。
+                // 任一族的失败都必须体现出来，不能因为另一族成功就报“已还原”。
+                for d in snap.dns.iter().rev() {
+                    let v4 = if d.v4.is_dhcp {
                         Vec::new()
                     } else {
                         d.v4.servers.clone()
-                    });
-                    let v6 = Some(if d.v6.is_dhcp {
+                    };
+                    let v6 = if d.v6.is_dhcp {
                         Vec::new()
                     } else {
                         d.v6.servers.clone()
-                    });
-                    let r = elevation::run_elevated(
-                        "dns_set",
-                        json!({ "alias": d.interface_alias, "v4": v4, "v6": v6 }),
-                        DNS_TASK_TIMEOUT,
-                    );
-                    if r.is_err() {
-                        all_ok = false;
+                    };
+                    for (label, key, list) in [("IPv6", "v6", v6), ("IPv4", "v4", v4)] {
+                        let mut data = json!({ "alias": d.interface_alias });
+                        data[key] = json!(list);
+                        match elevation::run_elevated("dns_set", data, DNS_TASK_TIMEOUT) {
+                            Ok(out) if out.ok => steps.push(step_ok(
+                                "rollback",
+                                format!("DNS {label} 已还原（{}）", d.interface_alias),
+                            )),
+                            Ok(out) => {
+                                recovery = true;
+                                let e = out.error.unwrap_or_else(|| {
+                                    AppError::internal(format!("DNS {label} 还原失败"))
+                                });
+                                steps.push(step_err("rollback", &e));
+                            }
+                            Err(e) => {
+                                recovery = true;
+                                steps.push(step_err("rollback", &e));
+                            }
+                        }
                     }
-                }
-                if all_ok {
-                    steps.push(step_ok("rollback", "DNS 已还原为操作前状态"));
-                } else {
-                    recovery = true;
-                    steps.push(ApplyStep {
-                        kind: "rollback".into(),
-                        applied: false,
-                        verified: false,
-                        message: "[E4003] DNS 回滚失败，请手动检查网卡 DNS 设置".into(),
-                    });
                 }
             }
             "proxy" => {
-                let result = match snap.proxy.as_ref() {
-                    Some(p) => crate::proxy_ops::restore(p).and_then(|_| {
-                        let now = system_proxy::read()?;
-                        if same_proxy_state(p, &now) {
-                            Ok(())
-                        } else {
-                            Err(AppError::coded(crate::error::E3002)
-                                .with_detail("代理已还原但回读与快照不一致"))
+                match snap.proxy.as_ref() {
+                    Some(p) => {
+                        let result = crate::proxy_ops::restore(p).and_then(|_| {
+                            let now = system_proxy::read()?;
+                            if same_proxy_state(p, &now) {
+                                Ok(())
+                            } else {
+                                Err(AppError::coded(crate::error::E3002)
+                                    .with_detail("代理已还原但回读与快照不一致"))
+                            }
+                        });
+                        match result {
+                            Ok(_) => steps.push(step_ok("rollback", "系统代理已还原为操作前状态")),
+                            Err(e) => {
+                                recovery = true;
+                                steps.push(step_err("rollback", &e));
+                            }
                         }
-                    }),
-                    None => crate::proxy_ops::hard_clear().and_then(|_| {
-                        if system_proxy::verify(false)? {
-                            Ok(())
-                        } else {
-                            Err(AppError::coded(crate::error::E3002)
-                                .with_detail("代理已清空但回读仍显示代理或 PAC 处于启用状态"))
-                        }
-                    }),
-                };
-                match result {
-                    Ok(_) => steps.push(step_ok("rollback", "系统代理已还原为操作前状态")),
-                    Err(e) => {
+                    }
+                    None => {
+                        // **未知原始状态绝不 hard_clear**：那会把用户自己的代理清掉。
+                        // 如实报告跳过，并标记需要人工确认（无法确认即不声称已恢复）。
                         recovery = true;
-                        steps.push(step_err("rollback", &e));
+                        steps.push(ApplyStep {
+                            kind: "rollback".into(),
+                            applied: false,
+                            verified: false,
+                            message:
+                                "[E4003] 快照缺少代理原始状态，已跳过代理还原（不回写未知配置）"
+                                    .into(),
+                        });
                     }
                 }
             }
@@ -1336,6 +1520,63 @@ fn rollback_layers(snap: &Snapshot, applied: &[&str]) -> (Vec<ApplyStep>, bool) 
             _ => {}
         }
     }
+
+    // 回滚完成后**重新读取系统状态**：不能只用“命令返回成功”当“已经恢复”。
+    let mut confirm_ok = true;
+    for layer in applied.iter() {
+        match *layer {
+            "dns" => {
+                for d in &snap.dns {
+                    match crate::os::dns_client::get(&d.interface_alias) {
+                        Ok(cur) => {
+                            if !(dns_family_matches(&d.v4, &cur.v4)
+                                && dns_family_matches(&d.v6, &cur.v6))
+                            {
+                                confirm_ok = false;
+                            }
+                        }
+                        Err(_) => confirm_ok = false,
+                    }
+                }
+            }
+            "hosts" => {
+                if let Some(hex) = snap.hosts_raw.as_ref() {
+                    match crate::os::hosts_file::read_raw() {
+                        Ok((bytes, _)) => {
+                            if crate::util::encode_hex(&bytes) != *hex {
+                                confirm_ok = false;
+                            }
+                        }
+                        Err(_) => confirm_ok = false,
+                    }
+                }
+            }
+            "proxy" => {
+                if let Some(p) = snap.proxy.as_ref() {
+                    match system_proxy::read() {
+                        Ok(now) => {
+                            if !same_proxy_state(p, &now) {
+                                confirm_ok = false;
+                            }
+                        }
+                        Err(_) => confirm_ok = false,
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !applied.is_empty() {
+        if confirm_ok {
+            steps.push(step_ok("verify", "回滚后回读确认：系统状态与操作前一致"));
+        } else {
+            recovery = true;
+            steps.push(step_soft(
+                "verify",
+                "回滚后回读与快照不一致或读取失败，系统状态需人工确认",
+            ));
+        }
+    }
     (steps, recovery)
 }
 
@@ -1355,7 +1596,10 @@ pub fn restore_from_snapshot(state: &AppState, snapshot_id: Option<&str>) -> Res
     if snap.hosts_raw.is_some() {
         layers.push("hosts");
     }
-    if snap.proxy.is_some() || snap.proxy_existed {
+    // 只有快照里真的记录了代理状态，才允许把代理纳入还原。
+    // 旧快照可能是 hosts-only（proxy=None 且历史 proxy_existed 恒 true），
+    // 若据此还原会对未知原始状态执行 hard_clear，清掉用户自己的代理。
+    if snap.proxy.is_some() {
         layers.push("proxy");
     }
     if !snap.dns.is_empty() {
@@ -1378,6 +1622,19 @@ pub fn restore_from_snapshot(state: &AppState, snapshot_id: Option<&str>) -> Res
             format!("已还原到快照（{}）", snap.created_at)
         },
         prompted: elevation::take_prompted(),
+        txn: {
+            let outcome = TxnOutcome::derive(!recovery, true, recovery);
+            let state = if recovery {
+                TxnState::RollbackFailed
+            } else {
+                TxnState::RolledBack
+            };
+            TxnTrace {
+                state,
+                outcome,
+                ops: Vec::new(),
+            }
+        },
     })
 }
 
@@ -1751,5 +2008,66 @@ mod tests {
         assert!(validate_endpoint(None, &ep).is_ok());
         // 编码成 `host:port` 时补方括号，否则半段地址会被当成端口
         assert_eq!(ep.to_server(), "[::1]:7890");
+    }
+
+    /// 回滚后回读比较的语义：自动获取只看 is_dhcp；手动按地址集合（顺序无关）。
+    #[test]
+    fn dns_family_matches_semantics() {
+        use crate::os::dns_client::DnsFamilyState;
+        let dhcp = DnsFamilyState {
+            is_dhcp: true,
+            servers: vec!["9.9.9.9".into()],
+        };
+        let dhcp2 = DnsFamilyState {
+            is_dhcp: true,
+            servers: vec!["1.2.3.4".into()],
+        };
+        let manual = DnsFamilyState {
+            is_dhcp: false,
+            servers: vec!["1.1.1.1".into(), "8.8.8.8".into()],
+        };
+        let reordered = DnsFamilyState {
+            is_dhcp: false,
+            servers: vec!["8.8.8.8".into(), "1.1.1.1".into()],
+        };
+        let diff = DnsFamilyState {
+            is_dhcp: false,
+            servers: vec!["8.8.4.4".into()],
+        };
+        assert!(dns_family_matches(&dhcp, &dhcp2));
+        assert!(!dns_family_matches(&dhcp, &manual));
+        assert!(!dns_family_matches(&manual, &dhcp));
+        assert!(dns_family_matches(&manual, &reordered));
+        assert!(!dns_family_matches(&manual, &diff));
+    }
+
+    /// 没有 DNS 快照时，事务记录必须标 before_complete=false（禁止据此写入）。
+    #[test]
+    fn build_txn_ops_marks_incomplete_snapshot() {
+        let targets = ApplyTargets {
+            dns: Some(DnsTarget {
+                alias: "Wi-Fi".into(),
+                v4: Some(vec![]),
+                v6: None,
+            }),
+            ..Default::default()
+        };
+        let snap = Snapshot {
+            id: "x".into(),
+            created_at: "t".into(),
+            reason: "r".into(),
+            hosts_raw: None,
+            hosts_existed: false,
+            proxy: None,
+            proxy_existed: false,
+            dns: vec![],
+            active_profile_id: None,
+            restored: false,
+        };
+        let steps = vec![step_err("dns", &AppError::internal("no snapshot"))];
+        let ops = build_txn_ops(&targets, &snap, &steps);
+        let dns = ops.iter().find(|o| o.kind == "dns").unwrap();
+        assert!(!dns.before_complete, "无快照时必须标为不完整");
+        assert!(dns.changed.is_empty(), "失败步骤不应记成已修改");
     }
 }

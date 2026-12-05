@@ -98,6 +98,18 @@
 
 **验收**：所有失败注入用例回滚后系统状态=`操作前`；无「已写入但报成功」；`cargo test --locked` 全绿。
 
+### 执行状态（2026-12-05，已完成，见 `docs/audit/PHASE2_TRANSACTION_REPORT.md`）
+
+- ✅ 要点 1 回滚判定：`rollback_layers` 逐族判定 `out.ok`，失败保留详细错误，不静默 continue。
+- ✅ 要点 2 快照保真：`capture_proxy`/`capture_dns` 失败即 `E4003` 中止；未采集代理绝不 `hard_clear`；PAC 随 `ProxyState` 采集。
+- ✅ 要点 3 Proxy 回读：`proxy_step` 三态（Ok(true)/Ok(false)/Err）+ Restore 完整 `same_proxy_state` 比对 + Disabled PAC 单独处理。
+- ⏸ 要点 4 strict_verify（N1）：**本阶段未改**（仍为死字段），列为遗留，建议阶段 3 或专项（接通或删除）。
+- ⏳ 要点 5 macOS hosts 权限：待 macOS 真机阶段处理（本阶段未改 `os/macos/hosts_io.rs`）。
+- ⏳ 要点 6 config fsync（N4）：未在本阶段范围（原计划阶段 3/其余批次）。
+- ⏳ 要点 7 Windows hosts ACL（N5）：未在本阶段范围。
+- ✅ 新增测试：DNS 部分成功、Proxy 多服务部分成功/逆序恢复/回滚失败、快照读取失败、无快照标不完整、进程中途退出不可确认、四象限结局等，均断言最终系统状态。
+- ✅ 验收：`cargo test --locked` 139 passed；`cargo fmt --check` 干净；clippy bin 22 = 基线无新增；npm check/test/test:py 全绿。macOS `system_proxy` 多服务回滚未实机（已标注）。
+
 ---
 
 ## 5. 阶段 3：Windows / macOS 平台适配

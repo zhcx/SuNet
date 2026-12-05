@@ -145,6 +145,7 @@ pub async fn proxy_set(
                     snapshot_id: None,
                     message: error.to_string(),
                     prompted: false,
+                    txn: Default::default(),
                 });
             }
         }

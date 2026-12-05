@@ -85,29 +85,10 @@ pub fn take(
         (None, true)
     };
 
-    let (proxy, proxy_existed) = if include_proxy {
-        // 读失败不等于“原本没有代理”。把它记成不存在会让后续回滚清掉未知配置。
-        let state = system_proxy::read().map_err(|e| {
-            crate::error::AppError::coded(crate::error::E4003)
-                .with_detail(format!("无法采集代理原始状态，已中止写入：{e}"))
-        })?;
-        (Some(state), true)
-    } else {
-        (None, true)
-    };
+    let (proxy, proxy_existed) = capture_proxy(include_proxy)?;
 
-    let mut dns = Vec::new();
-    for alias in dns_aliases {
-        match dns_client::get(alias) {
-            Ok(state) => dns.push(DnsInterfaceSnapshot {
-                interface_alias: state.interface_alias,
-                interface_guid: state.interface_guid,
-                v4: state.v4,
-                v6: state.v6,
-            }),
-            Err(e) => log::warn!(target: "backup", "采集网卡 {alias} 的 DNS 状态失败：{e}"),
-        }
-    }
+    // 解析全部真实目标后逐个采集：任何目标采集失败都必须中止（不允许跳过某项后继续写）。
+    let dns = capture_dns(dns_aliases)?;
 
     let snap = Snapshot {
         id: uuid::Uuid::new_v4().to_string(),
@@ -129,6 +110,49 @@ pub fn take(
         snap.id
     );
     Ok(snap)
+}
+
+/// 采集代理原始状态。
+///
+/// - `include=false`（这次事务根本不碰代理）→ `(None, false)`：
+///   快照里没有代理，也不能声称“原本存在代理”；回滚因此**绝不会**对未知原始状态
+///   执行 `hard_clear`（会把用户自己的代理清掉）。
+/// - `include=true` 且读取失败 → 直接中止：读失败不等于“原本没有代理”。
+fn capture_proxy(include: bool) -> Result<(Option<ProxyState>, bool)> {
+    if !include {
+        return Ok((None, false));
+    }
+    let state = system_proxy::read().map_err(|e| {
+        crate::error::AppError::coded(crate::error::E4003)
+            .with_detail(format!("无法采集代理原始状态，已中止写入：{e}"))
+    })?;
+    Ok((Some(state), true))
+}
+
+/// 采集 DNS 目标网卡原始状态。
+///
+/// **不允许**把某一网卡的采集失败降级成“没有快照”后继续写：那会让该网卡的
+/// 回滚失去依据。任一网卡读不到（不存在 / 读取失败 / 权限不足）都中止整个事务。
+fn capture_dns(aliases: &[String]) -> Result<Vec<DnsInterfaceSnapshot>> {
+    let mut dns = Vec::new();
+    for alias in aliases {
+        match dns_client::get(alias) {
+            Ok(state) => dns.push(DnsInterfaceSnapshot {
+                interface_alias: state.interface_alias,
+                interface_guid: state.interface_guid,
+                v4: state.v4,
+                v6: state.v6,
+            }),
+            Err(e) => {
+                return Err(
+                    crate::error::AppError::coded(crate::error::E4003).with_detail(format!(
+                        "无法采集网卡「{alias}」的 DNS 原始状态，已中止写入以便安全回滚：{e}"
+                    )),
+                );
+            }
+        }
+    }
+    Ok(dns)
 }
 
 fn dir() -> std::path::PathBuf {
@@ -448,5 +472,26 @@ mod tests {
         let m = meta_of(&snap);
         assert!(m.proxy_state.contains("7890"));
         assert!(!m.proxy_state.contains("127.0.0.1"));
+    }
+
+    /// 这次事务不碰代理时，快照必须记录 proxy_existed=false ——
+    /// 否则还原路径会误以为“接管过代理”，进而对未知原始状态执行 hard_clear。
+    #[test]
+    fn capture_proxy_absent_when_not_included() {
+        let (proxy, existed) = capture_proxy(false).unwrap();
+        assert!(proxy.is_none());
+        assert!(!existed);
+    }
+
+    /// 某一网卡采集失败必须中止，不能降级成空快照继续写。
+    #[test]
+    fn capture_dns_aborts_on_unreadable_interface() {
+        let r = capture_dns(&["不存在的网卡-XYZ".to_string()]);
+        assert!(r.is_err(), "读不到网卡时必须返回错误，而不是跳过");
+    }
+
+    #[test]
+    fn capture_dns_empty_targets_is_ok() {
+        assert!(capture_dns(&[]).unwrap().is_empty());
     }
 }

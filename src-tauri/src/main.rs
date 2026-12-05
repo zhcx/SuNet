@@ -27,11 +27,13 @@ mod notify;
 mod os;
 mod paths;
 mod probe;
+mod proxy_multi;
 mod proxy_ops;
 mod state;
 mod subscribe;
 mod task_runner;
 mod tray;
+mod txn;
 mod util;
 
 use std::sync::Arc;

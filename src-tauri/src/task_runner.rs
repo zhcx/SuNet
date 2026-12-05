@@ -396,14 +396,27 @@ fn dns_set(data: &Value) -> TaskOutput {
             |alias, family, list| dns_client::set(alias, family, list),
         ))
     }) {
-        Ok((steps, error)) => TaskOutput {
-            ok: error.is_none(),
-            steps,
-            rolled_back: false,
-            recovery_required: error.is_some(),
-            extra: Value::Null,
-            error,
-        },
+        Ok((steps, error)) => {
+            // 把逐协议族的成败结构化带出，父事务据此逐对象记录，而不是只看整体 ok。
+            let families: Vec<serde_json::Value> = steps
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "applied": s.applied,
+                        "verified": s.verified,
+                        "message": s.message,
+                    })
+                })
+                .collect();
+            TaskOutput {
+                ok: error.is_none(),
+                steps,
+                rolled_back: false,
+                recovery_required: error.is_some(),
+                extra: serde_json::json!({ "families": families }),
+                error,
+            }
+        }
         Err(e) => {
             let mut out = TaskOutput::fail(e.clone());
             out.steps.push(bad_step("dns", e.to_string()));
@@ -589,6 +602,32 @@ mod tests {
         assert_eq!(steps.len(), 2);
         assert!(steps[0].applied && steps[0].message.contains("IPv4"));
         assert!(!steps[1].applied && steps[1].message.contains("v6 failed"));
+    }
+
+    /// 故障注入（DNS）：IPv4 成功、IPv6 失败 —— 不止看返回值，还要验证“最终系统状态”
+    /// 确实只改了 IPv4，IPv6 保持原样（未被误写）。
+    #[test]
+    fn dns_partial_success_final_state_only_v4_changed() {
+        use std::cell::RefCell;
+        use std::collections::BTreeMap;
+        let fake: RefCell<BTreeMap<&'static str, Vec<String>>> = RefCell::new(BTreeMap::new());
+        let v4 = vec!["1.1.1.1".to_string()];
+        let v6 = vec!["2606:4700:4700::1111".to_string()];
+        let (steps, error) =
+            set_dns_families("Ethernet", Some(&v4), Some(&v6), |_, family, list| {
+                if family == AddressFamily::V6 {
+                    return Err(AppError::internal("v6 failed"));
+                }
+                fake.borrow_mut().insert(family.label(), list.clone());
+                Ok(())
+            });
+        assert!(error.is_some());
+        assert_eq!(steps.len(), 2);
+        assert!(steps[0].applied && steps[0].message.contains("IPv4"));
+        assert!(!steps[1].applied);
+        // 验证最终系统状态：IPv4 已改成新值，IPv6 根本没被写
+        assert_eq!(fake.borrow().get("IPv4"), Some(&v4));
+        assert!(fake.borrow().get("IPv6").is_none());
     }
 
     #[test]
