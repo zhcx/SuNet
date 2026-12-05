@@ -17,6 +17,8 @@ pub struct AppState {
     /// Some(err) = 只读模式（配置由更新版本创建 / 损坏），任何写操作被拒
     pub read_only: Mutex<Option<AppError>>,
     pub apply_lock: Mutex<()>,
+    /// 订阅同步/提交的串行锁：并发同步不得交错写暂存或互相覆盖（§10.1）
+    pub subscribe_lock: Mutex<()>,
     pub runtime: Mutex<RuntimeStatus>,
 }
 
@@ -90,6 +92,7 @@ impl AppState {
             cfg: Mutex::new(cfg),
             read_only: Mutex::new(read_only),
             apply_lock: Mutex::new(()),
+            subscribe_lock: Mutex::new(()),
             runtime: Mutex::new(RuntimeStatus {
                 shortcut_binding: binding,
                 ..Default::default()
@@ -103,6 +106,14 @@ impl AppState {
         self.apply_lock
             .lock()
             .map_err(|_| AppError::internal("申请锁已被污染"))
+    }
+
+    /// 取订阅串行锁；只读模式下拒绝
+    pub fn lock_subscribe(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+        self.assert_writable()?;
+        self.subscribe_lock
+            .lock()
+            .map_err(|_| AppError::internal("订阅锁已被污染"))
     }
 
     pub fn assert_writable(&self) -> Result<()> {

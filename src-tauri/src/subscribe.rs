@@ -12,6 +12,7 @@ use crate::state::AppState;
 use serde::Serialize;
 use std::io::Read;
 use std::net::IpAddr;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 const MAX_ENTRIES: usize = 5000;
@@ -39,28 +40,70 @@ pub struct SyncResult {
 // 网络
 // ---------------------------------------------------------------------------
 
-fn client() -> Result<reqwest::blocking::Client> {
-    reqwest::blocking::Client::builder()
-        .timeout(HTTP_TIMEOUT)
-        .user_agent("SuNet/1.0")
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.url().scheme() != "https" {
-                // 禁止 302 跳到其他协议
-                attempt.error("仅允许 https 重定向")
-            } else if attempt.previous().len() > 3 {
-                attempt.stop()
-            } else {
-                attempt.follow()
-            }
-        }))
-        .build()
-        .map_err(|e| AppError::internal(format!("构建 HTTP 客户端失败：{e}")))
+/// 全局复用的 HTTP 客户端：连接池在整个进程生命周期内共享，
+/// 避免「每个订阅源 / 每次同步都重建连接池」（§10.1 订阅网络请求优化）。
+/// `https_only(true)` 保证 TLS 校验开启且不会降级到 http；连接超时与整体超时分离。
+static CLIENT: OnceLock<std::result::Result<reqwest::blocking::Client, String>> = OnceLock::new();
+
+fn client() -> Result<&'static reqwest::blocking::Client> {
+    let cell = CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .timeout(HTTP_TIMEOUT)
+            .connect_timeout(Duration::from_secs(10))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(4)
+            .https_only(true) // 只允许 https，且使用默认 TLS 证书校验（不关闭验证）
+            .user_agent("SuNet/1.0")
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.url().scheme() != "https" {
+                    // 禁止 302 跳到其他协议
+                    attempt.error("仅允许 https 重定向")
+                } else if attempt.previous().len() > 3 {
+                    attempt.stop()
+                } else {
+                    attempt.follow()
+                }
+            }))
+            .build()
+            .map_err(|e| e.to_string())
+    });
+    match cell {
+        Ok(c) => Ok(c),
+        Err(e) => Err(AppError::internal(format!("构建 HTTP 客户端失败：{e}"))),
+    }
 }
 
 fn fetch(url: &str) -> Result<(String, u16)> {
     if !url.starts_with("https://") {
         return Err(AppError::coded(E6002).with_detail(format!("仅接受 https 地址：{url}")));
     }
+    // 有界重试：仅对「传输层错误」再试 1 次（最多 2 次尝试）；
+    // HTTP 非 2xx / 响应过大 / 读取失败不重试。主流程本身还会在主源失败后切镜像，
+    // 因此单个 URL 的尝试次数上限恒为 2，绝不无限重试。
+    let mut last: Option<AppError> = None;
+    for attempt in 0..2u32 {
+        match fetch_once(url) {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                let transport = e
+                    .detail
+                    .as_deref()
+                    .map(|d| d.starts_with("请求失败"))
+                    .unwrap_or(false);
+                if attempt == 0 && transport {
+                    log::warn!(target: "subscribe", "订阅请求传输失败，300ms 后重试一次：{e}");
+                    std::thread::sleep(Duration::from_millis(300));
+                    last = Some(e);
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| AppError::coded(E6001)))
+}
+
+fn fetch_once(url: &str) -> Result<(String, u16)> {
     let c = client()?;
     let resp = c
         .get(url)
@@ -261,7 +304,15 @@ pub fn compute_change(old: &[HostsEntry], new: &[HostsEntry], first_import: bool
         .flat_map(|e| e.hostnames())
         .filter(|h| dns_presets::is_sensitive(h))
         .collect();
-    let risky = changed.iter().filter(|c| c.sensitive).count() + sensitive_added.len();
+    // 删除敏感域名同样是危险变更（旧实现只看新增与修改，删除被漏掉）
+    let sensitive_removed: Vec<String> = removed
+        .iter()
+        .flat_map(|e| e.hostnames())
+        .filter(|h| dns_presets::is_sensitive(h))
+        .collect();
+    let risky = changed.iter().filter(|c| c.sensitive).count()
+        + sensitive_added.len()
+        + sensitive_removed.len();
 
     StagedChange {
         created_at: chrono::Local::now().to_rfc3339(),
@@ -272,7 +323,34 @@ pub fn compute_change(old: &[HostsEntry], new: &[HostsEntry], first_import: bool
         risky_count: risky,
         first_import,
         sensitive_added,
+        sensitive_removed,
+        base_hash: entries_fingerprint(old),
     }
+}
+
+/// 条目集合的稳定指纹（FNV-1a 64，十六进制）。用于判断「暂存所基于的旧数据」
+/// 是否仍是当前数据，防止旧 staged 覆盖新 entries。
+fn entries_fingerprint(entries: &[HostsEntry]) -> String {
+    let mut rows: Vec<String> = entries
+        .iter()
+        .map(|e| format!("{}\t{}", e.hostname.to_ascii_lowercase(), e.ip))
+        .collect();
+    rows.sort();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for row in rows {
+        for b in row.as_bytes() {
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= b'\n' as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// 暂存是否仍与当前条目一致（不一致 = 已过期，不得提交）
+fn staged_is_fresh(staged: &StagedChange, current: &[HostsEntry]) -> bool {
+    staged.base_hash.is_empty() || staged.base_hash == entries_fingerprint(current)
 }
 
 /// 变更是否需要用户确认（§10.1：首次导入，或变更 > 总量 20%）
@@ -281,9 +359,15 @@ pub fn needs_confirm(change: &StagedChange, old_total: usize) -> bool {
     if change.first_import || old_total == 0 {
         return true;
     }
+    // 只要存在任一敏感域名的新增/修改/删除，就必须人工确认 ——
+    // 不允许大量普通变更把少量敏感变更"稀释"到比例阈值以下。
+    if change.risky_count > 0 {
+        return true;
+    }
     let touched = change.added.len() + change.changed.len() + change.removed.len();
-    let base = change.total_after.max(old_total).max(1);
-    touched * 100 / base > 20
+    let base = change.total_after.max(old_total).max(1) as u64;
+    // 交叉相乘避免整数除法丢失精度（touched/base > 20% ⇔ touched*100 > 20*base）
+    (touched as u64) * 100 > 20 * base
 }
 
 // ---------------------------------------------------------------------------
@@ -291,6 +375,9 @@ pub fn needs_confirm(change: &StagedChange, old_total: usize) -> bool {
 // ---------------------------------------------------------------------------
 
 pub fn sync(state: &AppState, source_id: &str) -> Result<SyncResult> {
+    // 并发同步串行化：同一时刻只允许一个同步/提交改动订阅数据，
+    // 避免两个 sync 交错写暂存或覆盖彼此结果（§10.1 并发同步）
+    let _guard = state.lock_subscribe()?;
     let cfg = state.cfg_clone()?;
     let source: Source = cfg
         .sources
@@ -428,8 +515,8 @@ pub fn sync(state: &AppState, source_id: &str) -> Result<SyncResult> {
         });
     }
 
-    // 变更很小 → 直接采用
-    write_entries(state, source_id, parsed, false)?;
+    // 变更很小 → 直接采用；清除任何旧暂存，避免过期 staged 之后覆盖新数据
+    write_entries(state, source_id, parsed, true)?;
     update_source_meta(state, source_id, "ok")?;
     Ok(SyncResult {
         source_id: source_id.to_string(),
@@ -449,6 +536,7 @@ pub fn sync(state: &AppState, source_id: &str) -> Result<SyncResult> {
 
 /// 用户确认后提交暂存变更（include_sensitive = 是否接受敏感域名变更）
 pub fn commit(state: &AppState, source_id: &str, include_sensitive: bool) -> Result<usize> {
+    let _guard = state.lock_subscribe()?;
     let staged = state.with_cfg_mut(|c| {
         let se = c
             .source_mut(source_id)
@@ -462,6 +550,13 @@ pub fn commit(state: &AppState, source_id: &str, include_sensitive: bool) -> Res
 
     let cfg = state.cfg_clone()?;
     let mut entries = cfg.source_entries_of(source_id);
+
+    // 并发/过期保护：确认前数据若已变化（另一次同步写了新条目），
+    // 这份暂存就作废，绝不允许旧 staged 覆盖新 entries。
+    if !staged_is_fresh(&staged, &entries) {
+        return Err(AppError::coded(E6002)
+            .with_detail("待确认的订阅变更已过期（确认前数据已变化），请重新同步后再确认"));
+    }
 
     // 删除
     let removed: std::collections::HashSet<String> = staged
@@ -584,6 +679,9 @@ pub fn sync_all_if_due(state: &AppState) -> bool {
         return false;
     };
     let now = chrono::Local::now();
+    let mut any_due = false;
+    // 修复：旧实现遇到第一个到点源就 return，导致其余到点源永远不同步。
+    // 现在逐个处理所有到点源（sync 内部已串行化，互不交错）。
     for s in cfg.sources.iter().filter(|s| s.enabled) {
         let due = match s
             .last_sync
@@ -597,13 +695,13 @@ pub fn sync_all_if_due(state: &AppState) -> bool {
             None => true,
         };
         if due {
+            any_due = true;
             if let Err(e) = sync(state, &s.id) {
                 log::warn!(target: "subscribe", "启动时同步 {} 失败：{e}", s.name);
             }
-            return true;
         }
     }
-    false
+    any_due
 }
 
 pub fn sync_all(state: &AppState) -> Vec<SyncResult> {
@@ -737,5 +835,55 @@ mod tests {
     #[test]
     fn http_url_rejected() {
         assert!(fetch("http://example.com/hosts").is_err());
+    }
+
+    #[test]
+    fn small_sensitive_change_forces_confirm() {
+        let mut old: Vec<HostsEntry> = (0..100)
+            .map(|i| HostsEntry::new("1.1.1.1", &format!("h{i}.com")))
+            .collect();
+        old.push(HostsEntry::new("1.2.3.4", "icbc.com.cn"));
+        let mut new = old.clone();
+        new.retain(|e| e.hostname != "icbc.com.cn"); // 删除一个敏感域名
+        new.push(HostsEntry::new("1.1.1.1", "normal-new.com"));
+        let ch = compute_change(&old, &new, false);
+        assert!(ch.risky_count >= 1, "少量敏感变更必须计入 risky");
+        assert!(
+            ch.sensitive_removed.iter().any(|h| h == "icbc.com.cn"),
+            "删除敏感域名必须被记录：{:?}",
+            ch.sensitive_removed
+        );
+        assert!(
+            needs_confirm(&ch, old.len()),
+            "敏感变更即使比例很小也必须确认"
+        );
+    }
+
+    #[test]
+    fn staged_freshness_and_fingerprint() {
+        let entries = vec![
+            HostsEntry::new("1.1.1.1", "a.com"),
+            HostsEntry::new("2.2.2.2", "b.com"),
+        ];
+        let fp = entries_fingerprint(&entries);
+        assert_eq!(fp.len(), 16, "FNV-1a 64-bit 十六进制为 16 位");
+        let mut rev = entries.clone();
+        rev.reverse();
+        assert_eq!(entries_fingerprint(&rev), fp, "指纹必须与条目顺序无关");
+
+        let old_entries = vec![HostsEntry::new("1.1.1.1", "a.com")];
+        let ch = compute_change(&old_entries, &entries, false);
+        assert_eq!(
+            ch.base_hash,
+            entries_fingerprint(&old_entries),
+            "base_hash 应等于旧条目指纹"
+        );
+        assert!(staged_is_fresh(&ch, &old_entries), "与旧数据一致则新鲜");
+        assert!(!staged_is_fresh(&ch, &entries), "数据已变化则 staged 过期");
+
+        // base_hash 为空的旧数据按兼容策略视为新鲜（历史 staged 无此字段）
+        let mut legacy = ch.clone();
+        legacy.base_hash = String::new();
+        assert!(staged_is_fresh(&legacy, &entries));
     }
 }

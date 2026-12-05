@@ -154,7 +154,7 @@ class SnapshotAndCliTests(unittest.TestCase):
             with open(baseline, "w", encoding="utf-8") as fh:
                 fh.write('{"old": true}')
             with mock.patch.object(core, "state_dir", return_value=directory), \
-                    mock.patch.object(core.os, "replace", side_effect=OSError("disk")):
+                    mock.patch.object(core.os, "link", side_effect=OSError("disk")):
                 with self.assertRaises(OSError):
                     core.save_snapshot([{"id": "dns", "current": {}}])
             with open(baseline, encoding="utf-8") as fh:
@@ -513,6 +513,70 @@ class WindowsBackendTests(unittest.TestCase):
         self.assertEqual(len(section["plan"]), 1)
         self.assertFalse(section["plan"][0]["needs_admin"])
         self.assertTrue(section["plan"][0]["undo"])
+
+
+class Phase4SecurityTests(unittest.TestCase):
+    def test_snapshot_unique_id_checksum_and_tamper_detected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch.object(core, "state_dir", return_value=directory):
+                path = core.save_snapshot([{"id": "dns", "current": {"servers": ["1.1.1.1"]}}])
+                with open(path, encoding="utf-8") as fh:
+                    data = json.load(fh)
+                self.assertTrue(data.get("id"))
+                self.assertTrue(data.get("checksum"))
+                self.assertEqual(len(data.get("plan_fingerprint", "")), 64)
+                data["sections"]["dns"]["servers"] = ["6.6.6.6"]
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump(data, fh)
+                with self.assertRaisesRegex(ValueError, "校验失败"):
+                    core.load_snapshot("latest")
+
+    def test_empty_rollback_is_rejected(self):
+        output = io.StringIO()
+        with mock.patch.object(core, "load_backend", return_value=mock.Mock(id="fake")), \
+                mock.patch.object(core, "load_snapshot", return_value=({"sections": {}}, "s.json")), \
+                mock.patch.object(core, "rollback_ops", return_value=[]), \
+                mock.patch.object(core, "execute", return_value=[]), \
+                contextlib.redirect_stdout(output):
+            code = netopt.main(["--json", "rollback", "--commit"])
+        doc = json.loads(output.getvalue())
+        self.assertEqual(code, core.EXIT_FAIL)
+        self.assertIn("空回滚", doc["error"])
+
+    def test_rollback_error_result_is_not_success(self):
+        output = io.StringIO()
+        rec = [{"section": "rollback", "desc": "x", "argv": [], "phase": "rollback",
+                "restorable": False, "result": "rollback_error", "stderr": "boom"}]
+        with mock.patch.object(core, "load_backend", return_value=mock.Mock(id="fake")), \
+                mock.patch.object(core, "load_snapshot", return_value=({"sections": {"dns": {}}}, "s.json")), \
+                mock.patch.object(core, "rollback_ops", return_value=[{"desc": "x", "argv": ["x"]}]), \
+                mock.patch.object(core, "execute", return_value=rec), \
+                contextlib.redirect_stdout(output):
+            code = netopt.main(["--json", "rollback", "--commit"])
+        self.assertEqual(code, core.EXIT_FAIL)
+
+    def test_dns_probe_many_bounded_ordered_and_error_isolated(self):
+        servers = ["a", "b", "c"]
+
+        def fake_probe(srv, name="x", timeout=2.0):
+            if srv == "b":
+                raise OSError("boom")
+            return (srv != "c"), 12.0, "ok"
+
+        with mock.patch.object(core, "dns_probe", side_effect=fake_probe):
+            out = core.dns_probe_many(servers, max_workers=2)
+        self.assertEqual([o["server"] for o in out], ["a", "b", "c"])
+        self.assertTrue(out[0]["alive"])
+        self.assertFalse(out[1]["alive"])
+        self.assertIn("boom", out[1]["detail"])
+        self.assertFalse(out[2]["alive"])
+
+    def test_resolve_trusted_command_is_absolute_unwritable(self):
+        name = "powershell" if os.name == "nt" else "ls"
+        path = core.resolve_trusted_command(name)
+        self.assertIsNotNone(path)
+        self.assertTrue(os.path.isabs(path))
+        self.assertFalse(core._is_user_writable(path))
 
 
 if __name__ == "__main__":

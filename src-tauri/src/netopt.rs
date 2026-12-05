@@ -58,23 +58,23 @@ const SCRIPTS: &[(&str, &str)] = &[
 const SCRIPT_MANIFEST: &[(&str, &str)] = &[
     (
         "netopt.py",
-        "4a4ccf189cbda5959c393ab541878ca5bf3e466cb3aa330a16f7b8e8cf83a2e7",
+        "04bb671458601b952f6f0a246332a5a676f3aed85940f45877ca02c7de283359",
     ),
     (
         "netopt_core.py",
-        "3aa0944fe3878db2bf5cca65677f104e6afe77b71b3a1b4fe8307dc2b57c4f55",
+        "590c844b44748dea9767d968fbc50df108460e1b39e060df2d1fe3e769079a11",
     ),
     (
         "backend_macos.py",
-        "0d5ea1d833cf13f2f68b4d7348ef81b47db5538c5efe594601b2505a2f71fe82",
+        "415be7fb6f4be46523bb3ec9cdd3a78ce4001bbd63bdd18381a002b7f1317b76",
     ),
     (
         "backend_linux.py",
-        "47e641da3f3666b636dba5f16e5c9bb1fa011b99b6179374b4ad9c25ee3cb85a",
+        "1e1e87c1f2932e18522beb89f298587d0d501065472db3ad2f54b58067b9ede8",
     ),
     (
         "backend_windows.py",
-        "595b75aec42131f28fb97ca1d373d0d6d565d73ece160d766aa7024dc53eef80",
+        "7bc9e587c6f414003681362494add63db151e161380bef90ddc68561471c9892",
     ),
 ];
 
@@ -1038,12 +1038,18 @@ pub fn rollback_elevated(data: &Value) -> crate::ipc::TaskOutput {
         });
     }
     if actions.is_empty() {
+        // 空回滚计划绝不能被当成「回滚成功」：没有可执行回退项时无法确认已恢复，
+        // 必须按失败上报（§三.4）。
         out.steps.push(crate::ipc::ApplyStep {
             kind: "netopt".into(),
-            applied: true,
-            verified: true,
-            message: "快照中没有需要回滚的项".into(),
+            applied: false,
+            verified: false,
+            message: "回滚计划为空（没有可执行的回退项），无法确认已恢复".into(),
         });
+        out.ok = false;
+        out.error = Some(
+            AppError::coded(crate::error::E4003).with_detail("回滚计划为空，无法确认系统已恢复"),
+        );
     }
     if doc["error"].is_string() {
         out.ok = false;

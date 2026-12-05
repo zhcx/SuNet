@@ -286,6 +286,13 @@ pub struct StagedChange {
     /// 新增条目中命中敏感域名清单的 hostname（界面高亮为危险变更）
     #[serde(default)]
     pub sensitive_added: Vec<String>,
+    /// 删除条目中命中敏感域名清单的 hostname（删除敏感域名同样是危险变更）
+    #[serde(default)]
+    pub sensitive_removed: Vec<String>,
+    /// 生成暂存时「旧条目」的指纹。commit 前必须与当前条目指纹一致，
+    /// 否则视为暂存已过期（防止旧暂存覆盖新同步的数据，§10.1 并发同步）
+    #[serde(default)]
+    pub base_hash: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]

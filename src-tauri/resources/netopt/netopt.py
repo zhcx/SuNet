@@ -139,7 +139,14 @@ def main(argv=None):
         return doc["exit_code"]
 
     if cmd == "rollback":
-        snap, path = core.load_snapshot(args.to)
+        try:
+            snap, path = core.load_snapshot(args.to)
+        except ValueError as exc:
+            doc = {"schema": core.SCHEMA, "version": core.VERSION, "generated_at": core.now_iso(),
+                   "mode": "rollback", "platform": core.platform_info(backend),
+                   "error": "快照损坏：%s" % exc, "exit_code": core.EXIT_FAIL}
+            emit(doc, fmt)
+            return core.EXIT_FAIL
         if not snap:
             doc = {"schema": core.SCHEMA, "version": core.VERSION, "generated_at": core.now_iso(),
                    "mode": "rollback", "platform": core.platform_info(backend),
@@ -161,9 +168,18 @@ def main(argv=None):
                                commit=args.commit, admin=core.is_admin())
         doc = {"schema": core.SCHEMA, "version": core.VERSION, "generated_at": core.now_iso(),
                "mode": "rollback", "platform": core.platform_info(backend),
-               "snapshot": path, "actions": records,
-               "exit_code": core.EXIT_OK if all(r["result"] in ("applied", "planned") for r in records)
-               else core.EXIT_FAIL}
+               "snapshot": path, "actions": records}
+        # §三.4：空回滚列表不得认定为成功
+        if not ops:
+            doc["error"] = "快照中没有可回收的操作，拒绝将空回滚视为成功"
+            doc["exit_code"] = core.EXIT_FAIL
+        elif not records:
+            doc["error"] = "没有产生任何回收动作，拒绝将空回滚视为成功"
+            doc["exit_code"] = core.EXIT_FAIL
+        elif all(r["result"] in ("applied", "planned") for r in records):
+            doc["exit_code"] = core.EXIT_OK
+        else:
+            doc["exit_code"] = core.EXIT_FAIL
         emit(doc, fmt)
         return doc["exit_code"]
 

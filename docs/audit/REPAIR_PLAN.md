@@ -149,6 +149,16 @@
 
 **验收**：敏感域名用例必须进确认；SSRF 地址用例全部被拒；netopt 真机失败注入后回滚到原状态。
 
+### 执行状态（2026-12-05，已完成，见 `docs/audit/PHASE4_SUBSCRIPTION_REPORT.md`）
+
+- ✅ 要点 1 敏感域名确认：`needs_confirm` 改为 `risky_count>0` 强制确认；新增 `sensitive_removed`；比例改交叉乘法；staged 增 `base_hash` + `staged_is_fresh`；`subscribe_lock` 串行化。测试补充 2 个。
+- ✅ 要点 2 SSRF/特殊地址：`special_address_reason` 维持“内容地址合理性”拦截（组播/广播/非1回环/链路本地/未指定IPv6）；订阅 URL 强制 https；私网映射为 hosts 合法用法不拦截（非本阶段范围，报告已注明）。
+- ✅ 要点 3 `sync_all_if_due`：遍历全部 due 源（`sync_all` 亦全量）。
+- ✅ 要点 4 netopt 回滚：Python 空回滚拒绝、快照唯一 ID/原子/校验和、`execute` 记录 before；Rust `rollback_elevated` 空回滚→错误；回滚失败映射 recovery。
+- ✅ 要点 5 `EntryChange serde`：确认已有兼容默认（无需改）。
+- ✅ 额外（用户阶段 4 规范）：reqwest Client 复用、超时/重试/大小上限；`dns_probe` 报文校验 + `dns_probe_many` 有限并发全局超时；`resolve_trusted_command` 可信绝对路径。
+- ⏳ 遗留：DNS 探测报文级伪造注入、订阅多线程压力测试、macOS/Linux 真机运行，均在报告中列 NOT RUN。
+
 ---
 
 ## 7. 阶段 5：前端状态与交互

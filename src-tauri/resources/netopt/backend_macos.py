@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 
-from netopt_core import dns_probe, finding, log, op, run, section, status_from
+from netopt_core import dns_probe, dns_probe_many, finding, log, op, run, section, status_from
 
 
 class Backend:
@@ -91,9 +91,9 @@ class Backend:
         servers, source = self._dns_servers()
         findings, measured = [], []
 
-        for srv in servers[:4]:
-            alive, rtt, detail = dns_probe(srv)
-            measured.append({"server": srv, "alive": alive, "rtt_ms": rtt, "detail": detail})
+        measured = dns_probe_many(servers[:4])
+        for m in measured:
+            srv, alive, rtt, detail = m["server"], m["alive"], m["rtt_ms"], m["detail"]
             if not alive:
                 findings.append(finding(
                     "dns.unreachable", "fail",

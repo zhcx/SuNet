@@ -9,7 +9,7 @@ from __future__ import annotations
 import fnmatch
 import json
 
-from netopt_core import dns_probe, finding, op, run, section, status_from
+from netopt_core import dns_probe, dns_probe_many, finding, op, run, section, status_from
 
 PS = ["powershell", "-NoProfile", "-NonInteractive", "-Command"]
 PROXY_KEY = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings"
@@ -183,9 +183,9 @@ class Backend:
         findings.append(finding("route." + diagnostic,
                                 "warn" if diagnostic == "multiple_default_routes" else "info",
                                 route_messages.get(diagnostic, diagnostic)))
-        for srv in servers[:4]:
-            alive, rtt, detail = dns_probe(srv)
-            measured.append({"server": srv, "alive": alive, "rtt_ms": rtt, "detail": detail})
+        measured = dns_probe_many(servers[:4])
+        for m in measured:
+            srv, alive, rtt, detail = m["server"], m["alive"], m["rtt_ms"], m["detail"]
             if not alive:
                 findings.append(finding("dns.unreachable", "fail",
                                         "%s 无响应（%s）" % (srv, detail), server=srv))

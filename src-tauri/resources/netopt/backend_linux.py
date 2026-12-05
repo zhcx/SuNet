@@ -10,7 +10,7 @@ import os
 import re
 import shutil
 
-from netopt_core import dns_probe, finding, op, run, section, status_from
+from netopt_core import dns_probe, dns_probe_many, finding, op, run, section, status_from
 
 
 class Backend:
@@ -73,9 +73,9 @@ class Backend:
                            findings=[finding("dns.none", "warn", "未读到任何解析器配置")])
 
         measured, findings = [], []
-        for srv in servers[:4]:
-            alive, rtt, detail = dns_probe(srv)
-            measured.append({"server": srv, "alive": alive, "rtt_ms": rtt, "detail": detail})
+        measured = dns_probe_many(servers[:4])
+        for m in measured:
+            srv, alive, rtt, detail = m["server"], m["alive"], m["rtt_ms"], m["detail"]
             if not alive:
                 findings.append(finding("dns.unreachable", "fail",
                                         "%s 无响应（%s）" % (srv, detail), server=srv))
