@@ -29,23 +29,23 @@ pub fn plist_xml() -> String {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-\t<key>Label</key>
-\t<string>{label}</string>
-\t<key>ProgramArguments</key>
-\t<array>
-\t\t<string>{bin}</string>
-\t\t<string>--helper-daemon</string>
-\t</array>
-\t<key>RunAtLoad</key>
-\t<true/>
-\t<key>KeepAlive</key>
-\t<true/>
-\t<key>ProcessType</key>
-\t<string>Background</string>
-\t<key>StandardOutPath</key>
-\t<string>{log}</string>
-\t<key>StandardErrorPath</key>
-\t<string>{log}</string>
+  <key>Label</key>
+  <string>{label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{bin}</string>
+    <string>--helper-daemon</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>{log}</string>
+  <key>StandardErrorPath</key>
+  <string>{log}</string>
 </dict>
 </plist>
 "#
@@ -353,4 +353,50 @@ fn set_owner_mode(path: &Path, mode: u32) -> Result<()> {
         AppError::internal(format!("chmod({}, {mode:o}) 失败：{e}", path.display()))
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plist_xml;
+
+    /// 回归：plist 必须是合法 XML。曾经用原始字符串写 `\t` 缩进，
+    /// 原始字符串不解析转义，`\t` 变成字面反斜杠+t，导致 launchd
+    /// 报 “Invalid property list”，`launchctl bootstrap` 返回 5（I/O error）。
+    #[test]
+    fn plist_xml_is_well_formed() {
+        let xml = plist_xml();
+        assert!(xml.starts_with("<?xml "), "应以 XML 声明开头");
+        assert!(
+            !xml.contains('\\'),
+            "plist 中不应出现反斜杠（原始字符串未解析转义会写坏 XML）"
+        );
+        assert!(xml.contains("<key>Label</key>"));
+        assert!(xml.contains(&format!("<string>{}</string>", crate::helper::LABEL)));
+        assert!(xml.contains("<string>--helper-daemon</string>"));
+        assert!(xml.trim_end().ends_with("</plist>"));
+    }
+
+    /// macOS 上用系统 plutil 做权威校验，确保 launchd 能解析。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plist_xml_passes_plutil() {
+        use std::io::Write;
+        let path =
+            std::env::temp_dir().join(format!("sunet-plist-test-{}.plist", std::process::id()));
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(plist_xml().as_bytes()).unwrap();
+        }
+        let out = std::process::Command::new("/usr/bin/plutil")
+            .args(["-lint", path.to_str().unwrap()])
+            .output()
+            .expect("运行 plutil 失败");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            out.status.success(),
+            "plutil -lint 失败：{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
