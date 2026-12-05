@@ -8,6 +8,10 @@
 
 import { api, errText, type NetoptSection, type NetoptView } from "./api";
 import * as ui from "./ui";
+import { isPlanChanged, summarize } from "./netopt-summary";
+
+export { isPlanChanged, planPreview, summarize } from "./netopt-summary";
+export type { Issue, OptimizeSummary } from "./netopt-summary";
 
 const STATUS_TEXT: Record<string, string> = {
   ok: "正常",
@@ -21,54 +25,6 @@ const LEVEL_TEXT: Record<string, string> = { warn: "注意", fail: "故障" };
 
 function statusText(status: string): string {
   return STATUS_TEXT[status] ?? status;
-}
-
-export interface Issue {
-  section: string;
-  level: "warn" | "fail";
-  message: string;
-}
-
-export interface OptimizeSummary {
-  /** 一行总览：`1 项注意 · 1 项故障`，全好时是"全部正常" */
-  headline: string;
-  /** 需要用户知道的问题（warn / fail） */
-  issues: Issue[];
-  /** 将要执行的变更（netopt 计划里的 desc） */
-  plans: string[];
-  /** 有可执行的变更 */
-  actionable: boolean;
-}
-
-export function summarize(v: NetoptView): OptimizeSummary {
-  const issues: Issue[] = [];
-  const plans: string[] = [];
-  for (const sec of v.sections) {
-    for (const f of sec.findings) {
-      if (f.level === "warn" || f.level === "fail") {
-        issues.push({ section: sec.title, level: f.level, message: f.message });
-      }
-    }
-    for (const p of sec.plan) plans.push(p.desc);
-  }
-  const parts: string[] = [];
-  if (v.summary.warn) parts.push(`${v.summary.warn} 项注意`);
-  if (v.summary.fail) parts.push(`${v.summary.fail} 项故障`);
-  if (v.summary.unsupported) parts.push(`${v.summary.unsupported} 项不支持`);
-  return {
-    headline: parts.length ? parts.join(" · ") : "全部正常",
-    issues,
-    plans,
-    actionable: plans.length > 0,
-  };
-}
-
-/** 一句话说清"这次会改什么"，给确认条 / 弹层当引导文案 */
-export function planPreview(s: OptimizeSummary, limit = 3): string {
-  if (!s.plans.length) return "没有需要改动的项";
-  const head = s.plans.slice(0, limit).join("；");
-  const more = s.plans.length > limit ? `等 ${s.plans.length} 项` : "";
-  return `${head}${more}`;
 }
 
 /** 逐子系统的状态行（主窗口弹层用） */
@@ -123,12 +79,42 @@ export async function openOptimizeModal(refresh: () => Promise<void>): Promise<v
   const cancel = document.createElement("button");
   cancel.textContent = "关闭";
   cancel.addEventListener("click", close);
+  const latest = document.createElement("button");
+  latest.textContent = "回滚最近一次";
+  latest.disabled = true;
+  const baseline = document.createElement("button");
+  baseline.textContent = "回滚到基线";
+  baseline.disabled = true;
   const go = document.createElement("button");
   go.className = "primary";
   go.textContent = "一键优化";
   go.disabled = true;
-  bar.append(cancel, go);
+  bar.append(cancel, latest, baseline, go);
   box.appendChild(bar);
+
+  const rollback = async (to: "latest" | "baseline") => {
+    const yes = await ui.confirmModal({
+      title: to === "baseline" ? "回滚到首次优化前的基线？" : "回滚最近一次网络优化？",
+      body: "将按 netopt 快照恢复网络配置。此操作本身也会修改系统设置，执行前会再次进行权限与计划检查。",
+      confirmText: "确认回滚",
+      danger: true,
+    });
+    if (!yes) return;
+    latest.disabled = true;
+    baseline.disabled = true;
+    try {
+      const r = await api.netoptRollback(to);
+      close();
+      ui.showReport(r, r.ok ? "网络优化已回滚" : "网络优化回滚结果");
+      await refresh();
+    } catch (e) {
+      ui.toast("error", "回滚失败", errText(e));
+      latest.disabled = false;
+      baseline.disabled = false;
+    }
+  };
+  latest.addEventListener("click", () => void rollback("latest"));
+  baseline.addEventListener("click", () => void rollback("baseline"));
 
   let view: NetoptView;
   try {
@@ -144,12 +130,19 @@ export async function openOptimizeModal(refresh: () => Promise<void>): Promise<v
     lead.textContent = view.error ?? "网络优化组件不可用";
     return;
   }
+  latest.disabled = false;
+  baseline.disabled = false;
+  if (!view.plan_fingerprint) {
+    lead.className = "error-text";
+    lead.textContent = "巡检结果缺少计划指纹，已拒绝执行；请升级内嵌网络优化组件后重试。";
+    return;
+  }
 
   const s = summarize(view);
   lead.textContent = [
     `巡检结果：${s.headline}`,
     s.actionable
-      ? `发现 ${s.plans.length} 项可优化，点「一键优化」后需要一次管理员授权。`
+      ? `发现 ${s.plans.length} 项可优化，确认后${view.needs_admin ? "需要管理员权限" : "将以普通权限本地执行"}。`
       : "当前配置已符合建议，无需改动。",
   ].join("\n");
   detail.replaceChildren(sectionRows(view));
@@ -159,7 +152,12 @@ export async function openOptimizeModal(refresh: () => Promise<void>): Promise<v
     plan.className = "muted";
     plan.style.marginTop = "12px";
     plan.style.whiteSpace = "pre-wrap";
-    plan.textContent = `将执行：\n${s.plans.map((p) => `· ${p}`).join("\n")}`;
+    plan.textContent = [
+      "将执行：",
+      ...view.sections.flatMap((sec) => sec.plan.map((p) =>
+        `· ${p.desc}${p.restorable ? "" : "（无法自动回滚）"}`,
+      )),
+    ].join("\n");
     detail.appendChild(plan);
   }
 
@@ -168,12 +166,24 @@ export async function openOptimizeModal(refresh: () => Promise<void>): Promise<v
     go.disabled = true;
     go.setAttribute("aria-busy", "true");
     try {
-      const r = await api.netoptOptimize();
+      const r = await api.netoptOptimize(null, view.plan_fingerprint);
+      if (isPlanChanged(r)) {
+        close();
+        ui.toast("warn", "计划已变化", "系统状态已改变，请重新巡检并确认；未执行任何写入");
+        await openOptimizeModal(refresh);
+        return;
+      }
       close();
       ui.showReport(r, r.ok ? "网络优化完成" : "网络优化结果");
       await refresh();
     } catch (e) {
-      ui.toast("error", "网络优化失败", errText(e));
+      if (e instanceof Error && e.message.includes("[E4005]")) {
+        close();
+        ui.toast("warn", "计划已变化", "请重新巡检并确认；未执行任何写入");
+        await openOptimizeModal(refresh);
+      } else {
+        ui.toast("error", "网络优化失败", errText(e));
+      }
     } finally {
       go.disabled = false;
       go.removeAttribute("aria-busy");

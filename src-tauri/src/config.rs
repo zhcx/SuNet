@@ -42,7 +42,6 @@ pub struct Shortcuts {
     pub clear_proxy: ShortcutBinding,
 }
 
-
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Autostart {
@@ -234,7 +233,6 @@ pub struct Profile {
     pub dns: ProfileDns,
 }
 
-
 // ---------------------------------------------------------------------------
 // 订阅
 // ---------------------------------------------------------------------------
@@ -309,7 +307,6 @@ pub struct SourceEntries {
 pub struct DnsPresetStore {
     pub custom: Vec<DnsPreset>,
 }
-
 
 fn custom_dns_default() -> DnsPreset {
     DnsPreset {
@@ -544,10 +541,9 @@ pub fn load() -> LoadOutcome {
             Ok(cfg) => {
                 if version != from_version {
                     // 迁移前先备份为 config.v<n>.bak.json（与快照目录分开存放）
-                    if let Err(e) = std::fs::write(
-                        crate::migrate::backup_path_for(from_version),
-                        &text,
-                    ) {
+                    if let Err(e) =
+                        std::fs::write(crate::migrate::backup_path_for(from_version), &text)
+                    {
                         log::warn!(target: "config", "迁移备份写入失败：{e}");
                     }
                     log::info!(
@@ -612,7 +608,8 @@ mod tests {
     #[test]
     fn resolve_orders_manual_before_source() {
         let mut cfg = Config::default();
-        cfg.hosts_entries.push(HostsEntry::new("1.1.1.1", "manual.com"));
+        cfg.hosts_entries
+            .push(HostsEntry::new("1.1.1.1", "manual.com"));
         cfg.source_entries.push(SourceEntries {
             source_id: "s1".into(),
             entries: vec![HostsEntry::new("2.2.2.2", "source.com")],

@@ -17,8 +17,7 @@ use tauri::{AppHandle, Manager, State};
 #[tauri::command]
 pub async fn profile_list(state: State<'_, SharedState>) -> Result<Vec<Profile>> {
     let s: Arc<_> = state.inner().clone();
-    crate::cmd::blocking(move || Ok(s.cfg_clone()?.profiles))
-        .await
+    crate::cmd::blocking(move || Ok(s.cfg_clone()?.profiles)).await
 }
 
 #[tauri::command]
@@ -74,11 +73,7 @@ pub async fn profile_delete(
     let list = crate::cmd::blocking(move || {
         s.assert_writable()?;
         let cfg = s.cfg_clone()?;
-        if cfg
-            .profile(&id)
-            .map(|p| p.is_builtin)
-            .unwrap_or(false)
-        {
+        if cfg.profile(&id).map(|p| p.is_builtin).unwrap_or(false) {
             // 内置方案是任何回滚的终点，删掉它回滚就没有安全落点（§7.1）
             return Err(AppError::internal("内置方案「默认 · 直连」不可删除"));
         }
@@ -246,7 +241,11 @@ pub fn hotkey_toggle_direct(app: &AppHandle) {
         // 闸门随线程结束自动释放（出错也一样）
         let _gate = gate;
         match toggle_direct(&state) {
-            Ok(ToggleDirect::Switched { to_direct, name, message }) => {
+            Ok(ToggleDirect::Switched {
+                to_direct,
+                name,
+                message,
+            }) => {
                 // 热键路径不经过任何前端命令，前端唯一的状态刷新入口就是 sunet://report。
                 // 不推报告 → 代理/hosts/DNS 其实已经生效，但主窗口与快捷面板仍显示切换前的方案。
                 crate::cmd::emit_report(&a, &message);
@@ -520,8 +519,7 @@ pub async fn snapshots_diff(id: String) -> Result<DiffReport> {
 #[tauri::command]
 pub async fn sources_list(state: State<'_, SharedState>) -> Result<Vec<Source>> {
     let s: Arc<_> = state.inner().clone();
-    crate::cmd::blocking(move || Ok(s.cfg_clone()?.sources))
-        .await
+    crate::cmd::blocking(move || Ok(s.cfg_clone()?.sources)).await
 }
 
 #[tauri::command]
@@ -540,8 +538,7 @@ pub async fn sources_save(
         if !src.url.starts_with("https://")
             || (!src.mirror.trim().is_empty() && !src.mirror.starts_with("https://"))
         {
-            return Err(AppError::coded(crate::error::E6002)
-                .with_detail("仅接受 https 订阅地址"));
+            return Err(AppError::coded(crate::error::E6002).with_detail("仅接受 https 订阅地址"));
         }
         if src.id.trim().is_empty() {
             src.id = format!("src-{}", uuid::Uuid::new_v4());
@@ -601,8 +598,16 @@ pub async fn sources_sync(
                 "{}：新增 {} / 修改 {} / 删除 {}（危险变更 {} 条）",
                 result.name,
                 result.pending.as_ref().map(|p| p.added.len()).unwrap_or(0),
-                result.pending.as_ref().map(|p| p.changed.len()).unwrap_or(0),
-                result.pending.as_ref().map(|p| p.removed.len()).unwrap_or(0),
+                result
+                    .pending
+                    .as_ref()
+                    .map(|p| p.changed.len())
+                    .unwrap_or(0),
+                result
+                    .pending
+                    .as_ref()
+                    .map(|p| p.removed.len())
+                    .unwrap_or(0),
                 result.pending.as_ref().map(|p| p.risky_count).unwrap_or(0)
             ),
             vec![crate::notify::action("查看变更", "sources:show_diff")],

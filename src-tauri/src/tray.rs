@@ -14,8 +14,8 @@ use crate::state::SharedState;
 use serde::Serialize;
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
-use tauri::Emitter;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::Emitter;
 use tauri::{
     AppHandle, Manager, Monitor, PhysicalPosition, PhysicalSize, Rect, WebviewWindow, Wry,
 };
@@ -285,6 +285,7 @@ fn tray_toggle_proxy(app: &AppHandle) -> Result<(), AppError> {
                         probe: cfg.settings.proxy_probe_before_enable,
                         https,
                         socks,
+                        disable_pac: false,
                     }),
                     strict_verify: false,
                     ..Default::default()

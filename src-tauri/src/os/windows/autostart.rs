@@ -52,16 +52,19 @@ pub fn apply(enable: bool) -> Result<()> {
     // schtasks 的文本按 OEM 代码页输出，必须按 OEM 解码，否则界面上一片方块
     let err_text = decode_console_output(&out.stderr);
     let out_text = decode_console_output(&out.stdout);
-    let detail = if err_text.is_empty() { out_text } else { err_text };
+    let detail = if err_text.is_empty() {
+        out_text
+    } else {
+        err_text
+    };
     log::info!(
         target: "autostart",
         "schtasks（enable={enable}）退出码 {code}：{detail}"
     );
 
     if enable && code != 0 {
-        return Err(AppError::coded(crate::error::E1002).with_detail(format!(
-            "创建计划任务失败（退出码 {code}）：{detail}"
-        )));
+        return Err(AppError::coded(crate::error::E1002)
+            .with_detail(format!("创建计划任务失败（退出码 {code}）：{detail}")));
     }
     // 关闭时「任务不存在」不算错误（幂等）
     Ok(())

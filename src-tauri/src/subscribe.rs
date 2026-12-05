@@ -72,8 +72,7 @@ fn fetch(url: &str) -> Result<(String, u16)> {
     }
     if let Some(len) = resp.content_length() {
         if len > MAX_BODY_BYTES {
-            return Err(AppError::coded(E6003)
-                .with_detail(format!("响应体过大：{} 字节", len)));
+            return Err(AppError::coded(E6003).with_detail(format!("响应体过大：{} 字节", len)));
         }
     }
     let mut buf = String::new();
@@ -237,10 +236,7 @@ pub fn compute_change(old: &[HostsEntry], new: &[HostsEntry], first_import: bool
             None => added.push((*e).clone()),
             Some(old_e) => {
                 if old_e.ip != e.ip {
-                    let sensitive = e
-                        .hostnames()
-                        .iter()
-                        .any(|h| dns_presets::is_sensitive(h));
+                    let sensitive = e.hostnames().iter().any(|h| dns_presets::is_sensitive(h));
                     changed.push(EntryChange {
                         before: (*old_e).clone(),
                         after: (*e).clone(),
@@ -457,9 +453,10 @@ pub fn commit(state: &AppState, source_id: &str, include_sensitive: bool) -> Res
         let se = c
             .source_mut(source_id)
             .ok_or_else(|| AppError::internal("订阅存储不存在"))?;
-        let staged = se.staged.clone().ok_or_else(|| {
-            AppError::internal("没有待确认的变更（可能已提交或已过期）")
-        })?;
+        let staged = se
+            .staged
+            .clone()
+            .ok_or_else(|| AppError::internal("没有待确认的变更（可能已提交或已过期）"))?;
         Ok(staged)
     })?;
 
@@ -563,7 +560,11 @@ fn update_source_meta(state: &AppState, source_id: &str, status: &str) -> Result
                 s.last_sync = Some(now.clone());
             }
         }
-        if let Some(se) = c.source_entries.iter_mut().find(|s| s.source_id == source_id) {
+        if let Some(se) = c
+            .source_entries
+            .iter_mut()
+            .find(|s| s.source_id == source_id)
+        {
             if status == "ok" {
                 se.last_sync = Some(now.clone());
             }
@@ -584,9 +585,11 @@ pub fn sync_all_if_due(state: &AppState) -> bool {
     };
     let now = chrono::Local::now();
     for s in cfg.sources.iter().filter(|s| s.enabled) {
-        let due = match s.last_sync.as_deref().and_then(|t| {
-            chrono::DateTime::parse_from_rfc3339(t).ok()
-        }) {
+        let due = match s
+            .last_sync
+            .as_deref()
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        {
             Some(t) => {
                 let elapsed = now.signed_duration_since(t.with_timezone(&chrono::Local));
                 elapsed.num_hours() >= s.interval_hours.max(1) as i64
@@ -651,7 +654,10 @@ mod tests {
         assert!(names.contains(&"a.com b.com".to_string()));
         assert!(names.contains(&"blocked.com".to_string()), "0.0.0.0 允许");
         assert_eq!(
-            entries.iter().filter(|e| e.hostname == "duplicate.com").count(),
+            entries
+                .iter()
+                .filter(|e| e.hostname == "duplicate.com")
+                .count(),
             1,
             "重复域名只保留首条"
         );
@@ -675,7 +681,8 @@ mod tests {
     #[test]
     fn garbage_body_yields_empty_parse() {
         // 首次导入防线的语义前提：HTML 错误页 / 乱码必须解析出 0 条
-        let (entries, _) = parse_content("<html><body>503 Service Unavailable</body></html>").unwrap();
+        let (entries, _) =
+            parse_content("<html><body>503 Service Unavailable</body></html>").unwrap();
         assert!(entries.is_empty());
     }
 

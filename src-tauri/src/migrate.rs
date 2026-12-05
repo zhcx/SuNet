@@ -62,8 +62,9 @@ fn migrate_v1_to_v2(mut v: Value) -> Result<Value> {
         .collect();
     for builtin in crate::config::builtin_sources() {
         if !existing.contains(&builtin.id) {
-            let val = serde_json::to_value(&builtin)
-                .map_err(|e| AppError::coded(E9002).with_detail(format!("内置源序列化失败：{e}")))?;
+            let val = serde_json::to_value(&builtin).map_err(|e| {
+                AppError::coded(E9002).with_detail(format!("内置源序列化失败：{e}"))
+            })?;
             sources.push(val);
         }
     }

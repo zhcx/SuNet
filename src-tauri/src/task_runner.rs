@@ -8,8 +8,8 @@
 
 use crate::error::{AppError, Result, E1004};
 use crate::ipc::{ApplyStep, Payload, TaskOutput};
-use crate::os::hosts_file::{self, HostsEntry};
 use crate::os::dns_client::{self, AddressFamily};
+use crate::os::hosts_file::{self, HostsEntry};
 use crate::os::system_proxy::{self, ProxyState};
 use serde_json::Value;
 
@@ -82,12 +82,7 @@ pub fn parse_task_arg() -> Option<TaskArgs> {
 /// 提权子进程主流程：执行 → 写结果文件 → 返回退出码
 pub fn run_and_exit(args: TaskArgs) -> i32 {
     // 子进程也要记日志（写到提权身份对应的 %APPDATA%，父进程只记载荷/结果路径）
-    crate::logging::init(
-        &crate::paths::logs_dir(),
-        log::LevelFilter::Info,
-        true,
-        7,
-    );
+    crate::logging::init(&crate::paths::logs_dir(), log::LevelFilter::Info, true, 7);
     let exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
@@ -101,10 +96,7 @@ pub fn run_and_exit(args: TaskArgs) -> i32 {
 
     let result: Result<TaskOutput> = (|| {
         if !KNOWN_TASKS.contains(&args.task.as_str()) {
-            return Err(AppError::coded(E1004).with_detail(format!(
-                "未知任务名：{}",
-                args.task
-            )));
+            return Err(AppError::coded(E1004).with_detail(format!("未知任务名：{}", args.task)));
         }
         let payload: Payload = crate::ipc::read_payload(&args.in_path)?;
         if payload.task != args.task {
@@ -181,9 +173,9 @@ pub fn execute(task: &str, data: &Value) -> TaskOutput {
         // ── 静默提权通道（Windows 计划任务）的安装 / 卸载 ──
         // 装/删一个 `RL HIGHEST` 的计划任务本身就需要管理员，所以只能在提权进程里做。
         "silent_install" | "silent_uninstall" => silent_channel(task == "silent_install"),
-        other => TaskOutput::fail(
-            AppError::coded(E1004).with_detail(format!("未知任务名：{other}")),
-        ),
+        other => {
+            TaskOutput::fail(AppError::coded(E1004).with_detail(format!("未知任务名：{other}")))
+        }
     }
 }
 
@@ -387,9 +379,7 @@ fn hosts_restore(data: &Value) -> TaskOutput {
 fn dns_set(data: &Value) -> TaskOutput {
     let alias = match data["alias"].as_str() {
         Some(a) => a.to_string(),
-        None => {
-            return TaskOutput::fail(AppError::coded(E1004).with_detail("缺少 alias"))
-        }
+        None => return TaskOutput::fail(AppError::coded(E1004).with_detail("缺少 alias")),
     };
     let v4: Option<Vec<String>> = data
         .get("v4")
@@ -398,45 +388,21 @@ fn dns_set(data: &Value) -> TaskOutput {
         .get("v6")
         .and_then(|v| serde_json::from_value(v.clone()).ok());
 
-    let r = crate::critsec::with_critical_section(|| -> Result<Vec<ApplyStep>> {
-        let mut steps = Vec::new();
-        if let Some(list) = v4.as_ref() {
-            match dns_client::set(&alias, AddressFamily::V4, list) {
-                Ok(_) => steps.push(ok_step(
-                    "dns",
-                    if list.is_empty() {
-                        "IPv4 已还原为自动获取".to_string()
-                    } else {
-                        format!("IPv4 → {}", list.join(", "))
-                    },
-                )),
-                Err(e) => return Err(e),
-            }
-        }
-        if let Some(list) = v6.as_ref() {
-            match dns_client::set(&alias, AddressFamily::V6, list) {
-                Ok(_) => steps.push(ok_step(
-                    "dns",
-                    if list.is_empty() {
-                        "IPv6 已还原为自动获取".to_string()
-                    } else {
-                        format!("IPv6 → {}", list.join(", "))
-                    },
-                )),
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(steps)
-    });
-
-    match r {
-        Ok(steps) => TaskOutput {
-            ok: true,
+    match crate::critsec::with_critical_section(|| {
+        Ok(set_dns_families(
+            &alias,
+            v4.as_ref(),
+            v6.as_ref(),
+            |alias, family, list| dns_client::set(alias, family, list),
+        ))
+    }) {
+        Ok((steps, error)) => TaskOutput {
+            ok: error.is_none(),
             steps,
             rolled_back: false,
-            recovery_required: false,
+            recovery_required: error.is_some(),
             extra: Value::Null,
-            error: None,
+            error,
         },
         Err(e) => {
             let mut out = TaskOutput::fail(e.clone());
@@ -444,6 +410,37 @@ fn dns_set(data: &Value) -> TaskOutput {
             out
         }
     }
+}
+
+/// 逐协议族执行 DNS，并保留所有已完成的步骤；部分失败时父事务仍可准确回滚。
+fn set_dns_families(
+    alias: &str,
+    v4: Option<&Vec<String>>,
+    v6: Option<&Vec<String>>,
+    mut set: impl FnMut(&str, AddressFamily, &Vec<String>) -> Result<()>,
+) -> (Vec<ApplyStep>, Option<AppError>) {
+    let mut steps = Vec::new();
+    let mut first_error = None;
+    for (family, list) in [(AddressFamily::V4, v4), (AddressFamily::V6, v6)] {
+        let Some(list) = list else { continue };
+        let result = set(alias, family, list);
+        let message = match &result {
+            Ok(_) if list.is_empty() => format!("{} 已还原为自动获取", family.label()),
+            Ok(_) => format!("{} → {}", family.label(), list.join(", ")),
+            Err(e) => e.to_string(),
+        };
+        match result {
+            Ok(_) => steps.push(ok_step("dns", message)),
+            Err(e) => {
+                steps.push(bad_step("dns", message));
+                first_error = Some(e);
+                // 与批次任务一致：首错即停，避免 IPv4 已失败时再改 IPv6，
+                // 制造更大的部分写入面。已成功的 IPv4 步骤仍交给父事务回滚。
+                break;
+            }
+        }
+    }
+    (steps, first_error)
 }
 
 fn dns_reset(data: &Value) -> TaskOutput {
@@ -485,10 +482,12 @@ fn proxy_write(data: &Value) -> TaskOutput {
     let p: crate::os::ManualProxy = match serde_json::from_value(data.clone()) {
         Ok(p) => p,
         Err(e) => {
-            let mut out = TaskOutput::fail(
-                crate::error::AppError::new(crate::error::E1004, format!("代理载荷解析失败：{e}")),
-            );
-            out.steps.push(bad_step("proxy", format!("代理载荷解析失败：{e}")));
+            let mut out = TaskOutput::fail(crate::error::AppError::new(
+                crate::error::E1004,
+                format!("代理载荷解析失败：{e}"),
+            ));
+            out.steps
+                .push(bad_step("proxy", format!("代理载荷解析失败：{e}")));
             return out;
         }
     };
@@ -573,6 +572,44 @@ mod tests {
     }
 
     #[test]
+    fn dns_partial_success_keeps_ipv4_step() {
+        let (steps, error) = set_dns_families(
+            "Ethernet",
+            Some(&vec!["1.1.1.1".into()]),
+            Some(&vec!["2606:4700:4700::1111".into()]),
+            |_, family, _| {
+                if family == AddressFamily::V4 {
+                    Ok(())
+                } else {
+                    Err(AppError::internal("v6 failed"))
+                }
+            },
+        );
+        assert!(error.is_some());
+        assert_eq!(steps.len(), 2);
+        assert!(steps[0].applied && steps[0].message.contains("IPv4"));
+        assert!(!steps[1].applied && steps[1].message.contains("v6 failed"));
+    }
+
+    #[test]
+    fn dns_ipv4_failure_stops_before_ipv6() {
+        let mut seen = Vec::new();
+        let (steps, error) = set_dns_families(
+            "Ethernet",
+            Some(&vec!["1.1.1.1".into()]),
+            Some(&vec!["2606:4700:4700::1111".into()]),
+            |_, family, _| {
+                seen.push(family);
+                Err(AppError::internal("v4 failed"))
+            },
+        );
+        assert!(error.is_some());
+        assert_eq!(seen, vec![AddressFamily::V4]);
+        assert_eq!(steps.len(), 1);
+        assert!(!steps[0].applied && steps[0].message.contains("v4 failed"));
+    }
+
+    #[test]
     fn hosts_apply_requires_entries_field() {
         let out = execute("hosts_apply", &serde_json::json!({ "entries": "nope" }));
         assert!(!out.ok);
@@ -608,19 +645,32 @@ mod tests {
             }),
         );
         assert!(!out.ok);
-        assert_eq!(out.steps.len(), 1, "第一个子任务失败后必须停止（第二个不得执行）");
-        assert_eq!(out.steps[0].kind, "batch", "子任务未上报步骤时要补一条失败步骤");
+        assert_eq!(
+            out.steps.len(),
+            1,
+            "第一个子任务失败后必须停止（第二个不得执行）"
+        );
+        assert_eq!(
+            out.steps[0].kind, "batch",
+            "子任务未上报步骤时要补一条失败步骤"
+        );
         assert_eq!(out.error.unwrap().code, E1004);
     }
 
     /// 嵌套 batch 与白名单外的子任务都必须被拒（否则载荷能把子进程拖进自增递归）
     #[test]
     fn batch_rejects_nesting_and_unknown_tasks() {
-        let nested = execute("batch", &serde_json::json!({ "ops": [ { "task": "batch" } ] }));
+        let nested = execute(
+            "batch",
+            &serde_json::json!({ "ops": [ { "task": "batch" } ] }),
+        );
         assert!(!nested.ok);
         assert_eq!(nested.error.unwrap().code, E1004);
 
-        let unknown = execute("batch", &serde_json::json!({ "ops": [ { "task": "rm_rf" } ] }));
+        let unknown = execute(
+            "batch",
+            &serde_json::json!({ "ops": [ { "task": "rm_rf" } ] }),
+        );
         assert!(!unknown.ok);
         assert_eq!(unknown.error.unwrap().code, E1004);
 

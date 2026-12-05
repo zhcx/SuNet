@@ -186,7 +186,7 @@ fn join_server(p: &crate::os::ManualProxy) -> String {
     .join(";")
 }
 
-/// 只写入手动代理三件套（不动 AutoConfigURL）
+/// 写入手动代理三件套（默认不动 AutoConfigURL；`disable_pac=true` 时先停用 PAC）
 ///
 /// WinINET 用一个 `ProxyServer` 值承载全部协议：只有 HTTP 时写裸 `host:port`
 /// （与 0.0.3 前一致）；配了 HTTPS / SOCKS 时写系统代理同款分段语法
@@ -200,6 +200,18 @@ fn join_server(p: &crate::os::ManualProxy) -> String {
 /// 在代理仍开着的时候把落点抽走）。
 pub fn write_manual(p: &crate::os::ManualProxy) -> Result<()> {
     let key = open(false)?;
+    if p.disable_pac {
+        match key.delete_value("AutoConfigURL") {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(crate::error::AppError::new(
+                    E3003,
+                    format!("停用 AutoConfigURL 失败：{e}"),
+                ))
+            }
+        }
+    }
     if !p.enable {
         // 关闭时不看落点：先关开关，再清掉已有的 proxy 字符串（与 macOS 的「三项全关」对齐）
         key.set_value("ProxyEnable", &0u32).map_err(|e| {
@@ -253,10 +265,12 @@ pub fn restore(state: &ProxyState) -> Result<()> {
         key.set_value("ProxyEnable", &0u32).map_err(|e| {
             crate::error::AppError::new(E3003, format!("写入 ProxyEnable 失败：{e}"))
         })?;
-        key.set_value("ProxyServer", &state.server)
-            .map_err(|e| crate::error::AppError::new(E3003, format!("写入 ProxyServer 失败：{e}")))?;
-        key.set_value("ProxyOverride", &state.bypass)
-            .map_err(|e| crate::error::AppError::new(E3003, format!("写入 ProxyOverride 失败：{e}")))?;
+        key.set_value("ProxyServer", &state.server).map_err(|e| {
+            crate::error::AppError::new(E3003, format!("写入 ProxyServer 失败：{e}"))
+        })?;
+        key.set_value("ProxyOverride", &state.bypass).map_err(|e| {
+            crate::error::AppError::new(E3003, format!("写入 ProxyOverride 失败：{e}"))
+        })?;
         return Ok(());
     }
     // ③ 开着：地址 → 绕过列表 → 最后才打开开关
@@ -311,13 +325,11 @@ pub fn verify_manual(want: &crate::os::ManualProxy) -> Result<bool> {
     if !want.enable {
         return Ok(!st.enable && !st.pac_present);
     }
-    Ok(
-        st.enable
-            && !st.pac_present
-            && same_endpoint(st.http_proxy.as_deref(), Some(want.http.as_str()))
-            && same_endpoint(st.https_proxy.as_deref(), want.https.as_deref())
-            && same_endpoint(st.socks_proxy.as_deref(), want.socks.as_deref()),
-    )
+    Ok(st.enable
+        && !st.pac_present
+        && same_endpoint(st.http_proxy.as_deref(), Some(want.http.as_str()))
+        && same_endpoint(st.https_proxy.as_deref(), want.https.as_deref())
+        && same_endpoint(st.socks_proxy.as_deref(), want.socks.as_deref()))
 }
 
 /// `None` / 空串统一成 `None`（逐协议比对用）
@@ -451,7 +463,10 @@ mod tests {
     fn join_server_roundtrip() {
         // 只有 HTTP → 裸串（与 0.0.3 前完全一致）
         assert_eq!(
-            join_server(&crate::os::ManualProxy::http_only("127.0.0.1:7890", "localhost")),
+            join_server(&crate::os::ManualProxy::http_only(
+                "127.0.0.1:7890",
+                "localhost"
+            )),
             "127.0.0.1:7890"
         );
         let p = crate::os::ManualProxy {
@@ -460,15 +475,22 @@ mod tests {
             https: Some("127.0.0.1:7891".into()),
             socks: Some("127.0.0.1:1080".into()),
             bypass: String::new(),
+            ..Default::default()
         };
         let joined = join_server(&p);
-        assert_eq!(joined, "http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:1080");
+        assert_eq!(
+            joined,
+            "http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:1080"
+        );
         // 编码 → 解析闭环
-        assert_eq!(split_server(&joined), (
-            Some("127.0.0.1:7890".into()),
-            Some("127.0.0.1:7891".into()),
-            Some("127.0.0.1:1080".into())
-        ));
+        assert_eq!(
+            split_server(&joined),
+            (
+                Some("127.0.0.1:7890".into()),
+                Some("127.0.0.1:7891".into()),
+                Some("127.0.0.1:1080".into())
+            )
+        );
 
         // 只开 SOCKS（HTTP / HTTPS 关）→ 段里不出现空落点
         let socks_only = crate::os::ManualProxy {
@@ -477,6 +499,7 @@ mod tests {
             https: None,
             socks: Some("127.0.0.1:1080".into()),
             bypass: String::new(),
+            ..Default::default()
         };
         assert_eq!(join_server(&socks_only), "socks=127.0.0.1:1080");
     }
@@ -507,7 +530,10 @@ mod tests {
             parse_server("socks=127.0.0.1:1080"),
             Some(("127.0.0.1".into(), 1080))
         );
-        assert_eq!(parse_server("127.0.0.1:7890"), Some(("127.0.0.1".into(), 7890)));
+        assert_eq!(
+            parse_server("127.0.0.1:7890"),
+            Some(("127.0.0.1".into(), 7890))
+        );
         assert_eq!(parse_server(""), None);
         assert_eq!(parse_server("http=broken"), None);
     }

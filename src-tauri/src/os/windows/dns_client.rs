@@ -117,8 +117,9 @@ pub struct DnsState {
     pub v6: DnsFamilyState,
 }
 
-const GAA_FLAGS: u32 =
-    winapi::GAA_FLAG_SKIP_ANYCAST | winapi::GAA_FLAG_SKIP_MULTICAST | winapi::GAA_FLAG_INCLUDE_GATEWAYS;
+const GAA_FLAGS: u32 = winapi::GAA_FLAG_SKIP_ANYCAST
+    | winapi::GAA_FLAG_SKIP_MULTICAST
+    | winapi::GAA_FLAG_INCLUDE_GATEWAYS;
 /// 官方建议的初始工作缓冲（不足时按返回值扩一倍重试）
 const GAA_BUF_INIT: usize = 15 * 1024;
 
@@ -191,7 +192,8 @@ unsafe fn ansi_to_string(p: *const u8) -> String {
         return String::new();
     }
     let mut wide = vec![0u16; n as usize];
-    let written = winapi::MultiByteToWideChar(winapi::CP_ACP, 0, p, len as i32, wide.as_mut_ptr(), n);
+    let written =
+        winapi::MultiByteToWideChar(winapi::CP_ACP, 0, p, len as i32, wide.as_mut_ptr(), n);
     if written <= 0 {
         return String::new();
     }
@@ -363,9 +365,7 @@ fn enumerate_interfaces() -> Result<Vec<NetInterface>> {
     }
 
     if out.is_empty() {
-        return Err(AppError::internal(
-            "GetAdaptersAddresses 未返回任何网卡",
-        ));
+        return Err(AppError::internal("GetAdaptersAddresses 未返回任何网卡"));
     }
     // 物理且已连接的排前面
     out.sort_by_key(|i| {
@@ -456,10 +456,8 @@ fn validate_servers(family: AddressFamily, servers: &[String]) -> Result<Vec<Str
             Ok(ip) => {
                 let ok = matches!(family, AddressFamily::V4) == ip.is_ipv4();
                 if !ok {
-                    return Err(AppError::coded(E4002).with_detail(format!(
-                        "{} 地址族不匹配：{cleaned}",
-                        family.label()
-                    )));
+                    return Err(AppError::coded(E4002)
+                        .with_detail(format!("{} 地址族不匹配：{cleaned}", family.label())));
                 }
                 out.push(ip.to_string());
             }
@@ -677,18 +675,29 @@ mod tests {
     #[test]
     fn netsh_command_shape() {
         // 首条 set + 后续 add index，别名含空格也必须是单个 name= 令牌
-        let cmds = netsh_set_args("ipv4", "以太网 2", &["119.29.29.29".to_string(), "223.5.5.5".to_string()]);
+        let cmds = netsh_set_args(
+            "ipv4",
+            "以太网 2",
+            &["119.29.29.29".to_string(), "223.5.5.5".to_string()],
+        );
         assert_eq!(cmds.len(), 2);
         assert!(cmds[0].contains(&"set".to_string()));
         assert!(cmds[0].contains(&"dnsservers".to_string()));
-        assert!(cmds[0].contains(&"name=以太网 2".to_string()), "别名含空格必须是完整令牌：{:?}", cmds[0]);
+        assert!(
+            cmds[0].contains(&"name=以太网 2".to_string()),
+            "别名含空格必须是完整令牌：{:?}",
+            cmds[0]
+        );
         assert!(cmds[0].contains(&"address=119.29.29.29".to_string()));
         assert!(cmds[0].contains(&"validate=no".to_string()));
         assert!(cmds[1].contains(&"add".to_string()));
         assert!(cmds[1].contains(&"index=2".to_string()));
 
         // 单地址只产生一条 set
-        assert_eq!(netsh_set_args("ipv6", "X", &["2402:4e00::".to_string()]).len(), 1);
+        assert_eq!(
+            netsh_set_args("ipv6", "X", &["2402:4e00::".to_string()]).len(),
+            1
+        );
 
         // 还原 = source=dhcp
         let reset = netsh_reset_args("ipv6", "X");
@@ -707,7 +716,7 @@ mod tests {
         // 全局单播（2000::/3）+ Preferred + 非 WellKnown → 通过
         assert!(is_v6_global(manual, preferred, &parse("2408:8756::1234")));
         assert!(is_v6_global(3, preferred, &parse("2001:db8::1"))); // DHCP 下发也算
-        // 链路本地 fe80::/10 排除
+                                                                    // 链路本地 fe80::/10 排除
         assert!(!is_v6_global(manual, preferred, &parse("fe80::1")));
         // ULA fc00::/7（fc/fd 开头）排除
         assert!(!is_v6_global(manual, preferred, &parse("fd12:3456::1")));
@@ -715,6 +724,10 @@ mod tests {
         // 未达 Preferred（DAD 进行中 / 重复检测）排除
         assert!(!is_v6_global(manual, tentative, &parse("2408:8756::1234")));
         // WellKnown 前缀排除（与原 PowerShell 规则一致）
-        assert!(!is_v6_global(wellknown, preferred, &parse("2408:8756::1234")));
+        assert!(!is_v6_global(
+            wellknown,
+            preferred,
+            &parse("2408:8756::1234")
+        ));
     }
 }

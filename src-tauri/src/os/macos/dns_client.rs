@@ -395,8 +395,9 @@ fn write_dns(service: &str, list: &[String]) -> Result<()> {
     } else {
         args.extend(list.iter().cloned());
     }
-    net::networksetup(&args)
-        .map_err(|e| AppError::coded(E4001).with_detail(format!("设置 DNS 失败（{service}）：{e}")))?;
+    net::networksetup(&args).map_err(|e| {
+        AppError::coded(E4001).with_detail(format!("设置 DNS 失败（{service}）：{e}"))
+    })?;
     Ok(())
 }
 

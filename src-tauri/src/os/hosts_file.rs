@@ -201,29 +201,31 @@ pub fn parse(text: &str) -> Result<ParsedHosts> {
     }
     // 新区块与旧区块不得同时存在
     if begin_idx.is_some() && legacy_begin_idx.is_some() {
-        return Err(AppError::coded(E2003)
-            .with_detail("同时存在 SuNet 与旧 NetBox 区块，请先手动清理一个"));
+        return Err(
+            AppError::coded(E2003).with_detail("同时存在 SuNet 与旧 NetBox 区块，请先手动清理一个")
+        );
     }
 
-    let (head, block, tail, present, legacy_present) = if let (Some(b), Some(e)) = (begin_idx, end_idx) {
-        let head = lines[..b].join("\n");
-        let block: Vec<String> = lines[b + 1..e].iter().map(|s| s.to_string()).collect();
-        let tail = lines[e + 1..].join("\n");
-        (head, block, tail, true, false)
-    } else if let (Some(b), Some(e)) = (legacy_begin_idx, legacy_end_idx) {
-        // 旧区块：内容丢弃（升级清理），位置保留为插入点
-        let head = lines[..b].join("\n");
-        let tail = lines[e + 1..].join("\n");
-        (head, Vec::new(), tail, false, true)
-    } else {
-        (
-            normalized.trim_end_matches('\n').to_string(),
-            Vec::new(),
-            String::new(),
-            false,
-            false,
-        )
-    };
+    let (head, block, tail, present, legacy_present) =
+        if let (Some(b), Some(e)) = (begin_idx, end_idx) {
+            let head = lines[..b].join("\n");
+            let block: Vec<String> = lines[b + 1..e].iter().map(|s| s.to_string()).collect();
+            let tail = lines[e + 1..].join("\n");
+            (head, block, tail, true, false)
+        } else if let (Some(b), Some(e)) = (legacy_begin_idx, legacy_end_idx) {
+            // 旧区块：内容丢弃（升级清理），位置保留为插入点
+            let head = lines[..b].join("\n");
+            let tail = lines[e + 1..].join("\n");
+            (head, Vec::new(), tail, false, true)
+        } else {
+            (
+                normalized.trim_end_matches('\n').to_string(),
+                Vec::new(),
+                String::new(),
+                false,
+                false,
+            )
+        };
 
     Ok(ParsedHosts {
         head,
@@ -437,7 +439,8 @@ pub fn validate_hostname(hostname: &str) -> std::result::Result<(), String> {
 
 pub fn validate_entry(entry: &HostsEntry) -> Result<()> {
     validate_ip(&entry.ip).map_err(|e| AppError::new("E2005", format!("IP 非法：{e}")))?;
-    validate_hostname(&entry.hostname).map_err(|e| AppError::new("E2005", format!("域名非法：{e}")))?;
+    validate_hostname(&entry.hostname)
+        .map_err(|e| AppError::new("E2005", format!("域名非法：{e}")))?;
     if entry.comment.contains(['\n', '\r']) {
         return Err(AppError::new("E2005", "注释不能包含换行"));
     }
@@ -543,9 +546,8 @@ pub fn apply(entries: &[HostsEntry]) -> Result<HostsWriteReport> {
     let used_fallback = crate::os::hosts_io::replace_atomic(&path, output_bytes)?;
 
     // 8. 回读校验：不一致必须报失败，不允许"调用没抛异常就当成成功"
-    let after = std::fs::read(&path).map_err(|e| {
-        AppError::coded(E2004).with_detail(format!("回读 hosts 失败: {e}"))
-    })?;
+    let after = std::fs::read(&path)
+        .map_err(|e| AppError::coded(E2004).with_detail(format!("回读 hosts 失败: {e}")))?;
     let hash_after = fnv1a_hex(&after);
     if after != output_bytes {
         return Err(AppError::coded(E2004).with_detail(format!(
@@ -656,7 +658,8 @@ mod tests {
 
     #[test]
     fn legacy_netbox_block_is_cleaned() {
-        let original = "# >>> NetBox BEGIN\r\n1.1.1.1 old.com\r\n# <<< NetBox END\r\n127.0.0.1 localhost\r\n";
+        let original =
+            "# >>> NetBox BEGIN\r\n1.1.1.1 old.com\r\n# <<< NetBox END\r\n127.0.0.1 localhost\r\n";
         let parsed = parse(original).unwrap();
         assert!(parsed.legacy_present);
         let out = render(&parsed, &["2.2.2.2 new.com".to_string()]);
@@ -667,7 +670,8 @@ mod tests {
 
     #[test]
     fn begin_without_end_is_error() {
-        let text = "# >>> SuNet BEGIN (managed by SuNet, do not edit this block)\r\n1.1.1.1 a.com\r\n";
+        let text =
+            "# >>> SuNet BEGIN (managed by SuNet, do not edit this block)\r\n1.1.1.1 a.com\r\n";
         let err = parse(text).unwrap_err();
         assert_eq!(err.code, E2003);
     }
@@ -711,7 +715,10 @@ mod tests {
         let dup = find_duplicates(&[a, b]);
         assert!(dup.is_empty(), "禁用条目不参与重复判定");
         let c = HostsEntry::new("2.2.2.2", "x.com");
-        assert_eq!(find_duplicates(&[HostsEntry::new("1.1.1.1", "x.com"), c]), vec!["x.com"]);
+        assert_eq!(
+            find_duplicates(&[HostsEntry::new("1.1.1.1", "x.com"), c]),
+            vec!["x.com"]
+        );
     }
 
     #[test]

@@ -67,7 +67,9 @@ pub fn with_critical_section<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
         WAIT_TIMEOUT => Err(AppError::internal(
             "另一个 SuNet 进程正在修改 hosts/DNS，请稍后重试",
         )),
-        other => Err(AppError::internal(format!("获取临界区失败：wait 返回 {other}"))),
+        other => Err(AppError::internal(format!(
+            "获取临界区失败：wait 返回 {other}"
+        ))),
     };
     result
 }
@@ -81,20 +83,47 @@ pub fn with_critical_section<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     let fd = unsafe {
         libc::open(
             LOCK_PATH.as_ptr(),
-            libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC,
+            libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
             0o666 as libc::c_uint,
         )
     };
     if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        // 预置符号链接会让 O_NOFOLLOW 返回 ELOOP；这是明确的不可信锁路径，
+        // 不能静默退化成进程内锁后继续跨进程写入。
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return Err(AppError::internal(format!(
+                "临界区锁路径是符号链接，已拒绝写入：{err}"
+            )));
+        }
         // 锁文件不可用（极少见）不能把功能挡死：退回进程内串行，并如实记一条日志
         log::warn!(
             target: "critsec",
-            "跨进程锁文件不可用（{}），本次仅使用进程内锁",
-            std::io::Error::last_os_error()
+            "跨进程锁文件不可用（{err}），本次仅使用进程内锁"
         );
         BUSY.store(true, std::sync::atomic::Ordering::Relaxed);
         let _busy = BusyGuard;
         return f();
+    }
+    // chmod 前必须确认刚打开的是普通锁文件，且属主是本用户或 root。
+    // /tmp 路径可被预置；O_NOFOLLOW 挡链接，fstat 挡打开后的类型/属主检查。
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+        unsafe { libc::close(fd) };
+        return Err(AppError::internal(format!(
+            "读取临界区锁文件失败：{}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let stat = unsafe { stat.assume_init() };
+    if stat.st_mode & libc::S_IFMT != libc::S_IFREG
+        || stat.st_nlink != 1
+        || (stat.st_uid != 0 && stat.st_uid != unsafe { libc::geteuid() })
+    {
+        unsafe { libc::close(fd) };
+        return Err(AppError::internal(
+            "临界区锁文件类型或属主不可信，已拒绝使用",
+        ));
     }
     // 权限修正：helper 以 root 建的文件得让用户进程也能打开（反之亦然）
     unsafe {

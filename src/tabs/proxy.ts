@@ -69,13 +69,14 @@ export async function renderProxy(root: HTMLElement, ctx: TabCtx): Promise<void>
 
       <div style="margin:12px 0">
         <label class="row"><input type="checkbox" id="px-probe" ${view.probe_before_enable ? "checked" : ""} />
-          开启前做连通性自检（800ms TCP 探测；探测失败会拒绝开启并说明原因）</label>
+          开启前做协议级连通性自检（并发检查 HTTP / HTTPS CONNECT / SOCKS5，失败会拒绝开启并说明原因）</label>
       </div>
 
       <div class="actions">
         <button class="primary" id="px-enable" ${readonly ? "disabled" : ""}>开启代理</button>
         <button id="px-disable" ${readonly ? "disabled" : ""}>关闭代理（按接管前快照还原）</button>
         <button class="danger" id="px-clear" ${readonly ? "disabled" : ""}>清除代理设置（彻底清零）</button>
+        ${hasStoredDraft() ? '<button class="ghost" id="px-clear-draft">清除草稿</button>' : ""}
       </div>
       <p class="hint" style="margin-top:10px">
         「清除代理设置」会同时删除 <code>AutoConfigURL</code>（PAC），
@@ -178,6 +179,11 @@ export async function renderProxy(root: HTMLElement, ctx: TabCtx): Promise<void>
   root.querySelectorAll<HTMLInputElement>(".field-grid input").forEach((input) => {
     input.addEventListener("input", saveForm);
   });
+  root.querySelector("#px-clear-draft")?.addEventListener("click", () => {
+    clearStoredDraft();
+    ui.toast("info", "已清除代理草稿", "下次打开将按系统当前状态回填");
+    void ctx.refresh(true);
+  });
 
   root.querySelector("#px-enable")?.addEventListener("click", async () => {
     if (enabling) return;
@@ -232,6 +238,19 @@ export async function renderProxy(root: HTMLElement, ctx: TabCtx): Promise<void>
         if (force) {
           const r2 = await api.proxySet({ ...cfg, force: true }, false);
           showReport(r2);
+        }
+      } else if (!r.ok && r.steps.some((step) => step.message.includes("[E3005]"))) {
+        // PAC 优先级高于手动代理；未经明确确认不得静默删除企业配置。
+        const disablePac = await ui.confirmModal({
+          title: "PAC 正在覆盖手动代理",
+          body: `${r.message}\n\n停用后，原本由 PAC 分流的网站会改为遵循这里填写的手动代理；公司 VPN / 企业网关配置可能受影响。`,
+          confirmText: "停用 PAC 并开启",
+          danger: true,
+        });
+        if (disablePac) {
+          const r2 = await api.proxySet({ ...cfg, disable_pac: true }, probe);
+          showReport(r2);
+          if (r2.ok) ui.toast("info", "代理已开启", "PAC 已停用，Chromium 系应用通常无需重启即生效");
         }
       } else if (r.ok) {
         ui.toast("info", "代理已开启", "Chromium 系应用通常无需重启即生效");
@@ -298,7 +317,8 @@ export async function renderProxy(root: HTMLElement, ctx: TabCtx): Promise<void>
 }
 
 // 表单在标签页切换后保留草稿（避免反复输入）
-let draft: {
+const DRAFT_KEY = "sunet.proxyDraft.v1";
+type ProxyDraft = {
   host?: string;
   port?: string;
   https_host?: string;
@@ -306,24 +326,58 @@ let draft: {
   socks_host?: string;
   socks_port?: string;
   bypass?: string;
-} = {};
+};
+let draft: ProxyDraft = {};
 let enabling = false;
 let lastReport: import("../api").ApplyReport | null = null;
 
-function readLastForm() {
+function readLastForm(): ProxyDraft {
+  try {
+    const raw = localStorage.getItem(DRAFT_KEY);
+    if (!raw) return draft;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return draft;
+    const valid = Object.fromEntries(
+      Object.entries(parsed).filter(
+        ([key, value]) =>
+          [
+            "host",
+            "port",
+            "https_host",
+            "https_port",
+            "socks_host",
+            "socks_port",
+            "bypass",
+          ].includes(key) && typeof value === "string",
+      ),
+    ) as ProxyDraft;
+    draft = valid;
+  } catch {
+    // 隐私模式 / 损坏的存储内容不影响表单使用，退回内存草稿。
+  }
   return draft;
 }
 
-function writeLastForm(v: {
-  host: string;
-  port: string;
-  https_host: string;
-  https_port: string;
-  socks_host: string;
-  socks_port: string;
-  bypass: string;
-}) {
+function hasStoredDraft(): boolean {
+  return Object.values(readLastForm()).some((v) => v !== "");
+}
+
+function writeLastForm(v: ProxyDraft) {
   draft = v;
+  try {
+    localStorage.setItem(DRAFT_KEY, JSON.stringify(v));
+  } catch {
+    // 存储不可用时保留当前页面内的草稿。
+  }
+}
+
+function clearStoredDraft() {
+  draft = {};
+  try {
+    localStorage.removeItem(DRAFT_KEY);
+  } catch {
+    // 内存草稿已清空，存储失败无需打断界面。
+  }
 }
 
 function patchSettings(ctx: TabCtx, patch: Record<string, unknown>): void {

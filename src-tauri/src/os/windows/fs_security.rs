@@ -127,7 +127,10 @@ pub fn verify_payload_file(path: &Path) -> Result<()> {
     match file_owner_sid(path) {
         Some(sid) => {
             log::debug!(target: "ipc", "载荷文件属主 SID = {sid}");
-            if LOW_PRIVILEGE_SIDS.iter().any(|s| sid.eq_ignore_ascii_case(s)) {
+            if LOW_PRIVILEGE_SIDS
+                .iter()
+                .any(|s| sid.eq_ignore_ascii_case(s))
+            {
                 return Err(AppError::coded(E1004)
                     .with_detail(format!("载荷文件属主为低权限主体 {sid}，已拒绝执行")));
             }
@@ -147,13 +150,7 @@ pub fn current_user_sid() -> Option<String> {
             return None;
         }
         let mut len: DWORD = 0;
-        GetTokenInformation(
-            token,
-            TOKEN_USER_CLASS,
-            std::ptr::null_mut(),
-            0,
-            &mut len,
-        );
+        GetTokenInformation(token, TOKEN_USER_CLASS, std::ptr::null_mut(), 0, &mut len);
         let mut buf = vec![0u8; len.max(64) as usize];
         let ok = GetTokenInformation(
             token,

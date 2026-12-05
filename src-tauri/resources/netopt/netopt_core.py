@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import random
@@ -16,6 +17,7 @@ import socket
 import struct
 import sys
 import subprocess
+import tempfile
 import time
 from datetime import datetime
 
@@ -106,9 +108,38 @@ def dns_probe(server, name="www.baidu.com", timeout=2.0):
         sock.close()
 
 
-def op(desc, argv, needs_admin=True, undo=None):
+def op(desc, argv, needs_admin=True, undo=None, restorable=None):
     """一条待执行操作。undo 为可回退时使用的 argv。"""
-    return {"desc": desc, "argv": argv, "needs_admin": needs_admin, "undo": undo}
+    return {"desc": desc, "argv": argv, "needs_admin": needs_admin, "undo": undo,
+            "restorable": (undo is not None) if restorable is None else bool(restorable)}
+
+
+def plan_fingerprint(items):
+    """对有序计划的稳定字段做规范 JSON + SHA-256。
+
+    可传入 audit sections，也可直接传入操作列表。current/findings/测量结果等
+    运行时状态不参与指纹；undo 只以其是否存在（restorable）参与。
+    """
+    canonical = []
+    for entry in items or []:
+        if "plan" in entry:
+            sid = entry.get("id", "")
+            plans = entry.get("plan") or []
+        else:
+            sid = entry.get("section", "")
+            plans = [entry]
+        for item in plans:
+            undo = item.get("undo")
+            canonical.append({
+                "section": sid,
+                "desc": item.get("desc", ""),
+                "argv": item.get("argv", []),
+                "needs_admin": bool(item.get("needs_admin", False)),
+                "restorable": bool(item.get("restorable", undo is not None)),
+            })
+    payload = json.dumps(canonical, ensure_ascii=False, sort_keys=True,
+                         separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def section(sid, *, supported=True, status="ok", current=None, recommended=None,
@@ -194,22 +225,40 @@ def state_dir() -> str:
     return path
 
 
+def _atomic_write_json(path, data):
+    """同目录临时文件落盘后 replace，任何失败都不留下半写目标文件。"""
+    fd, temporary = tempfile.mkstemp(prefix=".netopt-", suffix=".tmp",
+                                     dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
 def save_snapshot(sections) -> str:
     d = os.path.join(state_dir(), "snapshots")
     os.makedirs(d, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     data = {
         "schema": SCHEMA,
         "taken_at": now_iso(),
         "sections": {s["id"]: s["current"] for s in sections},
     }
-    path = os.path.join(d, stamp + ".json")
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, ensure_ascii=False, indent=2)
+    # 微秒前缀保证排序顺序也是创建顺序；随机后缀仅处理极端碰撞。
+    stem = "%s-%06d" % (stamp, random.randint(0, 999999))
+    path = os.path.join(d, stem + ".json")
+    while os.path.exists(path):
+        stem = "%s-%06d" % (stamp, random.randint(0, 999999))
+        path = os.path.join(d, stem + ".json")
+    _atomic_write_json(path, data)
     baseline = os.path.join(d, "baseline.json")
     if not os.path.exists(baseline):
-        with open(baseline, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False, indent=2)
+        _atomic_write_json(baseline, data)
     # 只保留最近 10 份，baseline 单独存放不受影响
     files = sorted(f for f in os.listdir(d) if f.endswith(".json") and f != "baseline.json")
     for old in files[:-10]:
@@ -257,12 +306,50 @@ def audit(backend, only=None):
     return secs
 
 
-def execute(backend, sections, commit: bool, admin: bool):
-    """按计划执行。commit=False 只预览。返回执行记录。"""
+def _invoke(runner, argv):
+    """统一记录命令异常，避免执行器因单个后端错误丢失全部上下文。"""
+    try:
+        rc, out, err = runner(argv, timeout=30)
+        return rc, str(out or ""), str(err or "")
+    except Exception as exc:
+        return 126, "", str(exc)
+
+
+def rollback_executed(executed, runner=None):
+    """逆序回退已成功操作；executed 为 (section, item) 序列。
+
+    即使某项 undo 失败也继续尝试其余项，所有失败和不可恢复项均写入记录。
+    """
+    runner = runner or run
     records = []
+    for sid, item in reversed(list(executed)):
+        undo = item.get("undo")
+        rec = {"section": sid, "desc": item.get("desc", ""),
+               "argv": item.get("argv", []), "phase": "rollback",
+               "restorable": undo is not None}
+        if undo is None:
+            rec["result"] = "not_restorable"
+            rec["stderr"] = "没有 undo，无法自动恢复此操作"
+        else:
+            rec["desc"] = "回滚：" + rec["desc"]
+            rec["argv"] = undo
+            rc, out, err = _invoke(runner, undo)
+            rec["exit_code"] = rc
+            rec["stdout"] = out[:500]
+            rec["stderr"] = err[:500]
+            rec["result"] = "rolled_back" if rc == 0 else "rollback_error"
+        records.append(rec)
+    return records
+
+
+def execute(backend, sections, commit: bool, admin: bool, runner=None):
+    """按计划执行。commit=False 只预览。返回执行及回滚记录。"""
+    runner = runner or run
+    records, completed = [], []
     for sec in sections:
         for item in sec["plan"]:
-            rec = {"section": sec["id"], "desc": item["desc"], "argv": item["argv"]}
+            rec = {"section": sec["id"], "desc": item["desc"], "argv": item["argv"],
+                   "restorable": item.get("undo") is not None}
             if not commit:
                 rec["result"] = "planned"
                 records.append(rec)
@@ -271,25 +358,26 @@ def execute(backend, sections, commit: bool, admin: bool):
                 rec["result"] = "skipped_need_admin"
                 records.append(rec)
                 continue
-            rc, out, err = run(item["argv"], timeout=30)
+            rc, out, err = _invoke(runner, item["argv"])
             rec["exit_code"] = rc
             rec["stdout"] = out[:500]
             rec["stderr"] = err[:500]
             rec["result"] = "applied" if rc == 0 else "error"
             records.append(rec)
+            if rc != 0:
+                records.extend(rollback_executed(completed, runner=runner))
+                return records
+            completed.append((sec["id"], item))
     return records
 
 
 def rollback_ops(backend, snap):
-    """根据快照生成回退操作。各后端按自身能力实现。"""
+    """按执行的逆序生成回退操作；生成失败必须上抛，不能静默空成功。"""
     ops = []
-    for sid, data in (snap.get("sections") or {}).items():
+    for sid, data in reversed(list((snap.get("sections") or {}).items())):
         fn = getattr(backend, "restore_" + sid, None)
         if fn:
-            try:
-                ops.extend(fn(data) or [])
-            except Exception as exc:
-                log("回退 %s 失败：%s" % (sid, exc))
+            ops.extend(fn(data) or [])
     return ops
 
 
@@ -322,6 +410,7 @@ def build_document(mode, backend, sections, *, records=None, snapshot=None, erro
         "platform": platform_info(backend),
         "summary": summarize(sections),
         "sections": sections,
+        "plan_fingerprint": plan_fingerprint(sections),
         "exit_code": exit_code_for(sections),
     }
     if records is not None:

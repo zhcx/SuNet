@@ -94,8 +94,9 @@ fn validate_family(family: AddressFamily, list: &Option<Vec<String>>) -> Result<
             .map_err(|_| AppError::coded(E4002).with_detail(format!("非法地址：{s}")))?;
         let ok = matches!(family, AddressFamily::V4) == ip.is_ipv4();
         if !ok {
-            return Err(AppError::coded(E4002)
-                .with_detail(format!("{} 地址族不匹配：{s}", family.label())));
+            return Err(
+                AppError::coded(E4002).with_detail(format!("{} 地址族不匹配：{s}", family.label()))
+            );
         }
     }
     Ok(())

@@ -209,7 +209,10 @@ pub async fn hosts_preview(entries: Vec<HostsEntry>) -> Result<String> {
 
 /// 写入系统 hosts 文件（[需提权]，一次覆盖所有草稿改动）
 #[tauri::command]
-pub async fn hosts_apply(app: AppHandle, state: State<'_, SharedState>) -> Result<crate::apply::ApplyReport> {
+pub async fn hosts_apply(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+) -> Result<crate::apply::ApplyReport> {
     let s = state.inner().clone();
     let report = crate::cmd::blocking(move || {
         let cfg = s.cfg_clone()?;
@@ -233,7 +236,10 @@ pub async fn hosts_apply(app: AppHandle, state: State<'_, SharedState>) -> Resul
             crate::notify::Level::Error
         },
         "hosts 写入",
-        &format!("{}（当前启用 {} 条）", report.message, stats.enabled_entries),
+        &format!(
+            "{}（当前启用 {} 条）",
+            report.message, stats.enabled_entries
+        ),
         vec![],
         !report.ok,
     );

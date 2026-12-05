@@ -4,9 +4,9 @@ use crate::config::Settings;
 use crate::error::{AppError, Result, E5001, E5002, E5003, E5004};
 use crate::os::hosts_file::HostsStats;
 use crate::os::privilege::{self, PrivilegeState};
+use crate::os::system_proxy::ProxyState;
 #[cfg(target_os = "windows")]
 use crate::os::winapi::{RegisterHotKey, UnregisterHotKey};
-use crate::os::system_proxy::ProxyState;
 use crate::state::{AppState, CrashInfo, RuntimeStatus, SharedState};
 use crate::tray::TrayStatus;
 use serde::Serialize;
@@ -149,30 +149,30 @@ pub async fn get_app_state(app: AppHandle) -> Result<AppStateView> {
                 // 与「要不要提权」区分开（见 `profile_needs_elevation`）。
                 let silent_for_brief = crate::elevation_task::usable();
                 cfg.profiles
-                .iter()
-                .map(|p| ProfileBrief {
-                    id: p.id.clone(),
-                    name: p.name.clone(),
-                    is_builtin: p.is_builtin,
-                    proxy_enabled: p.proxy.enabled,
-                    proxy_host: p.proxy.host.clone(),
-                    proxy_port: p.proxy.port,
-                    proxy_bypass: p.proxy.bypass.clone(),
-                    proxy_https_host: p.proxy.https_host.clone(),
-                    proxy_https_port: p.proxy.https_port,
-                    proxy_socks_host: p.proxy.socks_host.clone(),
-                    proxy_socks_port: p.proxy.socks_port,
-                    dns_enabled: p.dns.enabled,
-                    dns_alias: p.dns.interface_alias.clone(),
-                    needs_elevation: profile_needs_elevation(
-                        p.hosts.enabled,
-                        p.dns.enabled,
-                        p.proxy.enabled,
-                        elevated_for_brief,
-                        silent_for_brief,
-                    ),
-                })
-                .collect()
+                    .iter()
+                    .map(|p| ProfileBrief {
+                        id: p.id.clone(),
+                        name: p.name.clone(),
+                        is_builtin: p.is_builtin,
+                        proxy_enabled: p.proxy.enabled,
+                        proxy_host: p.proxy.host.clone(),
+                        proxy_port: p.proxy.port,
+                        proxy_bypass: p.proxy.bypass.clone(),
+                        proxy_https_host: p.proxy.https_host.clone(),
+                        proxy_https_port: p.proxy.https_port,
+                        proxy_socks_host: p.proxy.socks_host.clone(),
+                        proxy_socks_port: p.proxy.socks_port,
+                        dns_enabled: p.dns.enabled,
+                        dns_alias: p.dns.interface_alias.clone(),
+                        needs_elevation: profile_needs_elevation(
+                            p.hosts.enabled,
+                            p.dns.enabled,
+                            p.proxy.enabled,
+                            elevated_for_brief,
+                            silent_for_brief,
+                        ),
+                    })
+                    .collect()
             },
             active_profile_id: cfg.active_profile_id.clone(),
             active_profile_name: cfg.active_profile().map(|p| p.name.clone()),
@@ -295,7 +295,9 @@ fn platform_autostart(enable: bool) -> Result<()> {
     if !ok {
         return Err(AppError::coded("E1002").with_detail(format!(
             "注册 LaunchAgent 失败：{}",
-            first_line(&err).or_else(|| first_line(&out)).unwrap_or_default()
+            first_line(&err)
+                .or_else(|| first_line(&out))
+                .unwrap_or_default()
         )));
     }
     log::info!(target: "autostart", "LaunchAgent 已注册：{}", plist.display());
@@ -897,7 +899,9 @@ pub async fn system_dirs() -> Result<DirInfo> {
             logs_dir: crate::paths::logs_dir().to_string_lossy().to_string(),
             snapshots_dir: crate::paths::snapshots_dir().to_string_lossy().to_string(),
             backup_dir: crate::paths::backup_dir().to_string_lossy().to_string(),
-            hosts_path: crate::os::hosts_file::hosts_path().to_string_lossy().to_string(),
+            hosts_path: crate::os::hosts_file::hosts_path()
+                .to_string_lossy()
+                .to_string(),
         })
     })
     .await
@@ -1008,7 +1012,11 @@ pub async fn logs_export(_app: AppHandle, state: State<'_, SharedState>) -> Resu
                  已脱敏：代理主机名（保留端口）、内网地址、用户目录、订阅 URL 的 query 段。\n",
                 chrono::Local::now().to_rfc3339(),
                 env!("CARGO_PKG_VERSION"),
-                if crate::logging::is_redacting() { "已开启" } else { "已关闭（用户设置）" }
+                if crate::logging::is_redacting() {
+                    "已开启"
+                } else {
+                    "已关闭（用户设置）"
+                }
             )
             .as_bytes(),
         )?;
@@ -1132,14 +1140,11 @@ pub async fn quick_fit(app: AppHandle, height: f64) -> Result<()> {
         return Ok(());
     };
     let h = height.clamp(200.0, 720.0);
-    let (old_pos, old_inner, scale) = match (
-        win.outer_position(),
-        win.inner_size(),
-        win.scale_factor(),
-    ) {
-        (Ok(p), Ok(sz), Ok(sc)) => (p, sz, sc),
-        _ => return Ok(()),
-    };
+    let (old_pos, old_inner, scale) =
+        match (win.outer_position(), win.inner_size(), win.scale_factor()) {
+            (Ok(p), Ok(sz), Ok(sc)) => (p, sz, sc),
+            _ => return Ok(()),
+        };
     // 高度变化很小就跳过，避免每次刷新都抖动
     let new_phys_h = (h * scale).round() as i32;
     let delta = new_phys_h - old_inner.height as i32;
@@ -1189,10 +1194,7 @@ pub async fn mark_notifications_read(app: AppHandle) -> Result<()> {
 /// 不再把当前系统状态抓成一个方案（旧的「保存一份原始设置」引导已移除）：
 /// 默认基线就是**不写 hosts、不开系统代理、不改 DNS**，要什么由用户主动开启。
 #[tauri::command]
-pub async fn first_run_finish(
-    app: AppHandle,
-    state: State<'_, SharedState>,
-) -> Result<()> {
+pub async fn first_run_finish(app: AppHandle, state: State<'_, SharedState>) -> Result<()> {
     let s: Arc<_> = state.inner().clone();
     crate::cmd::blocking(move || {
         s.assert_writable()?;
@@ -1364,7 +1366,10 @@ mod tests {
     fn capture_output_round_trips() {
         // 字母 / 数字
         assert_eq!(normalize_binding("Ctrl+KeyA").unwrap(), "Ctrl+A");
-        assert_eq!(normalize_binding("Ctrl+Shift+Digit1").unwrap(), "Ctrl+Shift+1");
+        assert_eq!(
+            normalize_binding("Ctrl+Shift+Digit1").unwrap(),
+            "Ctrl+Shift+1"
+        );
         // 功能键
         assert_eq!(normalize_binding("Ctrl+F11").unwrap(), "Ctrl+F11");
         assert_eq!(normalize_binding("Alt+F24").unwrap(), "Alt+F24");
@@ -1392,8 +1397,14 @@ mod tests {
         }
         // 小键盘
         assert_eq!(normalize_binding("Ctrl+Numpad5").unwrap(), "Ctrl+Numpad5");
-        assert_eq!(normalize_binding("Ctrl+NumpadAdd").unwrap(), "Ctrl+NumpadAdd");
-        assert_eq!(normalize_binding("Ctrl+NumpadEnter").unwrap(), "Ctrl+NumpadEnter");
+        assert_eq!(
+            normalize_binding("Ctrl+NumpadAdd").unwrap(),
+            "Ctrl+NumpadAdd"
+        );
+        assert_eq!(
+            normalize_binding("Ctrl+NumpadEnter").unwrap(),
+            "Ctrl+NumpadEnter"
+        );
     }
 
     /// 同一个热键的各种写法必须收敛到同一个串 —— 改绑判定靠字符串比较，
@@ -1411,22 +1422,25 @@ mod tests {
         assert_eq!(normalize_binding("win+shift+up").unwrap(), "Shift+Super+Up");
         assert_eq!(normalize_binding("Ctrl+Ctrl+S").unwrap(), "Ctrl+S");
         // 修饰键固定顺序，与用户输入顺序无关
-        assert_eq!(normalize_binding("Alt+Shift+Ctrl+D").unwrap(), "Ctrl+Alt+Shift+D");
+        assert_eq!(
+            normalize_binding("Alt+Shift+Ctrl+D").unwrap(),
+            "Ctrl+Alt+Shift+D"
+        );
     }
 
     /// 非法组合一律 E5004，且不许被当成合法串写进配置。
     #[test]
     fn invalid_bindings_are_rejected_with_e5004() {
         for raw in [
-            "",            // 空
-            "S",           // 没有修饰键：会把正常打字全抢走
-            "F11",         // 同上
-            "Ctrl+",       // 只有修饰键
-            "Ctrl+Alt",    // 只有修饰键
-            "A+B",         // 两个主键
-            "Ctrl+S+Alt",  // 修饰键写在主键之后（插件解析会失败）
-            "Ctrl+NotAKey",// 不认识的键
-            "Ctrl+Alt+",   // 尾部悬空
+            "",             // 空
+            "S",            // 没有修饰键：会把正常打字全抢走
+            "F11",          // 同上
+            "Ctrl+",        // 只有修饰键
+            "Ctrl+Alt",     // 只有修饰键
+            "A+B",          // 两个主键
+            "Ctrl+S+Alt",   // 修饰键写在主键之后（插件解析会失败）
+            "Ctrl+NotAKey", // 不认识的键
+            "Ctrl+Alt+",    // 尾部悬空
         ] {
             let err = normalize_binding(raw).unwrap_err();
             assert_eq!(err.code, E5004, "raw={raw:?}");

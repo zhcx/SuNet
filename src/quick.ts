@@ -14,7 +14,7 @@ import { listen } from "@tauri-apps/api/event";
 import { api, errText, proxyEndpoints, type AppStateView, type ProfileBrief } from "./api";
 import { initTheme, onThemeChange, cycleTheme, currentMode } from "./theme";
 import { icon, type IconName } from "./icons";
-import { planPreview, summarize } from "./netopt";
+import { isPlanChanged, planPreview, summarize } from "./netopt";
 import * as ui from "./ui";
 import * as os from "./platform";
 
@@ -76,7 +76,10 @@ export async function bootQuick(): Promise<void> {
 
   // 网卡 DNS 状态的首次采集要走 PowerShell（约 1 秒，主进程后台线程在做），
   // 面板可能先于它渲染完，所以补一次延迟刷新，避免 DNS 瓦片长期显示默认值
-  window.setTimeout(() => void refresh(), 1600);
+  window.setTimeout(() => {
+    // 巡检确认条与首次 DNS 后台采集可能重叠；重绘会清掉用户尚未确认的计划。
+    if (!document.querySelector(".inline-confirm")) void refresh();
+  }, 1600);
 }
 
 async function refresh(): Promise<void> {
@@ -87,7 +90,8 @@ async function refresh(): Promise<void> {
     return;
   }
   ui.setElevated(state.prand.is_elevated);
-  render();
+  // 请求期间可能弹出巡检确认条；返回后重绘同样会清掉它。
+  if (!document.querySelector(".inline-confirm")) render();
 }
 
 function renderFatal(msg: string): void {
@@ -306,7 +310,7 @@ function tileProxy(v: View): string {
       <span class="tile-icon">${ic("proxy", 15)}</span>
       <span class="tile-name">系统代理</span>
       <span class="spacer"></span>
-      <label class="switch switch-lg" title="一键开关（不需要管理员权限）">
+      <label class="switch switch-lg" title="${os.PROXY_SWITCH_NOTICE}">
         <input type="checkbox" id="q-proxy" ${v.proxyOn ? "checked" : ""} ${
           v.ro ? "disabled" : ""
         } />
@@ -520,18 +524,35 @@ function bind(): void {
       return;
     }
     const probe = state!.settings.proxy_probe_before_enable;
-    void run(box, async () => {
-      const r = await api.proxySet({ ...cfg, enable: true, force: false }, probe);
+    const request = { ...cfg, enable: true as const, force: false };
+    void run(box, async () => api.proxySet(request, probe)).then((r) => {
+      if (!r) return;
       if (r.ok) {
         ui.toast("info", "系统代理已开启", "Chromium 系应用通常无需重启");
-      } else {
+      } else if (r.steps.some((step) => step.message.includes("[E3005]"))) {
+        // PAC 覆盖手动代理：先说明影响，用户确认后才把 disable_pac 发下去。
+        inlineConfirm(
+          `${r.message}。停用 PAC 会改变原有分流，可能影响公司 VPN / 企业网关。`,
+          "停用 PAC 并开启",
+          () =>
+            run(null, async () => {
+              const r2 = await api.proxySet({ ...request, disable_pac: true }, probe);
+              if (r2.ok) ui.toast("info", "系统代理已开启", "PAC 已停用");
+              else ui.showReport(r2, "开启代理失败");
+            }),
+          true,
+        );
+      } else if (r.steps.some((step) => step.message.includes("[E3001]"))) {
         // 探测失败时不闷掉：给"仍然开启"的明确出口（高级用户，明确知情）
         flash(r.message, true, () => {
           void run(null, async () => {
-            const r2 = await api.proxySet({ ...cfg, enable: true, force: true }, false);
-            if (!r2.ok) flash(r2.message, true);
+            const r2 = await api.proxySet({ ...request, force: true }, false);
+            if (r2.ok) ui.toast("info", "系统代理已开启", "已跳过连通性自检");
+            else ui.showReport(r2, "开启代理失败");
           });
         });
+      } else {
+        flash(r.message, true);
       }
     });
   });
@@ -694,15 +715,28 @@ async function auditThenConfirm(btn: HTMLButtonElement | null): Promise<void> {
       ui.toast("info", "网络配置已是最优", `${s.headline}，没有需要修复的项`);
       return;
     }
+    if (!view.plan_fingerprint) {
+      flash("巡检结果缺少计划指纹，已拒绝执行", true);
+      return;
+    }
+    const permission = view.needs_admin ? "需要管理员权限" : "将以普通权限本地执行";
     inlineConfirm(
-      `${s.headline}，将执行：${planPreview(s)}。需要一次管理员授权（${os.AUTH_HINT}）`,
+      `${s.headline}，将执行：${planPreview(s)}。${permission}`,
       "优化",
-      () =>
-        run(btn, async () => {
-          const r = await api.netoptOptimize();
-          if (r.ok) ui.toast("info", "网络优化完成", r.message);
-          else ui.showReport(r, "网络优化结果");
-        }),
+      () => {
+        void run(btn, async () => api.netoptOptimize(null, view.plan_fingerprint)).then((r) => {
+          if (!r) return;
+          if (isPlanChanged(r)) {
+            inlineConfirm("系统状态已变化，旧计划未执行。需要重新巡检并确认", "重新巡检", () =>
+              auditThenConfirm(document.querySelector("#q-netopt")),
+            );
+          } else if (r.ok) {
+            ui.toast("info", "网络优化完成", r.message);
+          } else {
+            ui.showReport(r, "网络优化结果");
+          }
+        });
+      },
     );
   } catch (e) {
     flash(errText(e), true);
@@ -716,21 +750,22 @@ async function auditThenConfirm(btn: HTMLButtonElement | null): Promise<void> {
   }
 }
 
-async function run<T>(el: HTMLElement | null, fn: () => Promise<T>): Promise<void> {
+async function run<T>(el: HTMLElement | null, fn: () => Promise<T>): Promise<T | undefined> {
   // 静默吞掉点击 = 用户以为按钮坏了（实测反馈"所有按钮无反应"）；
   // 操作确实要串行，但必须给出可见反馈
   if (busy) {
     flash("上一步操作还在执行，请稍候…");
-    return;
+    return undefined;
   }
   busy = true;
   // 执行期间钉住面板：授权框会抢焦点，不钉住的话面板会在用户点「是 / 好」的瞬间消失
   await api.quickSetPinned(true).catch(() => undefined);
   try {
-    if (el instanceof HTMLButtonElement) await ui.withBusy(el, fn);
-    else await fn();
+    const result = el instanceof HTMLButtonElement ? await ui.withBusy(el, fn) : await fn();
+    return result;
   } catch (e) {
     flash(errText(e), true);
+    return undefined;
   } finally {
     busy = false;
     await api.quickSetPinned(false).catch(() => undefined);

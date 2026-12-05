@@ -9,6 +9,7 @@
     "build": "vite build",
     "check": "tsc --noEmit",
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
+    "test:py": "node scripts/test-netopt.mjs",
     "test:ui": "node --test tests/ui/*.test.mjs",
     "tauri": "tauri"
   },

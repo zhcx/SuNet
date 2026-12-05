@@ -104,10 +104,9 @@ pub fn read_payload(in_path: &str) -> Result<Payload> {
     let payload: Payload = serde_json::from_str(text)
         .map_err(|e| AppError::coded(E1004).with_detail(format!("载荷 JSON 解析失败：{e}")))?;
     if payload.version != 1 {
-        return Err(AppError::coded(E1004).with_detail(format!(
-            "不支持的载荷版本：{}",
-            payload.version
-        )));
+        return Err(
+            AppError::coded(E1004).with_detail(format!("不支持的载荷版本：{}", payload.version))
+        );
     }
     Ok(payload)
 }
@@ -141,10 +140,26 @@ pub fn write_output(out_path: &str, output: &TaskOutput) -> Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let text = serde_json::to_string_pretty(output)?;
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text.as_bytes())?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(())
+    // 固定 .tmp 名会跟随预置链接或被并发任务抢占；随机名 + create_new
+    // 保证提权进程只写自己刚创建的真实文件。
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = path.with_file_name(format!(".{name}-{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        use std::io::Write;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// 清理载荷与结果文件

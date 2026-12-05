@@ -100,8 +100,14 @@ mod tests {
     #[test]
     fn parses_ipv4_and_hostnames() {
         assert_eq!(parse("127.0.0.1:7890"), Some(("127.0.0.1".into(), 7890)));
-        assert_eq!(parse("proxy.local:1080"), Some(("proxy.local".into(), 1080)));
-        assert_eq!(parse("  proxy.local:1080  "), Some(("proxy.local".into(), 1080)));
+        assert_eq!(
+            parse("proxy.local:1080"),
+            Some(("proxy.local".into(), 1080))
+        );
+        assert_eq!(
+            parse("  proxy.local:1080  "),
+            Some(("proxy.local".into(), 1080))
+        );
         assert_eq!(parse("proxy.local"), Some(("proxy.local".into(), 0)));
         assert_eq!(parse(""), None);
         assert_eq!(parse("   "), None);
@@ -120,7 +126,7 @@ mod tests {
             Some(("2606:4700:4700::1111".into(), 1080))
         );
         // 方括号里不是合法地址也照常拆（不在这一层做地址族校验）
-        assert_eq!(parse("[::1]:") , Some(("::1".into(), 0)));
+        assert_eq!(parse("[::1]:"), Some(("::1".into(), 0)));
         assert_eq!(parse("[::1"), None);
         assert_eq!(parse("[]:80"), None);
     }

@@ -10,7 +10,7 @@ before(async () => {
   await server.listen();
   browser = await chromium.launch({
     headless: true,
-    channel: process.env.SUNET_TEST_BROWSER || (process.platform === "win32" ? "msedge" : "chrome"),
+    channel: process.env.SUNET_TEST_BROWSER || (process.env.CI ? "chromium" : (process.platform === "win32" ? "msedge" : "chrome")),
   });
 });
 after(async () => {
@@ -20,7 +20,7 @@ after(async () => {
 
 // 只模拟应用命令的边界；渲染、事件绑定、标签切换和表单提交均运行真实前端。
 // 不接触用户配置、系统代理、hosts 或 DNS。
-async function openApp(t) {
+async function openApp(t, path = "/") {
   const page = await browser.newPage({ viewport: { width: 900, height: 640 } });
   t.after(() => page.close());
   const errors = [];
@@ -37,7 +37,31 @@ async function openApp(t) {
     const stats = { path: "C:\\Windows\\System32\\drivers\\etc\\hosts", exists: true, block_present: false, total_entries: 0, enabled_entries: 0 };
     const settings = { hosts_backup_keep: 20, log_keep_days: 7, shortcuts: { clear_proxy: { binding: "Ctrl+Alt+S" } }, proxy_probe_before_enable: true };
     const state = { initialized: true, version: "test", proxy, hosts: stats, settings, profiles: [profile], prand: { is_elevated: false }, runtime: { lock_contended: false }, tray: { dns_v4: "IPv4 自动获取", dns_v6: "IPv6 自动获取" } };
-    window.__test = { proxy, profile, state, calls: [], delayHosts: false, proxyResult: null };
+    if (location.pathname.endsWith("/quick.html")) {
+      Object.assign(profile.proxy, { enabled: true, host: "127.0.0.1", port: 7890 });
+      state.active_profile_id = profile.id;
+      state.profiles = [{
+        id: profile.id, name: profile.name, is_builtin: true,
+        proxy_enabled: true, proxy_host: "127.0.0.1", proxy_port: 7890, proxy_bypass: "localhost",
+        proxy_https_host: "", proxy_https_port: 0, proxy_socks_host: "", proxy_socks_port: 0,
+        dns_enabled: true, dns_alias: "", needs_elevation: false,
+      }];
+      proxy.enable = false;
+    }
+    const netoptView = {
+      available: true, version: "test", generated_at: "2026-11-24T00:00:00Z", mode: "audit",
+      summary: { ok: 1, warn: 1, fail: 0, unsupported: 0 },
+      sections: [{
+        id: "dns", title: "DNS", supported: true, status: "warn",
+        findings: [{ code: "dns_slow", level: "warn", message: "DNS 待优化" }],
+        plan: [{ desc: "更新 DNS", argv: ["netsh"], needs_admin: false, restorable: true }],
+      }],
+      exit_code: 0, plan_fingerprint: "a".repeat(64), needs_admin: false,
+    };
+    window.__test = {
+      proxy, profile, state, calls: [], delayHosts: false, delayNetopt: false, proxyResult: null,
+      netoptView, netoptAudits: [], netoptOptimizeResult: null, netoptRollbackResult: null,
+    };
     let callback = 0;
     window.__TAURI_INTERNALS__ = {
       transformCallback() { return ++callback; }, unregisterCallback() {},
@@ -54,13 +78,21 @@ async function openApp(t) {
         if (cmd === "shortcut_status") return {};
         if (cmd === "profile_save") { Object.assign(profile, args.profile); return [profile]; }
         if (cmd === "proxy_set") return window.__test.proxyResult || { ok: true, steps: [], message: "切换完成" };
+        if (cmd === "netopt_audit") {
+          window.__test.netoptAudits.push(window.__test.netoptView.plan_fingerprint);
+          if (window.__test.delayNetopt) await new Promise((resolve) => setTimeout(resolve, 1000));
+          return window.__test.netoptView;
+        }
+        if (cmd === "netopt_optimize") return window.__test.netoptOptimizeResult || { ok: true, steps: [], rolled_back: false, recovery_required: false, message: "优化完成", prompted: false };
+        if (cmd === "netopt_rollback") return window.__test.netoptRollbackResult || { ok: true, steps: [], rolled_back: true, recovery_required: false, message: "回滚完成", prompted: false };
         if (cmd === "logs_recent") return Array.from({ length: 100 }, (_, i) => ({ ts: `12:00:${i}`, level: "info", target: "test", message: `日志 ${i}` }));
         return [];
       },
     };
   });
-  await page.goto("http://127.0.0.1:5181/");
-  await page.waitForSelector("#pf-list button");
+  await page.goto(`http://127.0.0.1:5181${path}`);
+  if (path === "/quick.html") await page.waitForSelector("#q-proxy");
+  else await page.waitForSelector("#pf-list button");
   return page;
 }
 
@@ -144,6 +176,150 @@ test("validation failure remains visible after refresh without force-enable prom
   assert.equal(await page.locator("#px-report").isVisible(), true);
   assert.match(await page.locator("#px-report").innerText(), /E4002/);
   assert.equal(await page.getByRole("button", { name: "仍然开启", exact: true }).count(), 0);
+});
+
+test("proxy draft survives reload and can be cleared back to system values", async (t) => {
+  const page = await openApp(t);
+  await proxyTab(page);
+  await page.locator("#px-host").fill("draft.example");
+  await page.locator("#px-port").fill("7890");
+  await page.waitForFunction(() => JSON.parse(localStorage.getItem("sunet.proxyDraft.v1") || "{}").host === "draft.example");
+  await page.reload();
+  await page.waitForSelector("#pf-list button");
+  await proxyTab(page);
+  assert.equal(await page.locator("#px-host").inputValue(), "draft.example");
+  await page.click("#px-clear-draft");
+  await page.waitForFunction(() => document.querySelector("#px-host")?.value === "");
+  assert.equal(await page.locator("#px-host").inputValue(), "");
+  assert.equal(await page.evaluate(() => localStorage.getItem("sunet.proxyDraft.v1")), null);
+});
+
+test("PAC conflict requires explicit confirmation before retrying with disable_pac", async (t) => {
+  const page = await openApp(t);
+  await proxyTab(page);
+  await page.evaluate(() => {
+    window.__test.proxyResult = { ok: false, steps: [{ kind: "proxy", applied: false, verified: false, message: "[E3005] PAC 正在覆盖手动代理" }], message: "需要明确停用 PAC" };
+  });
+  await page.click("#px-enable");
+  await page.getByRole("button", { name: "停用 PAC 并开启", exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.__test.calls.filter((c) => c.cmd === "proxy_set").length), 1);
+  await page.getByRole("button", { name: "取消", exact: true }).click();
+  assert.equal(await page.evaluate(() => window.__test.calls.filter((c) => c.cmd === "proxy_set").length), 1);
+
+  await page.click("#px-enable");
+  await page.getByRole("button", { name: "停用 PAC 并开启", exact: true }).waitFor();
+  await page.evaluate(() => {
+    window.__test.proxyResult = { ok: true, steps: [], message: "已停用 PAC 并开启代理" };
+  });
+  await page.getByRole("button", { name: "停用 PAC 并开启", exact: true }).click();
+  await page.waitForFunction(() => window.__test.calls.filter((c) => c.cmd === "proxy_set").length === 3);
+  const calls = await page.evaluate(() => window.__test.calls.filter((c) => c.cmd === "proxy_set"));
+  assert.notEqual(calls[0].args.cfg.disable_pac, true);
+  assert.notEqual(calls[1].args.cfg.disable_pac, true);
+  assert.equal(calls[2].args.cfg.disable_pac, true);
+});
+
+test("quick panel keeps PAC confirmation inline and only retries after approval", async (t) => {
+  const page = await openApp(t, "/quick.html");
+  await page.evaluate(() => {
+    window.__test.proxyResult = { ok: false, steps: [{ kind: "proxy", applied: false, verified: false, message: "[E3005] PAC 正在覆盖手动代理" }], message: "需要明确停用 PAC" };
+  });
+  await page.locator("#q-proxy").evaluate((box) => {
+    box.checked = true;
+    box.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await page.getByRole("button", { name: "停用 PAC 并开启", exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.__test.calls.filter((c) => c.cmd === "proxy_set").length), 1);
+  await page.evaluate(() => {
+    window.__test.proxyResult = { ok: true, steps: [], message: "已开启" };
+  });
+  await page.getByRole("button", { name: "停用 PAC 并开启", exact: true }).click();
+  await page.waitForFunction(() => window.__test.calls.filter((c) => c.cmd === "proxy_set").length === 2);
+  const retry = await page.evaluate(() => window.__test.calls.filter((c) => c.cmd === "proxy_set")[1]);
+  assert.equal(retry.args.cfg.disable_pac, true);
+  assert.equal(retry.args.cfg.host, "127.0.0.1");
+});
+
+test("netopt confirms the audited fingerprint without unnecessary elevation", async (t) => {
+  const page = await openApp(t);
+  await page.click("#btn-netopt");
+  const modal = page.locator(".modal").filter({ hasText: "网络优化" });
+  await modal.getByRole("button", { name: "一键优化", exact: true }).waitFor();
+  assert.match(await modal.innerText(), /将以普通权限本地执行/);
+  assert.doesNotMatch(await modal.innerText(), /需要一次管理员授权/);
+  await modal.getByRole("button", { name: "一键优化", exact: true }).click();
+  await page.waitForFunction(() => window.__test.calls.some((c) => c.cmd === "netopt_optimize"));
+  const call = await page.evaluate(() => window.__test.calls.find((c) => c.cmd === "netopt_optimize"));
+  assert.equal(call.args.fingerprint, "a".repeat(64));
+  assert.equal(call.args.only, null);
+});
+
+test("netopt plan drift requires a fresh audit and new confirmation", async (t) => {
+  const page = await openApp(t);
+  await page.evaluate(() => {
+    window.__test.netoptOptimizeResult = {
+      ok: false, steps: [{ kind: "netopt", applied: false, verified: false, message: "[E4005] 网络优化计划已变化" }],
+      rolled_back: false, recovery_required: false, message: "计划已变化，未执行任何写入", prompted: false,
+    };
+  });
+  await page.click("#btn-netopt");
+  await page.getByRole("button", { name: "一键优化", exact: true }).waitFor();
+  await page.evaluate(() => {
+    window.__test.netoptView = { ...window.__test.netoptView, plan_fingerprint: "b".repeat(64) };
+  });
+  await page.getByRole("button", { name: "一键优化", exact: true }).click();
+  await page.waitForFunction(() => window.__test.netoptAudits.length === 2);
+  assert.deepEqual(await page.evaluate(() => window.__test.netoptAudits), ["a".repeat(64), "b".repeat(64)]);
+  assert.equal(await page.evaluate(() => window.__test.calls.filter((c) => c.cmd === "netopt_optimize").length), 1);
+  await page.getByRole("button", { name: "一键优化", exact: true }).click();
+  await page.waitForFunction(() => window.__test.calls.filter((c) => c.cmd === "netopt_optimize").length === 2);
+  const fingerprints = await page.evaluate(() => window.__test.calls.filter((c) => c.cmd === "netopt_optimize").map((c) => c.args.fingerprint));
+  assert.deepEqual(fingerprints, ["a".repeat(64), "b".repeat(64)]);
+});
+
+test("netopt rollback controls require confirmation and preserve their targets", async (t) => {
+  const page = await openApp(t);
+  await page.click("#btn-netopt");
+  await page.getByRole("button", { name: "回滚最近一次", exact: true }).click();
+  await page.getByRole("button", { name: "确认回滚", exact: true }).click();
+  await page.waitForFunction(() => window.__test.calls.some((c) => c.cmd === "netopt_rollback"));
+  assert.equal(await page.evaluate(() => window.__test.calls.find((c) => c.cmd === "netopt_rollback").args.to), "latest");
+  await page.getByRole("button", { name: "关闭", exact: true }).click();
+
+  await page.click("#btn-netopt");
+  await page.getByRole("button", { name: "回滚到基线", exact: true }).click();
+  await page.getByRole("button", { name: "确认回滚", exact: true }).click();
+  await page.waitForFunction(() => window.__test.calls.filter((c) => c.cmd === "netopt_rollback").length === 2);
+  assert.equal(await page.evaluate(() => window.__test.calls.filter((c) => c.cmd === "netopt_rollback")[1].args.to), "baseline");
+});
+
+test("quick netopt carries fingerprint and only re-audits after user request", async (t) => {
+  const page = await openApp(t, "/quick.html");
+  await page.click("#q-netopt");
+  await page.locator("#ic-ok").waitFor();
+  assert.match(await page.locator(".inline-confirm").innerText(), /将以普通权限本地执行/);
+  await page.click("#ic-ok");
+  await page.waitForFunction(() => window.__test.calls.some((c) => c.cmd === "netopt_optimize"));
+  assert.equal(await page.evaluate(() => window.__test.calls.find((c) => c.cmd === "netopt_optimize").args.fingerprint), "a".repeat(64));
+  await page.evaluate(() => {
+    window.__test.netoptOptimizeResult = { ok: false, steps: [], rolled_back: false, recovery_required: false, message: "[E4005] 网络优化计划已变化", prompted: false };
+  });
+  await page.click("#q-netopt");
+  await page.click("#ic-ok");
+  await page.locator("#ic-ok").filter({ hasText: "重新巡检" }).waitFor();
+  assert.equal(await page.evaluate(() => window.__test.netoptAudits.length), 2);
+  await page.locator("#ic-ok").filter({ hasText: "重新巡检" }).click();
+  await page.waitForFunction(() => window.__test.netoptAudits.length === 3);
+});
+
+test("quick delayed refresh does not erase a pending netopt confirmation", async (t) => {
+  const page = await openApp(t, "/quick.html");
+  await page.evaluate(() => { window.__test.delayNetopt = true; });
+  await page.click("#q-netopt");
+  await page.locator("#ic-ok").waitFor();
+  await page.waitForTimeout(800); // 跨过 bootQuick 的 1600ms 延迟刷新
+  assert.equal(await page.locator(".inline-confirm").count(), 1);
+  assert.match(await page.locator(".inline-confirm").innerText(), /将以普通权限本地执行/);
 });
 
 test("logs scroll to latest rows after tab mounts", async (t) => {

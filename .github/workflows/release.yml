@@ -79,21 +79,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            # 同一个 tag 重新发布（例如修完 bug 重跑）：先清掉旧资产、顺手刷新说明。
-            # 不清的话 tauri-action 上传同名资产会直接撞名字失败。
-            echo "Release $TAG 已存在：清掉旧资产并刷新说明"
+            # 同一个 tag 重新发布：先转草稿再清资产，测试前不留无资产的公开版本。
+            echo "Release $TAG 已存在：转为草稿、清掉旧资产并刷新说明"
+            gh release edit "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --draft \
+              --title "速网 SuNet $TAG" \
+              --notes-file release-notes.md
             gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq '.assets[].id' |
               while read -r asset_id; do
                 gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}"
               done
-            gh release edit "$TAG" \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "速网 SuNet $TAG" \
-              --notes-file release-notes.md
           else
             gh release create "$TAG" \
               --repo "$GITHUB_REPOSITORY" \
               --verify-tag \
+              --draft \
               --title "速网 SuNet $TAG" \
               --notes-file release-notes.md
           fi
@@ -141,6 +142,11 @@ jobs:
           node-version: '22'
           cache: npm
 
+      - name: 安装 Python（netopt 单元测试）
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
       - name: 安装 Rust（stable，外加本 job 的目标架构）
         uses: dtolnay/rust-toolchain@v1
         with:
@@ -160,10 +166,22 @@ jobs:
       # objc2-exception-helper 的 cc-rs 找不到 C 编译器上，所以这一步失败就是真失败。
       - name: 后端单元测试
         working-directory: src-tauri
-        run: cargo test
+        run: cargo test --locked
+
+      - name: netopt Python 单元测试
+        run: npm run test:py
 
       - name: 前端类型检查
         run: npm run check
+
+      - name: 前端单元测试
+        run: npm test
+
+      - name: 安装 Chromium（UI 回归）
+        run: npx playwright-core install chromium
+
+      - name: UI 回归测试
+        run: npm run test:ui
 
       - name: 构建并上传到 Release
         uses: tauri-apps/tauri-action@v1
@@ -173,7 +191,7 @@ jobs:
           tauriScript: npm run tauri
           tagName: ${{ env.TAG }}
           releaseName: '速网 SuNet ${{ env.TAG }}'
-          releaseDraft: false
+          releaseDraft: true
           prerelease: false
           # Windows：nsis = 单文件安装器，msi = WiX 安装包
           # macOS：只出 dmg；签名身份 "-"（ad-hoc）与最低系统版本会在 macOS 构建时由
@@ -186,11 +204,26 @@ jobs:
           uploadPlainBinary: ${{ matrix.uploadPlain }}
 
   # ---------------------------------------------------------------------------
-  # 3) README 同步：等所有平台构建完再跑，有变化才提交
+  # 3) 所有平台测试、构建与资产上传都成功后才公开 Release。
+  #    任一平台失败时只保留草稿，避免出现“部分资产已公开”的半成品版本。
+  # ---------------------------------------------------------------------------
+  publish:
+    name: 发布 GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 将草稿发布为正式版本
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --verify-tag
+
+  # ---------------------------------------------------------------------------
+  # 4) README 同步：等 Release 正式发布后运行，有变化才提交
   # ---------------------------------------------------------------------------
   readme:
     name: 同步 README（版本 / 平台表）
-    needs: build
+    needs: publish
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

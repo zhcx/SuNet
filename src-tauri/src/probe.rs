@@ -6,6 +6,7 @@
 //! 注意：探测**不能**放进 hosts/DNS 写入的临界区（§7.2 第 3 点），
 //! 否则一次 800ms 的探测会把写操作阻塞近一秒，用户侧表现为"点了没反应"。
 
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
@@ -35,9 +36,10 @@ fn host_shape_ok(host: &str) -> bool {
 /// 但它只是阻塞在系统调用上，不持有任何锁，也不会影响后续操作。
 fn resolve_within(host: &str, port: u16, timeout: Duration) -> Option<Vec<SocketAddr>> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let target = format!("{host}:{port}");
+    let host = host.to_string();
+    let log_host = host.clone();
     std::thread::spawn(move || {
-        let addrs = target
+        let addrs = (host, port)
             .to_socket_addrs()
             .map(|it| it.collect::<Vec<_>>())
             .unwrap_or_default();
@@ -46,7 +48,7 @@ fn resolve_within(host: &str, port: u16, timeout: Duration) -> Option<Vec<Socket
     match rx.recv_timeout(timeout) {
         Ok(addrs) => Some(addrs),
         Err(_) => {
-            log::warn!(target: "probe", "解析 {host} 超时（>{timeout:?}），按探测失败处理");
+            log::warn!(target: "probe", "解析 {log_host} 超时（>{timeout:?}），按探测失败处理");
             None
         }
     }
@@ -73,9 +75,202 @@ pub fn tcp_probe(host: &str, port: u16, timeout: Duration) -> bool {
     false
 }
 
-/// 代理前置探测（§3.4 第 2 步）
+/// 代理前置探测（§3.4 第 2 步）。保留 TCP 版本给只需要端口诊断的调用方；
+/// 代理启用闸门必须使用下方的协议级探测。
 pub fn probe_proxy(host: &str, port: u16) -> bool {
     tcp_probe(host, port, PROXY_PROBE_TIMEOUT)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProxyProtocol {
+    Http,
+    Https,
+    Socks,
+}
+
+impl ProxyProtocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Http => "HTTP",
+            Self::Https => "HTTPS",
+            Self::Socks => "SOCKS5",
+        }
+    }
+}
+
+/// 协议级代理探测：端口能连上并不代表代理协议可用。
+pub fn probe_proxy_protocol(
+    protocol: ProxyProtocol,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> bool {
+    if !host_shape_ok(host) || port == 0 {
+        return false;
+    }
+    let deadline = Instant::now() + timeout;
+    let Some(addrs) = resolve_within(host, port, timeout) else {
+        return false;
+    };
+    for addr in addrs {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            return false;
+        }
+        if probe_protocol_at(protocol, addr, remain) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 多协议并发探测，结果顺序与输入一致。
+pub fn probe_endpoints_protocol(
+    endpoints: &[(ProxyProtocol, &str, u16)],
+    timeout: Duration,
+) -> Vec<bool> {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = endpoints
+            .iter()
+            .map(|(protocol, host, port)| {
+                let protocol = *protocol;
+                let host = *host;
+                let port = *port;
+                scope.spawn(move || probe_proxy_protocol(protocol, host, port, timeout))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or(false))
+            .collect()
+    })
+}
+
+fn probe_protocol_at(protocol: ProxyProtocol, addr: SocketAddr, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    if stream.set_read_timeout(Some(timeout)).is_err()
+        || stream.set_write_timeout(Some(timeout)).is_err()
+    {
+        return false;
+    }
+    match protocol {
+        ProxyProtocol::Http => {
+            stream
+                .write_all(
+                    b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nProxy-Connection: close\r\n\r\n",
+                )
+                .is_ok()
+                && read_http_line(&mut stream, deadline)
+                    .is_some_and(|line| is_http_status(&line))
+        }
+        ProxyProtocol::Https => {
+            stream
+                .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+                .is_ok()
+                && read_http_line(&mut stream, deadline)
+                    .is_some_and(|line| is_http_status(&line) && line.split_whitespace().nth(1) == Some("200"))
+        }
+        ProxyProtocol::Socks => socks_probe(&mut stream, deadline),
+    }
+}
+
+fn is_http_status(line: &str) -> bool {
+    let mut parts = line.split_whitespace();
+    matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1"))
+        && parts
+            .next()
+            .is_some_and(|code| code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn read_http_line(stream: &mut TcpStream, deadline: Instant) -> Option<String> {
+    read_until(stream, b"\r\n", 8192, deadline).and_then(|bytes| String::from_utf8(bytes).ok())
+}
+
+fn socks_probe(stream: &mut TcpStream, deadline: Instant) -> bool {
+    if stream.write_all(&[0x05, 0x01, 0x00]).is_err() {
+        return false;
+    }
+    let mut greeting = [0u8; 2];
+    if read_exact_within(stream, &mut greeting, deadline).is_err() || greeting != [0x05, 0x00] {
+        return false;
+    }
+    // 域名类型 CONNECT，避免探测本身依赖 example.com 的解析。
+    let mut request = vec![0x05, 0x01, 0x00, 0x03, 0x0b];
+    request.extend_from_slice(b"example.com");
+    request.extend_from_slice(&443u16.to_be_bytes());
+    if stream.write_all(&request).is_err() {
+        return false;
+    }
+    let mut head = [0u8; 4];
+    if read_exact_within(stream, &mut head, deadline).is_err() || head[0] != 0x05 || head[1] != 0x00
+    {
+        return false;
+    }
+    let tail_len = match head[3] {
+        0x01 => 4,
+        0x04 => 16,
+        0x03 => {
+            let mut len = [0u8; 1];
+            if read_exact_within(stream, &mut len, deadline).is_err() {
+                return false;
+            }
+            len[0] as usize
+        }
+        _ => return false,
+    };
+    let mut tail = vec![0u8; tail_len + 2];
+    read_exact_within(stream, &mut tail, deadline).is_ok()
+}
+
+fn read_until(
+    stream: &mut TcpStream,
+    delimiter: &[u8],
+    cap: usize,
+    deadline: Instant,
+) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let mut byte = [0u8; 1];
+        read_exact_within(stream, &mut byte, deadline).ok()?;
+        out.push(byte[0]);
+        if out.ends_with(delimiter) {
+            return Some(out);
+        }
+        if out.len() >= cap {
+            return None;
+        }
+    }
+}
+
+fn read_exact_within(
+    stream: &mut TcpStream,
+    mut buf: &mut [u8],
+    deadline: Instant,
+) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "proxy probe timeout",
+            ));
+        }
+        stream.set_read_timeout(Some(remain))?;
+        let read_len = buf.len().min(4096);
+        let n = stream.read(&mut buf[..read_len])?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "proxy closed connection",
+            ));
+        }
+        buf = &mut buf[n..];
+    }
+    Ok(())
 }
 
 /// 外网可达性复检（§3.4 第 4 步）：任一目标连通即视为通
@@ -104,11 +299,13 @@ pub struct DnsTestResult {
 
 /// 极简 DNS 查询：只构造一条标准查询并等回应，用于测响应与往返时延。
 /// 不解析响应内容（本工具不做解析器），只校验事务 ID 与 RCODE。
-pub fn dns_latency(server: &str, name: &str, qtype: u16, timeout: Duration) -> std::result::Result<u128, String> {
-    let ip: std::net::IpAddr = server
-        .trim()
-        .parse()
-        .map_err(|_| "地址非法".to_string())?;
+pub fn dns_latency(
+    server: &str,
+    name: &str,
+    qtype: u16,
+    timeout: Duration,
+) -> std::result::Result<u128, String> {
+    let ip: std::net::IpAddr = server.trim().parse().map_err(|_| "地址非法".to_string())?;
     dns_latency_at(ip, 53, name, qtype, timeout)
 }
 
@@ -261,7 +458,11 @@ pub fn resolve_host(host: &str) -> ResolveResult {
         Ok(entries) => entries
             .into_iter()
             .filter(|e| e.enabled)
-            .find(|e| e.hostnames().iter().any(|h| h == &host.to_ascii_lowercase()))
+            .find(|e| {
+                e.hostnames()
+                    .iter()
+                    .any(|h| h == &host.to_ascii_lowercase())
+            })
             .map(|e| e.ip),
         Err(_) => None,
     };
@@ -304,6 +505,95 @@ pub fn resolve_host(host: &str) -> ResolveResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_proxy_probe_accepts_any_http_response() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            stream
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+        assert!(probe_proxy_protocol(
+            ProxyProtocol::Http,
+            "127.0.0.1",
+            addr.port(),
+            Duration::from_secs(1)
+        ));
+    }
+
+    #[test]
+    fn https_proxy_probe_requires_successful_connect() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .unwrap();
+        });
+        assert!(probe_proxy_protocol(
+            ProxyProtocol::Https,
+            "127.0.0.1",
+            addr.port(),
+            Duration::from_secs(1)
+        ));
+    }
+
+    #[test]
+    fn socks_proxy_probe_completes_greeting_and_connect() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut greeting = [0u8; 3];
+            stream.read_exact(&mut greeting).unwrap();
+            assert_eq!(greeting, [0x05, 0x01, 0x00]);
+            stream.write_all(&[0x05, 0x00]).unwrap();
+            let mut request = [0u8; 18];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(&request[..5], &[0x05, 0x01, 0x00, 0x03, 0x0b]);
+            stream
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80])
+                .unwrap();
+        });
+        assert!(probe_proxy_protocol(
+            ProxyProtocol::Socks,
+            "127.0.0.1",
+            addr.port(),
+            Duration::from_secs(1)
+        ));
+    }
+
+    #[test]
+    fn socks_probe_rejects_http_only_server() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let _ = stream.read(&mut buf);
+            stream
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+        assert!(!probe_proxy_protocol(
+            ProxyProtocol::Socks,
+            "127.0.0.1",
+            addr.port(),
+            Duration::from_millis(300)
+        ));
+    }
 
     #[test]
     fn host_shape() {

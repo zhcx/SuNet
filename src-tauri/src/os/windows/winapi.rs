@@ -332,16 +332,14 @@ pub fn decode_console_output(bytes: &[u8]) -> String {
         return String::new();
     }
     let len = bytes.len() as c_int;
-    let n = unsafe {
-        MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0)
-    };
+    let n =
+        unsafe { MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0) };
     if n <= 0 {
         return String::from_utf8_lossy(bytes).trim().to_string();
     }
     let mut wide = vec![0u16; n as usize];
-    let written = unsafe {
-        MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n)
-    };
+    let written =
+        unsafe { MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n) };
     if written <= 0 {
         return String::from_utf8_lossy(bytes).trim().to_string();
     }

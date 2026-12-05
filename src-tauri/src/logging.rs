@@ -205,7 +205,9 @@ pub fn prune(dir: &Path, keep_days: u32) {
 
 fn prune_old(dir: &Path, keep_days: u32) {
     let today = chrono::Local::now().date_naive();
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if !name.starts_with("sunet-") || !name.ends_with(".log") {

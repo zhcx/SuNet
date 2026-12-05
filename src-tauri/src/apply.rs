@@ -76,6 +76,8 @@ pub struct ProxyTarget {
     /// SOCKS 代理落点（`None` = 关闭该协议）。macOS 写 `-setsocksfirewallproxy`；
     /// Windows 编进 `ProxyServer` 的 `socks=` 段（系统代理对 SOCKS 的原生写法）
     pub socks: Option<ProxyEndpoint>,
+    /// 用户明确确认后停用 PAC/WPAD，避免自动配置继续覆盖手动代理。
+    pub disable_pac: bool,
 }
 
 /// DNS 目标：None = 该族不改动；Some(空) = 该族还原为自动获取
@@ -142,6 +144,7 @@ pub fn build_targets(cfg: &Config, p: &Profile) -> ApplyTargets {
         // 方案里的逐协议落点：没填 = 关闭该协议（界面上的留空就是这个意思）
         https: p.proxy.https_endpoint(),
         socks: p.proxy.socks_endpoint(),
+        disable_pac: false,
     });
     let dns = if p.dns.enabled {
         // 取消勾选 = 该族还原为自动获取（§4.3 规则 2：不留隐性残留）
@@ -285,8 +288,11 @@ pub fn apply(state: &AppState, targets: &ApplyTargets, reason: &str) -> Result<A
     let keep = cfg.settings.hosts_backup_keep.max(3) as usize;
     let active_id = cfg.active_profile_id.clone();
 
+    // 先解析 DNS 的实际网卡，再裁剪与快照；空 alias 的自动还原也必须快照同一个网卡。
+    let targets = resolve_targets(targets)?;
+
     // 先剪掉「已经是目标状态」的层：避免为一次 no-op 白弹提权框、白起一个提权子进程
-    let targets = &prune_satisfied(targets);
+    let targets = &prune_satisfied(&targets);
 
     if targets.hosts.is_none() && targets.proxy.is_none() && targets.dns.is_none() {
         return Ok(ApplyReport {
@@ -310,6 +316,18 @@ pub fn apply(state: &AppState, targets: &ApplyTargets, reason: &str) -> Result<A
         targets.proxy.is_some(),
         &aliases,
     )?;
+    if let Some(target) = targets.dns.as_ref() {
+        let captured = snap
+            .dns
+            .iter()
+            .any(|d| d.interface_alias == target.alias || d.interface_guid == target.alias);
+        if !captured {
+            return Err(AppError::coded(crate::error::E4003).with_detail(format!(
+                "无法采集 DNS 网卡「{}」的原始状态，已中止写入以便安全回滚",
+                target.alias
+            )));
+        }
+    }
 
     let mut steps: Vec<ApplyStep> = Vec::new();
     let mut applied: Vec<&'static str> = Vec::new();
@@ -347,12 +365,17 @@ pub fn apply(state: &AppState, targets: &ApplyTargets, reason: &str) -> Result<A
             match p.write.write_here() {
                 Ok(notified) => {
                     let s = proxy_step(p, notified);
-                    // 关闭代理时若被 PAC 覆盖，这一步是"诚实失败"而非异常
-                    if !s.verified && matches!(p.report, ProxyReport::Enabled { .. }) {
-                        log::warn!(target: "apply", "代理步骤未通过校验");
-                    }
-                    steps.push(s);
+                    steps.push(s.clone());
                     applied.push("proxy");
+                    if !s.verified {
+                        // 关闭 / 还原也要校验：PAC 残留或回读失败不能报成功，
+                        // 更不能提交后丢弃接管前快照。
+                        failure =
+                            Some(AppError::coded(E3002).with_detail(format!(
+                                "代理写入后校验失败，已自动回滚：{}",
+                                s.message
+                            )));
+                    }
                 }
                 Err(e) => {
                     steps.push(step_err("proxy", &e));
@@ -383,7 +406,14 @@ pub fn apply(state: &AppState, targets: &ApplyTargets, reason: &str) -> Result<A
                     proxy_write_attempted = true;
                     if let Some(i) = o.steps.iter().position(|s| s.applied && s.kind == "proxy") {
                         let notified = system_proxy::notify_changed();
-                        o.steps[i] = proxy_step(p, notified);
+                        let step = proxy_step(p, notified);
+                        if !step.verified && o.failure.is_none() {
+                            o.failure = Some(AppError::coded(E3002).with_detail(format!(
+                                "代理写入后校验失败，已自动回滚：{}",
+                                step.message
+                            )));
+                        }
+                        o.steps[i] = step;
                     }
                 }
                 steps.extend(o.steps);
@@ -407,29 +437,29 @@ pub fn apply(state: &AppState, targets: &ApplyTargets, reason: &str) -> Result<A
         }
     }
 
-    // ── Verify：代理开启后的外网复检（§3.4 第 4 步）──
+    // ── Verify：代理配置回读 + 协议级复检 ──
     if failure.is_none() {
-        if let Some(t) = targets.proxy.as_ref() {
-            // 手动代理已做端口自检和配置回读。直连外网探测既不经过代理，
-            // 也不能证明代理转发成功，不应让每次手动切换额外阻塞五秒。
-            if t.enable && targets.strict_verify {
-                let reachable = probe::probe_internet();
-                if reachable {
-                    steps.push(step_ok("verify", "外网连通性正常"));
+        if let Some(p) = proxy_plan.as_ref() {
+            let enabled_manual = matches!(&p.write, ProxyWrite::Manual(m) if m.enable);
+            if enabled_manual {
+                let readback_ok = steps
+                    .iter()
+                    .rev()
+                    .find(|s| s.kind == "proxy")
+                    .is_some_and(|s| s.verified);
+                let result = if readback_ok {
+                    verify_manual_proxy_protocols(&p.write)
                 } else {
-                    let host = t.host.clone();
-                    let port = t.port;
+                    Err(AppError::coded(E3002).with_detail("代理写入后回读不一致，已自动回滚"))
+                };
+                if let Err(e) = result {
                     steps.push(step_soft(
                         "verify",
-                        format!(
-                            "[{E3002}] 代理已开启但外网不通（{host}:{port} 可能未转发流量）"
-                        ),
+                        format!("[{E3002}] {}", e.detail.as_deref().unwrap_or(&e.message)),
                     ));
-                    if targets.strict_verify {
-                        failure = Some(AppError::coded(E3002).with_detail(format!(
-                            "代理 {host}:{port} 已写入但外网不可达，已自动回滚"
-                        )));
-                    }
+                    failure = Some(e);
+                } else {
+                    steps.push(step_ok("verify", "代理协议复检通过"));
                 }
             }
         }
@@ -760,10 +790,9 @@ fn resolve_endpoint(label: Option<&str>, host: &str, port: u16) -> Result<Option
             Some(l) => format!("{l} 代理"),
             None => "代理".to_string(),
         };
-        return Err(
-            AppError::coded(E4002)
-                .with_detail(format!("{what}的地址与端口要成对填写（整套留空表示关闭该协议）")),
-        );
+        return Err(AppError::coded(E4002).with_detail(format!(
+            "{what}的地址与端口要成对填写（整套留空表示关闭该协议）"
+        )));
     }
     Ok(Some(ProxyEndpoint {
         host: host.to_string(),
@@ -790,17 +819,22 @@ fn validate_endpoint(label: Option<&str>, e: &ProxyEndpoint) -> Result<()> {
 
 /// 前置连通性自检：没有这一条，这个功能会造成全网中断（§3.4）
 fn probe_endpoint(label: Option<&str>, e: &ProxyEndpoint) -> Result<()> {
-    let host = e.host.trim();
-    if probe::probe_proxy(host, e.port) {
+    let protocol = match label {
+        Some("HTTPS") => probe::ProxyProtocol::Https,
+        Some("SOCKS") => probe::ProxyProtocol::Socks,
+        _ => probe::ProxyProtocol::Http,
+    };
+    if probe::probe_proxy_protocol(protocol, e.host.trim(), e.port, probe::PROXY_PROBE_TIMEOUT) {
         return Ok(());
     }
-    // 主落点（HTTP）的文案与从前逐字一致：设计方案 §3.4 与界面提示都引用了它
     let what = match label {
         Some(l) => format!("（{l} 代理）"),
         None => String::new(),
     };
     Err(AppError::coded(E3001).with_detail(format!(
-        "无法连接到 {host}:{}{what}，开启后所有应用将无法联网。请先启动代理软件，或检查端口。",
+        "无法通过 {} 协议连接到 {}:{}{what}，开启后使用该协议的应用可能无法联网。请先启动代理软件，或检查地址和端口。",
+        protocol.label(),
+        e.host.trim(),
         e.port
     )))
 }
@@ -831,6 +865,48 @@ fn probe_endpoints(endpoints: &[(Option<&'static str>, ProxyEndpoint)]) -> Resul
     })
 }
 
+/// 写入后的协议级复检：直接外网探测不能证明系统代理可用，必须实际走
+/// HTTP 请求 / CONNECT / SOCKS5 握手。任一协议失败都让事务进入既有逆序回滚。
+fn verify_manual_proxy_protocols(write: &ProxyWrite) -> Result<()> {
+    let ProxyWrite::Manual(p) = write else {
+        return Ok(());
+    };
+    if !p.enable {
+        return Ok(());
+    }
+    let mut endpoints = Vec::new();
+    for (protocol, value) in [
+        (probe::ProxyProtocol::Http, Some(p.http.as_str())),
+        (probe::ProxyProtocol::Https, p.https.as_deref()),
+        (probe::ProxyProtocol::Socks, p.socks.as_deref()),
+    ] {
+        let Some(value) = value.filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        let Some((host, port)) = crate::os::proxy_addr::parse(value) else {
+            return Err(AppError::coded(E3002)
+                .with_detail(format!("{} 代理地址无法解析，已回滚", protocol.label())));
+        };
+        endpoints.push((protocol, host, port));
+    }
+    let owned: Vec<(probe::ProxyProtocol, String, u16)> = endpoints;
+    let refs: Vec<(probe::ProxyProtocol, &str, u16)> = owned
+        .iter()
+        .map(|(protocol, host, port)| (*protocol, host.as_str(), *port))
+        .collect();
+    let results = probe::probe_endpoints_protocol(&refs, probe::PROXY_PROBE_TIMEOUT);
+    if let Some(index) = results.iter().position(|ok| !ok) {
+        let (protocol, ref host, port) = owned[index];
+        return Err(AppError::coded(E3002).with_detail(format!(
+            "{} 代理 {}:{} 写入后协议复检失败，已自动回滚",
+            protocol.label(),
+            host,
+            port
+        )));
+    }
+    Ok(())
+}
+
 /// 代理层的父进程侧准备：校验 → 前置连通性自检 → 接管前快照。
 ///
 /// 这一步**不碰系统代理配置**（写的部分见 [`ProxyWrite`]），所以授权框要等到
@@ -859,9 +935,8 @@ fn prepare_proxy(t: &ProxyTarget) -> Result<ProxyPlan> {
             }
         }
         if endpoints.is_empty() {
-            return Err(AppError::coded(E4002).with_detail(
-                "请至少填写一个代理协议的地址与端口（HTTP / HTTPS / SOCKS）",
-            ));
+            return Err(AppError::coded(E4002)
+                .with_detail("请至少填写一个代理协议的地址与端口（HTTP / HTTPS / SOCKS）"));
         }
         // 先全部校验（便宜、在本地），再逐项探测（要连网、慢）
         for (label, e) in &endpoints {
@@ -877,10 +952,14 @@ fn prepare_proxy(t: &ProxyTarget) -> Result<ProxyPlan> {
             enable: true,
             // `server` 是 HTTP 落点的历史键名（提权载荷的跨版本契约）：HTTP 留空时写空串，
             // 新助手按"该协议不参与"处理，旧助手会在解析地址时报错、什么也不写
-            http: http.as_ref().map(ProxyEndpoint::to_server).unwrap_or_default(),
+            http: http
+                .as_ref()
+                .map(ProxyEndpoint::to_server)
+                .unwrap_or_default(),
             https: https.as_ref().map(ProxyEndpoint::to_server),
             socks: socks.as_ref().map(ProxyEndpoint::to_server),
             bypass: t.bypass.clone(),
+            disable_pac: t.disable_pac,
         };
         let primary = &endpoints[0];
         let extra = endpoints[1..]
@@ -1014,7 +1093,11 @@ fn proxy_step(plan: &ProxyPlan, notified: bool) -> ApplyStep {
             // 自己也是一个"代理开着"的状态，不能报成"已关闭"（旧实现直接给
             // step_ok，界面显示"系统代理已关闭"，而实际所有应用还在走 PAC）。
             let verified = system_proxy::verify(false).unwrap_or(false);
-            if *pac_present {
+            // 显式停用 PAC 后，原来的 pac_present 只是操作前事实；此时是否仍被
+            // PAC 覆盖必须看写后 verify 的结果，不能拿旧状态永久判失败。
+            let pac_blocks =
+                *pac_present && !matches!(&plan.write, ProxyWrite::Manual(p) if p.disable_pac);
+            if pac_blocks {
                 // 诚实报告：PAC 接管时 ProxyEnable=0 并不生效
                 step_soft(
                     "proxy",
@@ -1055,11 +1138,10 @@ fn privileged_ops(
         ops.push(json!({ "task": "hosts_apply", "data": { "entries": entries } }));
     }
     if let Some(t) = targets.dns.as_ref() {
-        // 网卡在父进程侧先解析：task_runner 的 dns_set 要求 alias 非空
-        let alias = resolve_dns_alias(t)?;
+        // alias 已在 apply 入口解析并用于快照，提权任务不得再次选择别的网卡。
         ops.push(json!({
             "task": "dns_set",
-            "data": { "alias": alias, "v4": t.v4, "v6": t.v6 }
+            "data": { "alias": t.alias, "v4": t.v4, "v6": t.v6 }
         }));
     }
     Ok(ops)
@@ -1112,9 +1194,21 @@ fn step_privileged_layers(
         failure: if out.ok {
             None
         } else {
-            Some(out.error.unwrap_or_else(|| AppError::internal("提权任务失败")))
+            Some(
+                out.error
+                    .unwrap_or_else(|| AppError::internal("提权任务失败")),
+            )
         },
     })
+}
+
+/// 把业务目标规范化为可直接快照和执行的形态；目前只解析 DNS 网卡。
+fn resolve_targets(targets: &ApplyTargets) -> Result<ApplyTargets> {
+    let mut resolved = targets.clone();
+    if let Some(dns) = resolved.dns.as_mut() {
+        dns.alias = resolve_dns_alias(dns)?;
+    }
+    Ok(resolved)
 }
 
 /// 方案未指定网卡（内置直连就是空网卡）时的语义：
@@ -1185,11 +1279,26 @@ fn rollback_layers(snap: &Snapshot, applied: &[&str]) -> (Vec<ApplyStep>, bool) 
                 }
             }
             "proxy" => {
-                let r = match snap.proxy.as_ref() {
-                    Some(p) => crate::proxy_ops::restore(p).map(|_| ()),
-                    None => crate::proxy_ops::hard_clear().map(|_| ()),
+                let result = match snap.proxy.as_ref() {
+                    Some(p) => crate::proxy_ops::restore(p).and_then(|_| {
+                        let now = system_proxy::read()?;
+                        if same_proxy_state(p, &now) {
+                            Ok(())
+                        } else {
+                            Err(AppError::coded(crate::error::E3002)
+                                .with_detail("代理已还原但回读与快照不一致"))
+                        }
+                    }),
+                    None => crate::proxy_ops::hard_clear().and_then(|_| {
+                        if system_proxy::verify(false)? {
+                            Ok(())
+                        } else {
+                            Err(AppError::coded(crate::error::E3002)
+                                .with_detail("代理已清空但回读仍显示代理或 PAC 处于启用状态"))
+                        }
+                    }),
                 };
-                match r {
+                match result {
                     Ok(_) => steps.push(step_ok("rollback", "系统代理已还原为操作前状态")),
                     Err(e) => {
                         recovery = true;
@@ -1240,8 +1349,7 @@ pub fn restore_from_snapshot(state: &AppState, snapshot_id: Option<&str>) -> Res
     let _ = elevation::take_prompted(); // 只统计本次还原自己弹的框
     let snap = match snapshot_id {
         Some(id) => backup::load(id)?,
-        None => backup::latest()?
-            .ok_or_else(|| AppError::internal("没有可用快照"))?,
+        None => backup::latest()?.ok_or_else(|| AppError::internal("没有可用快照"))?,
     };
     let mut layers: Vec<&'static str> = Vec::new();
     if snap.hosts_raw.is_some() {
@@ -1275,15 +1383,8 @@ pub fn restore_from_snapshot(state: &AppState, snapshot_id: Option<&str>) -> Res
 
 /// 全局还原：清除托管区块 + 关闭代理 + DNS 还原为自动
 pub fn global_restore(state: &AppState) -> Result<ApplyReport> {
-    let targets = ApplyTargets {
-        hosts: Some(Vec::new()),
-        proxy: Some(ProxyTarget {
-            enable: false,
-            ..Default::default()
-        }),
-        dns: None,
-        strict_verify: false,
-    };
+    let cfg = state.cfg_clone()?;
+    let targets = global_restore_targets(&cfg)?;
     let report = apply(state, &targets, "全局还原")?;
     if report.ok {
         state.with_cfg_mut(|c| {
@@ -1293,6 +1394,31 @@ pub fn global_restore(state: &AppState) -> Result<ApplyReport> {
         state.save_cfg()?;
     }
     Ok(report)
+}
+
+fn global_restore_targets(cfg: &crate::config::Config) -> Result<ApplyTargets> {
+    let alias = cfg
+        .active_profile_id
+        .as_deref()
+        .and_then(|id| cfg.profile(id))
+        .filter(|p| p.dns.enabled)
+        .map(|p| p.dns.interface_alias.clone())
+        .unwrap_or_default();
+    Ok(ApplyTargets {
+        hosts: Some(Vec::new()),
+        proxy: Some(ProxyTarget {
+            enable: false,
+            // 全局还原意味着回到直连，必须显式停用 PAC；只关手动开关会被 PAC 覆盖。
+            disable_pac: true,
+            ..Default::default()
+        }),
+        dns: Some(DnsTarget {
+            alias,
+            v4: Some(Vec::new()),
+            v6: Some(Vec::new()),
+        }),
+        strict_verify: false,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1309,7 +1435,10 @@ pub struct ClearReport {
 /// 彻底清零：ProxyEnable=0 + 删 AutoConfigURL + ProxyServer 置空 + 保留 ProxyOverride
 pub fn clear_proxy(state: &AppState) -> Result<ClearReport> {
     // 与 apply 共享同一把进程内锁 + 同一份快照逻辑（§5.5.8）
-    let _guard = state.apply_lock.lock().map_err(|_| AppError::internal("锁被污染"))?;
+    let _guard = state
+        .apply_lock
+        .lock()
+        .map_err(|_| AppError::internal("锁被污染"))?;
     let before = system_proxy::read()?;
     crate::proxy_ops::hard_clear()?;
     let ok = system_proxy::verify(false).unwrap_or(false);
@@ -1386,6 +1515,34 @@ pub fn expire_clear_undo(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_alias_is_preserved_for_snapshot_and_write() {
+        let targets = ApplyTargets {
+            dns: Some(DnsTarget {
+                alias: "Wi-Fi".into(),
+                v4: Some(vec!["1.1.1.1".into()]),
+                v6: None,
+            }),
+            ..Default::default()
+        };
+        let resolved = resolve_targets(&targets).unwrap();
+        assert_eq!(resolved.dns.unwrap().alias, "Wi-Fi");
+    }
+
+    #[test]
+    fn global_restore_targets_include_dns_auto() {
+        let cfg = crate::config::Config::default();
+        let targets = global_restore_targets(&cfg).unwrap();
+        assert_eq!(targets.hosts, Some(vec![]));
+        let proxy = targets.proxy.unwrap();
+        assert!(!proxy.enable);
+        assert!(proxy.disable_pac, "全局还原必须显式停用 PAC");
+        let dns = targets.dns.unwrap();
+        assert_eq!(dns.alias, "");
+        assert_eq!(dns.v4, Some(vec![]));
+        assert_eq!(dns.v6, Some(vec![]));
+    }
 
     fn enabled_proxy_plan() -> ProxyPlan {
         ProxyPlan {

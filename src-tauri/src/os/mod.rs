@@ -8,10 +8,10 @@
 //! 上层（apply / task_runner / cmd / tray）只依赖 `crate::os::*`；
 //! 平台无关的文本处理（`hosts_file`、`dns_presets`）放在本层根部共用。
 
-#[cfg(target_os = "windows")]
-mod windows;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
+#[cfg(target_os = "windows")]
+mod windows;
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 compile_error!("SuNet 目前只支持 Windows 与 macOS");
@@ -87,6 +87,9 @@ pub struct ManualProxy {
     pub socks: Option<String>,
     /// 绕过列表（`;` 分隔，各平台自己翻译成系统格式）
     pub bypass: String,
+    /// 显式停用 PAC/WPAD；默认 false 以兼容旧载荷和既有行为。
+    #[serde(default)]
+    pub disable_pac: bool,
 }
 
 impl ManualProxy {
@@ -98,6 +101,7 @@ impl ManualProxy {
             https: None,
             socks: None,
             bypass: bypass.to_string(),
+            disable_pac: false,
         }
     }
 
@@ -113,6 +117,7 @@ impl ManualProxy {
             https: None,
             socks: None,
             bypass: bypass.to_string(),
+            disable_pac: false,
         }
     }
 
@@ -138,7 +143,8 @@ mod tests {
     #[test]
     fn manual_proxy_serde_uses_server_key() {
         // 提权载荷的键名是跨版本契约（常驻 helper 可能是旧版本），改名即破坏兼容
-        let v = serde_json::to_value(ManualProxy::http_only("127.0.0.1:7890", "localhost")).unwrap();
+        let v =
+            serde_json::to_value(ManualProxy::http_only("127.0.0.1:7890", "localhost")).unwrap();
         assert_eq!(v["server"], "127.0.0.1:7890");
         assert!(v["https"].is_null());
         assert!(v["socks"].is_null());
@@ -157,6 +163,26 @@ mod tests {
     }
 
     #[test]
+    fn manual_proxy_pac_flag_defaults_false_and_roundtrips() {
+        let old: ManualProxy = serde_json::from_value(serde_json::json!({
+            "enable": true,
+            "server": "127.0.0.1:7890",
+            "bypass": "localhost"
+        }))
+        .unwrap();
+        assert!(!old.disable_pac);
+
+        let mut value = serde_json::to_value(old).unwrap();
+        value["disable_pac"] = serde_json::json!(true);
+        let new: ManualProxy = serde_json::from_value(value).unwrap();
+        assert!(new.disable_pac);
+        assert_eq!(
+            serde_json::to_value(new).unwrap()["server"],
+            "127.0.0.1:7890"
+        );
+    }
+
+    #[test]
     fn enabled_protocols_counts_all_three() {
         let p = ManualProxy {
             enable: true,
@@ -164,6 +190,7 @@ mod tests {
             https: Some("127.0.0.1:7891".into()),
             socks: Some("127.0.0.1:7892".into()),
             bypass: String::new(),
+            ..Default::default()
         };
         assert_eq!(p.enabled_protocols(), 3);
         assert_eq!(ManualProxy::off("x").enabled_protocols(), 0);

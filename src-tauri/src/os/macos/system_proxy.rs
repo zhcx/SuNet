@@ -151,6 +151,7 @@ impl Proto {
 struct ManualPlan {
     /// 固定按 [`Proto::ALL`] 的顺序
     per_proto: [(Proto, Option<(String, u16)>); 3],
+    disable_pac: bool,
 }
 
 impl ManualPlan {
@@ -196,7 +197,10 @@ fn manual_plan(p: &crate::os::ManualProxy) -> Result<ManualPlan> {
                 .with_detail("请至少填写一个代理协议的地址与端口（HTTP / HTTPS / SOCKS）"));
         }
     }
-    Ok(ManualPlan { per_proto })
+    Ok(ManualPlan {
+        per_proto,
+        disable_pac: p.disable_pac,
+    })
 }
 
 /// 单个协议的代理项
@@ -558,7 +562,7 @@ fn parse_proxy_block(text: &str) -> (bool, String) {
 // 写
 // ---------------------------------------------------------------------------
 
-/// 只写入手动代理（不动 PAC）：**逐协议**写 —— 给了落点的协议写地址并打开，
+/// 写入手动代理（默认不动 PAC；`disable_pac=true` 时先停用 PAC）：**逐协议**写 —— 给了落点的协议写地址并打开，
 /// 没给落点的协议显式关闭（顺手清掉 ≤ 0.0.2 把 HTTPS / SOCKS 也指到同一端口的残留）。
 /// 对所有未停用服务生效。
 pub fn write_manual(p: &crate::os::ManualProxy) -> Result<()> {
@@ -668,6 +672,7 @@ fn state_to_manual(st: &ProxyState) -> crate::os::ManualProxy {
         https: norm(st.https_proxy.as_deref()),
         socks: norm(st.socks_proxy.as_deref()),
         bypass: st.bypass.clone(),
+        disable_pac: false,
     }
 }
 
@@ -813,6 +818,10 @@ fn parse_ipv4(s: &str) -> Option<u32> {
 
 /// 按计划写一个服务：逐协议「写地址 + 打开」或「显式关闭」。
 fn write_service_manual(service: &str, plan: &ManualPlan, bypass: &str) -> Result<()> {
+    // PAC 优先于手动代理，必须先停用再写手动项，避免出现"写完但仍被 PAC 盖住"。
+    if plan.disable_pac {
+        write_pac(service, None, false)?;
+    }
     for (proto, target) in ordered_actions(plan) {
         match target {
             // `-set*proxy` 这条命令同时会把该项打开
@@ -1262,10 +1271,7 @@ mod tests {
 
     #[test]
     fn ipv4_wildcard_to_cidr_cases() {
-        assert_eq!(
-            ipv4_wildcard_to_cidr("10.*").as_deref(),
-            Some("10.0.0.0/8")
-        );
+        assert_eq!(ipv4_wildcard_to_cidr("10.*").as_deref(), Some("10.0.0.0/8"));
         assert_eq!(
             ipv4_wildcard_to_cidr("172.16.*").as_deref(),
             Some("172.16.0.0/16")
@@ -1303,6 +1309,7 @@ mod tests {
                 (Proto::Secure, Some(("10.0.0.10".to_string(), 20173))),
                 (Proto::Socks, Some(("10.0.0.10".to_string(), 20172))),
             ],
+            disable_pac: false,
         };
         // 默认绕过名单没有代理 host → 必须补进去（否则 SOCKS 会把连代理的那条也代理掉）
         let out = bypass_with_proxy_hosts(&plan, "localhost;127.*;<local>");
@@ -1365,6 +1372,7 @@ mod tests {
             https: Some("127.0.0.1:7891".into()),
             socks: None,
             bypass: String::new(),
+            ..Default::default()
         })
         .unwrap();
         let acts = ordered_actions(&plan);
@@ -1418,6 +1426,7 @@ mod tests {
             https: Some("127.0.0.1:7891".into()),
             socks: Some("127.0.0.1:1080".into()),
             bypass: "localhost".into(),
+            ..Default::default()
         };
         let plan = manual_plan(&all).unwrap();
         assert_eq!(plan.enabled_count(), 3);
@@ -1443,6 +1452,7 @@ mod tests {
             https: Some("127.0.0.1:not-a-port".into()),
             socks: None,
             bypass: String::new(),
+            ..Default::default()
         })
         .is_err());
         // HTTP 留空 = 关闭 HTTP，只写 HTTPS（三个协议都是可选的）
@@ -1452,6 +1462,7 @@ mod tests {
             https: Some("127.0.0.1:7891".into()),
             socks: None,
             bypass: String::new(),
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(https_only.enabled_count(), 1);
@@ -1468,6 +1479,7 @@ mod tests {
             https: None,
             socks: None,
             bypass: String::new(),
+            ..Default::default()
         })
         .is_err());
     }
@@ -1482,6 +1494,7 @@ mod tests {
             https: Some("127.0.0.1:7891".into()),
             socks: None,
             bypass: String::new(),
+            ..Default::default()
         })
         .unwrap();
 

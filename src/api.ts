@@ -142,6 +142,17 @@ export function paintProxyEndpoints(box: Element, st: ProxyState): void {
   }
 }
 
+export interface ProxySetConfig {
+  enable: boolean;
+  host?: string;
+  port?: number;
+  bypass?: string;
+  https?: { host: string; port: number } | null;
+  socks?: { host: string; port: number } | null;
+  force?: boolean;
+  disable_pac?: boolean;
+}
+
 export interface ProxyView {
   state: ProxyState;
   can_undo: boolean;
@@ -242,6 +253,8 @@ export interface NetoptPlanItem {
   desc: string;
   argv: string[];
   needs_admin: boolean;
+  /** 是否有可执行的 undo；false 时界面必须明确提示无法自动回滚 */
+  restorable: boolean;
 }
 
 export interface NetoptSection {
@@ -273,6 +286,10 @@ export interface NetoptView {
   summary: NetoptSummary;
   sections: NetoptSection[];
   exit_code: number;
+  /** 本次巡检计划的规范化 SHA-256；执行时必须原样带回 */
+  plan_fingerprint: string;
+  /** 是否存在需要管理员权限的计划项 */
+  needs_admin: boolean;
   python?: string | null;
   error?: string | null;
 }
@@ -563,7 +580,8 @@ export const api = {
 
   // proxy
   proxyGet: () => call<ProxyView>("proxy_get"),
-  proxySet: (cfg: unknown, probe: boolean) => call<ApplyReport>("proxy_set", { cfg, probe }),
+  proxySet: (cfg: ProxySetConfig, probe: boolean) =>
+    call<ApplyReport>("proxy_set", { cfg, probe }),
   proxyClear: () => call<ClearReport>("proxy_clear"),
   proxyUndoClear: () => call<boolean>("proxy_undo_clear"),
 
@@ -586,8 +604,8 @@ export const api = {
   netoptAudit: (only?: string | null) =>
     call<NetoptView>("netopt_audit", { only: only ?? null }),
   /** [需提权] 按巡检建议执行修复；没有可执行项时不会要求授权 */
-  netoptOptimize: (only?: string | null) =>
-    call<ApplyReport>("netopt_optimize", { only: only ?? null }),
+  netoptOptimize: (only: string | null, fingerprint: string) =>
+    call<ApplyReport>("netopt_optimize", { only, fingerprint }),
   netoptRollback: (to: "latest" | "baseline" = "latest") =>
     call<ApplyReport>("netopt_rollback", { to }),
 

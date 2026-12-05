@@ -38,22 +38,27 @@ pub async fn netopt_audit(only: Option<String>) -> Result<View> {
     .await
 }
 
-/// [需提权] 一键优化：按 netopt 的建议计划执行变更
+/// [需按计划提权] 一键优化：只执行界面确认过的指纹对应的计划
 ///
-/// 没有可执行的计划时**不申请提权**（不会白弹一次授权框）。
+/// 没有可执行的计划时**不申请提权**（不会白弹一次授权框）；计划全部是
+/// HKCU 等普通权限操作时也在本地执行，不绕过权限模型。
 #[tauri::command]
 pub async fn netopt_optimize(
     app: AppHandle,
     only: Option<String>,
+    fingerprint: String,
     state: State<'_, SharedState>,
 ) -> Result<ApplyReport> {
     let s: Arc<_> = state.inner().clone();
     let report = crate::cmd::blocking(move || {
         // 与方案切换 / hosts 写入共用进程内锁：网络配置不能被两处同时改
         let _guard = s.lock_apply()?;
-        let inv = netopt::Invocation::new(only)?;
+        let inv = netopt::Invocation::with_plan(only, fingerprint.clone())?;
         let preview = inv.preview()?;
         let view = View::from_doc(&preview, Some(inv.python.clone()));
+        if !view.plan_fingerprint.eq_ignore_ascii_case(&fingerprint) {
+            return Ok(plan_changed_report());
+        }
         if view.plan_count() == 0 {
             return Ok(ApplyReport {
                 ok: true,
@@ -65,13 +70,17 @@ pub async fn netopt_optimize(
                 prompted: false,
             });
         }
-        let payload = json!({
-            "python": inv.python,
-            "script": inv.script,
-            "only": inv.only,
-            "home": inv.home,
-        });
-        let out = crate::elevation::run_elevated_raw("netopt_apply", payload, netopt::APPLY_TIMEOUT)?;
+        let out = if view.needs_admin {
+            let payload = json!({
+                "only": inv.only,
+                "home": inv.home,
+                "plan_fingerprint": fingerprint,
+            });
+            crate::elevation::run_elevated_raw("netopt_apply", payload, netopt::APPLY_TIMEOUT)?
+        } else {
+            let doc = inv.commit()?;
+            netopt::apply_document(&doc)
+        };
         Ok(to_report(out, "网络优化完成"))
     })
     .await?;
@@ -109,8 +118,6 @@ pub async fn netopt_rollback(
         let _guard = s.lock_apply()?;
         let inv = netopt::Invocation::new(None)?;
         let payload = json!({
-            "python": inv.python,
-            "script": inv.script,
             "home": inv.home,
             "to": target,
         });
@@ -123,6 +130,26 @@ pub async fn netopt_rollback(
     crate::cmd::after_dns_change(&app, None);
     crate::cmd::emit_report(&app, &report);
     Ok(report)
+}
+
+fn plan_changed_report() -> ApplyReport {
+    ApplyReport {
+        ok: false,
+        steps: vec![crate::ipc::ApplyStep {
+            kind: "netopt".into(),
+            applied: false,
+            verified: false,
+            message: format!(
+                "[{}] 确认后系统状态已变化，未执行任何写入",
+                crate::error::E4005
+            ),
+        }],
+        rolled_back: false,
+        recovery_required: false,
+        snapshot_id: None,
+        message: crate::error::text(crate::error::E4005).into(),
+        prompted: false,
+    }
 }
 
 fn to_report(out: crate::ipc::TaskOutput, ok_message: &str) -> ApplyReport {

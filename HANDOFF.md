@@ -14,8 +14,12 @@ npm install
 npm run tauri -- dev            # 开发（先起 vite:5180，再起 Tauri）
 npm run tauri -- build          # 生产包（真正内嵌前端资源的构建，见 §4.8）
 npm run check                   # 前端类型检查
-cd src-tauri && cargo test      # 本机平台跑自己那份单测（纯逻辑，不碰系统）
-                                # 2026-10-21 计：源码 120 个 #[test]，macOS 实测 107（平台专属各自只编译自己那份）
+npm test                        # 前端纯逻辑单测
+npm run test:py                 # netopt Python 单测（自动选择 py/python3/python）
+npx playwright-core install chromium
+npm run test:ui                 # 真实浏览器 UI 回归（本地默认 Edge/Chrome，CI 用 Chromium）
+cd src-tauri && cargo test --locked
+                                # 2026-11-25 Windows 实测 119 passed；平台专属测试只编译当前平台那份
 
 # macOS（本机 = Apple Silicon + Xcode Command Line Tools ⇒ 本地就能出包）
 npm run tauri -- build -- --target aarch64-apple-darwin --bundles dmg   # Apple Silicon
@@ -27,7 +31,9 @@ npm run tauri -- build -- --target x86_64-apple-darwin --bundles dmg    # Intel
 git tag v0.0.1 && git push origin v0.0.1
 ```
 
-当前状态：**功能完整、可运行、已实测通过**（范围见 §5.1），未做代码签名与自动更新。
+当前状态：**功能完整、可运行，自动化回归通过**（范围见 §5.1），未做代码签名与自动更新。版本为 **0.0.7**，`package.json` / `package-lock.json` / Tauri / Cargo 版本一致。
+
+> **2026-11-25 网络可靠性与安全专项**：netopt 改为 Rust 内嵌源码 + stdin 内存加载，提权载荷不再接受解释器或脚本路径；代理增加 HTTP / HTTPS CONNECT / SOCKS5 协议探测、PAC 冲突确认与写后复检；DNS 部分成功、空 alias、崩溃标记和全局还原均已修复；netopt 增加计划指纹、免提权执行、失败即停 / 逆序回滚及 Windows / macOS 适配。完整设计与验收口径见 `docs/superpowers/specs/2026-11-24-network-reliability-design.md`，关键约束见 §4.22。
 > 2026-10-07 大修：快捷面板按钮全死的根因是 `bind()` 用 `getElementById("#…")`（永远 null），已改为 `querySelector`；DNS 网卡枚举从 PowerShell 换成 `GetAdaptersAddresses` FFI（3s → ~8ms）；全局热键语义改为「默认直连 ↔ 上一个方案」。细节见 §4.10–§4.12。
 > 2026-10-07 热键专项：快捷键从「手打文本框」改为**按键捕获控件**（新增 `shortcut_capture` 命令，录制时临时让出全局热键），统一三套互不相认的键名表并新增 `E5004`，修掉「改绑后旧组合残留」「自我占用误判 E5001」「保存回写旧 binding」「连按 N 次 = N 次同向切换」四个不稳定根因；主界面不再显示「未启用任何方案」。细节见 §4.16。
 > 2026-10-07 热键专项（续）：热键切换方案后**主窗口与快捷面板仍显示旧方案**（代理实际已清）——热键路径是唯一不推 `sunet://report` 的切换入口，前端因此收不到刷新信号；另加「快捷面板每次唤出即重拉状态」。版本号 `1.0.0` → **`0.0.1`**（package.json / tauri.conf.json / Cargo.toml，展示处由 `CARGO_PKG_VERSION` 自动跟随）。细节见 §4.17。
@@ -86,15 +92,15 @@ git tag v0.0.1 && git push origin v0.0.1
 
 | 事实 | 值 |
 |---|---|
-| 后端 | Rust 47 文件 / 13 827 行（`os/windows` 8 + `os/macos` 7 + `helper` 4）；Tauri 2.12.1 + tauri-build 2.7.1 |
-| 前端 | 原生 TS + Vite 7（**无 UI 框架**）16 文件 / 6 439 行（TS + CSS） |
-| Tauri 命令 | **62 个**，全部在 `src-tauri/src/main.rs` 的 `invoke_handler` 注册 |
-| 错误码 | 26 个（`src-tauri/src/error.rs`，含中文文案表与退出码映射） |
-| 配置 schema | `schema_version = 1`（迁移表在 `migrate.rs`） |
-| 单测 | 源码共 **120** 个 `#[test]`（覆盖 hosts 编解码/幂等、预设地址、订阅校验、迁移、脱敏、hex、IPC 映射、热键直连切换目标选择、快捷键键名收敛与非法组合拒绝、DNS/代理解析与 `pick_in_use`、代理载荷形状与逐协议落点、还原点时效与语义比较、macOS 写入顺序 / PAC 解析）；平台专属各自只编译自己那份 → **macOS 实测 107**（2026-10-21），Windows 数未重跑 |
-| 前端产物 | index.html + quick.html 双入口，约 98 KB JS / 25 KB CSS（压缩后 gzip 约 31 KB） |
+| 后端 | Rust 56 文件 / 约 20 965 行（`src-tauri/src`）；Tauri 2.12.1 + tauri-build 2.7.1 |
+| 前端 | 原生 TS + Vite 7（**无 UI 框架**）18 文件 / 约 7 724 行（`src` 下 TS + CSS） |
+| Tauri 命令 | **67 个** `#[tauri::command]`，全部在 `src-tauri/src/main.rs` 的 `invoke_handler` 注册 |
+| 错误码 | 29 个（`src-tauri/src/error.rs`，含中文文案表与退出码映射） |
+| 配置 schema | `schema_version = 2`（迁移表在 `migrate.rs`；本轮未改 schema） |
+| 单测 | **Rust 119 / 前端 7 / Python 27 / UI 14**（2026-11-25 Windows 实跑；Python 平台命令由 mock 覆盖，UI 只模拟 Tauri 边界，不碰系统设置） |
+| 前端产物 | index.html + quick.html 双入口；2026-11-25 构建约 102 KB JS / 28 KB CSS（gzip 约 34 KB / 6 KB） |
 | 生产包体积 | Windows：`SuNet.exe` 6.2 MB（不含 WebView2，用系统自带）；NSIS 安装包 `SuNet_<版本>_x64-setup.exe` 约 2.2 MB（`target/release/bundle/nsis/`），MSI 在 `bundle/msi/`。macOS：`SuNet_<版本>_aarch64.dmg` / `SuNet_<版本>_x86_64.dmg`（ad-hoc 签名，未公证；此前 universal 包约 5.8 MB） |
-| 发布流水线 | `.github/workflows/release.yml`（结构参考同作者的 zeditor）：tag `v*` → `prepare-release`（先建 Release，说明取自 CHANGELOG）→ `build` matrix 并行（Windows nsis+msi；macOS aarch64 / x86_64 各一份 dmg，`fail-fast: false`）→ `readme`（把平台表与版本号写回 README 并提交）；各构建 job 只依赖 `prepare-release`，平台之间互不连坐 |
+| 发布流水线 | `.github/workflows/release.yml`：tag `v*` → `prepare-release`（草稿 Release）→ `build` matrix（Windows nsis+msi；macOS aarch64 / x86_64 各一份 dmg）→ `publish` → `readme`。每个 build job 在上传前依次跑 `cargo test --locked`、`npm run test:py`、`npm run check`、`npm test`、安装 Chromium、`npm run test:ui`；所有平台成功后才把草稿改为正式发布，失败不会公开半成品版本 |
 
 ---
 
@@ -135,7 +141,8 @@ git tag v0.0.1 && git push origin v0.0.1
 | 订阅拉取与校验 | `subscribe.rs` |
 | 日志 / 脱敏规则 | `logging.rs` |
 | 托盘 / 快捷面板行为 / 状态聚合 | `tray.rs` |
-| Tauri 命令层 | `src-tauri/src/cmd/{hosts,proxy,dns,profile,system}.rs` |
+| netopt 巡检 / 提权信任 / 计划指纹 | `src-tauri/src/netopt.rs` + `src-tauri/resources/netopt/*.py`；主窗口 `src/netopt.ts`，纯展示逻辑 `src/netopt-summary.ts` |
+| Tauri 命令层 | `src-tauri/src/cmd/{hosts,proxy,dns,profile,system,netopt}.rs` |
 | 命令注册 / 窗口事件 / 启动分流 | `src-tauri/src/main.rs` |
 | 主窗口界面 | `src/main.ts` + `src/tabs/*.ts` |
 | **快捷面板界面** | `src/quick.ts` + `quick.html`（独立入口，不是主界面压缩版） |
@@ -156,7 +163,7 @@ git tag v0.0.1 && git push origin v0.0.1
 3. **提权只走平台提权通道**：Windows = `ShellExecuteExW` + `runas`（`CreateProcess` 不触发 UAC，会返回 740）；macOS = 常驻助手（root LaunchDaemon + unix socket，按 peer uid 校验）或 `osascript … with administrator privileges`。
 4. **任何写入都必须回读校验**，不一致就报失败（`E2004` / `E4003`）。"调用没抛异常就当成功"是禁止的。
 5. **hosts 只动托管区块**（`# >>> SuNet BEGIN … # <<< SuNet END`）：区块外内容逐字节保留；条目为空时**整块删除**而不是写空区块。
-6. **回滚必须逆序**：dns → proxy → hosts。回滚失败必须 `recovery_required=true` 并落到界面上，不许吞。
+6. **回滚必须逆序**：当前落地顺序为 proxy → hosts → DNS，因此回滚为 **DNS → hosts → proxy**（先恢复解析层，再恢复传输层）。回滚失败必须 `recovery_required=true` 并落到界面上，不许吞。
 7. **跨进程锁 + 进程内锁双层**：跨进程冲突靠 `with_critical_section`（Windows 命名互斥体 + 10s 超时 + `WAIT_ABANDONED` 接管；macOS `flock` 同语义），进程内靠 `AppState.apply_lock`。
 8. **通知只对"用户没预期到的结果"**：在界面上刚点的成功操作不弹气泡；失败/后台发生的事/带撤销窗口的操作才提示。降级链：前端横幅 → 托盘 tooltip `⚠` 前缀 → 日志。
 9. **窗口 / 托盘 / 热键 / 提权全部由 Rust 驱动**，前端只调自研命令。capabilities 只开放 `core:default` + `core:window:allow-start-dragging`（面板拖动）。**不要给前端开放更多窗口权限**。
@@ -375,6 +382,23 @@ Hyper-V 的 vEthernet 报 IfType=6（会被 if_type∈{6,71} 的物理近似误�
 - **修法**：① 提权任务入口补一句 `let _ = crate::paths::ensure_dirs();`（`task_runner::execute` 开头；幂等，Windows 侧无副作用）；② `snapshot_services` 自己 `create_dir_all(parent)`，写 / 读失败都用 `E3003` 并把**路径**写进 detail。**不要**把还原点改到用户家目录：读（`proxy_restore`）与写（`proxy_write`）都在根身份下，换成用户目录反而要额外处理「哪个用户 + 属主」的问题。
 - **复现与验证（不需要 root，命令见 §0 同日条目）**：`HOME=<不存在 / 没有 Library/Application Support/SuNet 的目录> /Applications/SuNet.app/Contents/MacOS/SuNet --task batch --in … --out …`，载荷必须放在 `$HOME/Library/Caches/SuNet/ipc/task-<uuid>.in.json`（文件名形状与 `SuNet/ipc` 末两段都要过 `verify_payload_file`）。⚠️ 以普通用户身份跑 `networksetup` **真的会改系统代理**（管理员账号不需要 root —— 这也是「免密助手其实不是必需」的原因），验证完务必关掉：`networksetup -setwebproxystate/-setsecurewebproxystate/-setsocksfirewallproxystate <服务> off`，再用 `scutil --proxy` 确认三项为 `0`。
 
+### 4.22 网络可靠性与 netopt 安全约束（2026-11-25）
+
+这轮改动不是“多加几个判断”，而是收紧了**执行边界与事务真实性**。后续改动必须保留以下约束：
+
+1. **netopt 源码只来自二进制**：`src-tauri/src/netopt.rs` 用 `include_str!` 内嵌五份 Python 源码，经 stdin 交给固定启动器，以 `-I` 隔离模式在内存中安装模块。嵌入入口不得把可写 CWD 重新插入 `sys.path`。不得恢复“释放到用户目录再执行 `.py`”的旧路径。
+2. **提权载荷是白名单，不是通用参数袋**：只允许 `only` / `home` / `to` / `plan_fingerprint`；`python`、`script` 与未知字段一律拒绝。提权侧自行选择受信任解释器，忽略 `SUNET_PYTHON`，不回退裸 `PATH` 命令。普通只读巡检仍允许用户 Python。
+3. **解释器信任按平台检查**：Windows 只从系统 / Program Files 的 Python 目录选择，拒绝 WindowsApps 与 reparse point；macOS 拒绝符号链接、用户属主和 group/other 可写文件，校验 canonical path。找不到时返回 `E7001`，不得执行载荷指定的路径。
+4. **确认与执行必须是同一份计划**：预览时计算规范化 SHA-256 指纹；`apply --commit` 在 Rust 与 Python 两侧都强制要求指纹，缺失时零快照、零写入。执行时重新巡检并先比对，再对同一份 `sections` 做快照和写入。漂移返回 `E4005`，不写任何配置，前端必须重新巡检并重新确认。`needs_admin=false` 的计划直接普通权限执行，不再无谓弹授权框。
+5. **netopt 失败即停、逆序回滚**：已执行且 `restorable=true` 的操作按逆序恢复；显式回滚也按快照 section 的逆序生成操作，生成异常必须作为 `not_restorable` 上报，不能静默空成功。`not_restorable` 与 `rollback_error` 必须作为独立结果暴露。回滚不完整时 `recovery_required=true`，主窗口提供“回滚最近一次 / 回滚到基线”，不能伪报成功。
+6. **崩溃标记先读后写**：启动时先读取旧 `session.marker`，再写本次标记；新标记不能覆盖上一次“未正常结束”的恢复提示。
+7. **DNS 部分成功必须保留**：IPv4 成功、IPv6 失败时返回两条真实步骤，IPv4 保持 `applied=true`，父事务据此回滚实际写入的层；IPv4 本身失败时首错即停，不再尝试 IPv6。空 alias 在快照前解析为当前在用网卡；手动 DNS 却无法确定网卡时直接失败。全局还原显式包含 DNS 自动获取。
+8. **代理探测是协议级，不只是 TCP 端口开放**：HTTP 发代理请求、HTTPS 发 CONNECT 并要求 200、SOCKS5 完成握手与 CONNECT；各协议独立超时并并发执行。开启、关闭、快照还原都执行写后回读/复检，失败按接管前快照回滚；回滚后还要验证快照语义。代理快照读取失败必须中止，不能当成“原配置不存在”。
+9. **PAC 优先级必须显式处理**：PAC 覆盖手动代理时返回 `E3005`，不假成功。只有用户确认“停用 PAC 并开启”才带 `disable_pac:true` 重试；全局还原也显式停用 PAC/WPAD。旧 helper 忽略新字段时由写后校验捕获并回滚。仅探测失败（`E3001`）才提供“仍然开启”，且仍执行写后回读。
+10. **平台适配口径**：Windows netopt 同时检查 IPv4 / IPv6 默认路由，按 distance / metric 选择并绑定接口 index，多路由与无路由给诊断；防火墙逐 profile 快照、修改与恢复，不能把原本开启的 profile 一并关闭；只补 HKCU bypass 不提权。macOS netopt 覆盖所有活动网络服务的 HTTP / HTTPS / SOCKS / PAC / WPAD / bypass，逐服务快照恢复；IPv6 删除必须有对应恢复命令，否则标为不可恢复。macOS `/tmp` 临界区锁使用 `O_NOFOLLOW + fstat`，符号链接必须拒绝而非退化为进程内锁。
+11. **回归分层**：Rust 测事务与 IPC，Python 测计划 / 回滚 / 平台解析，前端纯函数测摘要与 `E4005`，Playwright 用真实页面 + mock Tauri 边界测确认、重试、重巡检和回滚。UI 测试不会读写本机 hosts / DNS / 代理。
+12. **发布闸门**：每个平台先通过 Rust / Python / 前端 / UI 全部测试，再构建并上传到草稿 Release；所有平台成功后才正式发布。同 tag 重跑时必须先转草稿再删旧资产，避免测试前出现无资产的公开版本。
+
 ---
 
 ## 5. 怎么证明改动是对的
@@ -383,9 +407,11 @@ Hyper-V 的 vEthernet 报 IfType=6（会被 if_type∈{6,71} 的物理近似误�
 
 | 项 | 判据 |
 |---|---|
-| 单测 | `cargo test` → **107 passed**（**macOS 2026-10-21 实测**，源码 120 个 `#[test]`，Windows 专属不参与编译；Windows 侧数未重跑）。历史：2026-10-07 Windows 55 passed、2026-10-10 macOS 73 passed |
+| 本轮完整自动化回归（2026-11-25 Windows） | `cargo test --locked` **119 passed**；`npm run test:py` **27 passed**；`npm test` **7 passed**；`npm run test:ui` **14 passed**（本机 Edge）；`npm run check` / `npm run build` 通过 |
+| CI Chromium 路径 | `npx playwright-core install --dry-run chromium` 已验证锁定 1.62.1 的安装入口；实际下载被 CDN 以 `server closed connection` 中断，因此 **CI=1 的 Chromium UI 实跑未完成**，需在 CI 或网络可用环境复核 |
+| 历史单测基线 | macOS 2026-10-21：`cargo test` **107 passed**；更早 Windows 55 / macOS 73。平台专属测试只编译当前平台那份，数量不必相同 |
 | 前端 | `npm run check` 零错误；`npm run build` 双入口产物 |
-| 后端 | `cargo build` 零警告 |
+| 后端 | `cargo build --locked` 成功；2026-11-25 Windows 实测有 6 个 `dead_code` 警告（1 个未读字段、1 个未读常量、4 个未使用函数），测试与构建均无错误 |
 | IPC 延迟 | CDP 实测 `get_app_state` ≈ 2–6ms；`dns_interfaces`（FFI）≈ 8ms；主窗口五个标签页切换全部 ≈ 110ms（DNS 页曾 3080ms） |
 | 面板按钮 | CDP `DOMDebugger.getEventListeners` 确认每个按钮都有 click 监听；`SendInput` 真实点击关闭按钮后窗口 `IsWindowVisible=false`；点主题按钮 `data-theme` 变化；点方案 chip 出现内联确认条 |
 | 启动三态 | 裸启（主窗显示）/ `--minimized`（只托盘）/ `--panel`（只面板）：进程存活、托盘建成、日志写入 |
@@ -517,9 +543,14 @@ $t.Contains("assets/main-") -and $t.Contains("quick.html")     # True
 11. **macOS 全套**（§6.4）：整个平台层从没在真机上跑过，按 §6.4 的实测清单逐条来。
 12. **macOS 代理关闭后的还原**：`scutil --proxy` 是否回到原值；有侧车文件（`proxy_prev.json`）应优先吃侧车，没有时把传入快照写到所有活动服务——两条路径都要看。
 13. **macOS 提权助手的边界**：`--helper-install` 是否被 BTM 拦、卸载是否干净（plist / 二进制 / socket 三样）、SSH 登录（非 console 用户）时 peer uid 校验是否按预期拒绝。
+14. **netopt 真机提权与回滚**：受信任解释器选择、UAC / 助手执行、指纹漂移零写入、计划失败逆序回滚、最近一次 / 基线恢复均需在真实系统上复核；当前自动化测试未修改系统。
+15. **代理协议探测真机兼容**：用只支持 HTTP、只支持 CONNECT、SOCKS5 与非代理监听端口分别验证成功 / 失败；检查代理软件重启后的 PAC 停用与写后复检。未实测 Chromium 已运行进程是否全部即时刷新。
+16. **macOS netopt 多服务与 IPv6 恢复**：Python mock 已覆盖多协议 / PAC / WPAD / 逐服务快照和 IPv6 undo，但尚未在真实 `networksetup` / `scutil` / `ifconfig` 环境执行；旧免密助手升级后需重新安装以匹配新载荷。
+17. **DNS 部分失败与空 alias 真机路径**：本地 Rust 测试验证 IPv4 成功 / IPv6 失败仍保留步骤、空 alias 先解析后快照；仍需在多网卡、VPN、无 IPv6 通路和组策略环境验证回滚与错误提示。
+18. **CI Chromium UI 实跑**：本机 Edge 的 14 项已通过，但 Playwright CDN 下载 Chromium 时连接中断，尚未验证 `CI=1 npm run test:ui`；发布 CI 会实际执行该步骤。
 
 ### 6.2 未实现（设计方案里标为 v2 或"不做"）
-WinHTTP 代理、PAC 代理模式、TUN/虚拟网卡、hosts 通配符规则、系统 DoH 写入（只提供端点参考表与测速）、
+WinHTTP 代理、PAC 编辑器 / 自动代理模式配置、TUN/虚拟网卡、hosts 通配符规则、系统 DoH 写入（只提供端点参考表与测速）、
 自动更新下载器与"检查更新"跳转（`config.channels` 已留占位，加通道不需要再做迁移）。
 
 ### 6.3 可优化点（按性价比排序）
@@ -612,7 +643,7 @@ WinHTTP 代理、PAC 代理模式、TUN/虚拟网卡、hosts 通配符规则、�
 - **面板与主窗口共用** `api.ts / ui.ts / theme.ts / icons.ts / tokens.css`，但**外壳各自独立**。
 - 改动 hosts / 事务 / 提权三者任一，**必须**跑 `cargo test` 并补一条单测。
 - **平台分叉原则**：能共用就共用（`ipc.rs` / `hosts_file.rs` / `apply.rs` / `cmd/*`），平台差异收敛到 `os/<plat>/*` 与 `proxy_ops.rs` 这类小函数（`proxy_write_needs_root()` / `flush_needs_root()` / `privilege::detect()`）。**前端不许自己判断平台**——一律走 `src/platform.ts`，样式则用 `<html data-os>` + CSS。
-- 提交前自检：`npm run check` + `cargo test` + `cargo build`（零警告）+ 启动冒烟（日志无 error）+ 涉及 UI 则截图看一眼。
+- 提交前自检：`cargo fmt --check` + `cargo test --locked` + `npm run test:py` + `npm run check` + `npm test` + `npm run build`；涉及 UI 再跑 `npm run test:ui` 并截图看一眼。真实系统写入另走启动冒烟与 §6.1 清单。
 
 ---
 

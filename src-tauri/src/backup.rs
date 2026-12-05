@@ -86,13 +86,12 @@ pub fn take(
     };
 
     let (proxy, proxy_existed) = if include_proxy {
-        match system_proxy::read() {
-            Ok(p) => (Some(p), true),
-            Err(e) => {
-                log::warn!(target: "backup", "读取代理状态失败（视为不存在）：{e}");
-                (None, false)
-            }
-        }
+        // 读失败不等于“原本没有代理”。把它记成不存在会让后续回滚清掉未知配置。
+        let state = system_proxy::read().map_err(|e| {
+            crate::error::AppError::coded(crate::error::E4003)
+                .with_detail(format!("无法采集代理原始状态，已中止写入：{e}"))
+        })?;
+        (Some(state), true)
     } else {
         (None, true)
     };
@@ -139,9 +138,25 @@ fn dir() -> std::path::PathBuf {
 pub fn write(snap: &Snapshot) -> Result<()> {
     let d = dir();
     std::fs::create_dir_all(&d)?;
+    let path = d.join(format!("{}.json", snap.id));
     let text = serde_json::to_string_pretty(snap)?;
-    std::fs::write(d.join(format!("{}.json", snap.id)), text.as_bytes())?;
-    Ok(())
+    let tmp = d.join(format!(".{}-{}.tmp", snap.id, uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        use std::io::Write;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 pub fn list() -> Result<Vec<SnapshotMeta>> {
@@ -170,11 +185,7 @@ fn meta_of(s: &Snapshot) -> SnapshotMeta {
         id: s.id.clone(),
         created_at: s.created_at.clone(),
         reason: s.reason.clone(),
-        hosts_bytes: s
-            .hosts_raw
-            .as_ref()
-            .map(|h| h.len() / 2)
-            .unwrap_or(0),
+        hosts_bytes: s.hosts_raw.as_ref().map(|h| h.len() / 2).unwrap_or(0),
         hosts_existed: s.hosts_existed,
         proxy_state: match &s.proxy {
             Some(p) if p.enable => match system_proxy::parse_server(&p.server) {
@@ -230,14 +241,19 @@ pub fn latest() -> Result<Option<Snapshot>> {
 /// 保留最近 keep 份
 pub fn prune(keep: usize) {
     let d = dir();
-    let Ok(rd) = std::fs::read_dir(&d) else { return };
+    let Ok(rd) = std::fs::read_dir(&d) else {
+        return;
+    };
     let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
     for entry in rd.flatten() {
         let path = entry.path();
         if path.extension().map(|e| e != "json").unwrap_or(true) {
             continue;
         }
-        files.push((path.file_name().unwrap().to_string_lossy().to_string(), path));
+        files.push((
+            path.file_name().unwrap().to_string_lossy().to_string(),
+            path,
+        ));
     }
     if files.len() <= keep {
         return;

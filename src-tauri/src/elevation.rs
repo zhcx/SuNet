@@ -150,11 +150,9 @@ pub fn run_elevated_raw(task: &str, payload: Value, timeout: Duration) -> Result
     let mut exit_code: DWORD = 0;
     let mut timed_out = false;
     match wait {
-        WAIT_OBJECT_0 => {
-            unsafe {
-                GetExitCodeProcess(hproc, &mut exit_code);
-            }
-        }
+        WAIT_OBJECT_0 => unsafe {
+            GetExitCodeProcess(hproc, &mut exit_code);
+        },
         WAIT_TIMEOUT => {
             timed_out = true;
             unsafe {
@@ -162,11 +160,9 @@ pub fn run_elevated_raw(task: &str, payload: Value, timeout: Duration) -> Result
             }
             log::warn!(target: "elevation", "任务 {task}：等待超时，已强制结束");
         }
-        _ => {
-            unsafe {
-                GetExitCodeProcess(hproc, &mut exit_code);
-            }
-        }
+        _ => unsafe {
+            GetExitCodeProcess(hproc, &mut exit_code);
+        },
     }
     unsafe {
         CloseHandle(hproc);
@@ -174,10 +170,8 @@ pub fn run_elevated_raw(task: &str, payload: Value, timeout: Duration) -> Result
 
     if timed_out {
         ipc::cleanup(&in_path, &out_path);
-        return Err(AppError::coded(crate::error::E1003).with_detail(format!(
-            "任务 {task} 超过 {} 秒未完成",
-            timeout.as_secs()
-        )));
+        return Err(AppError::coded(crate::error::E1003)
+            .with_detail(format!("任务 {task} 超过 {} 秒未完成", timeout.as_secs())));
     }
 
     let output = ipc::collect_out(&out_path, exit_code as i32);

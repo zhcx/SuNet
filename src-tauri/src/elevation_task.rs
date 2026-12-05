@@ -183,18 +183,8 @@ mod imp {
         // /SC ONCE + /ST 00:00 => 触发时间落在「今天 00:00」，永远是过去时刻，
         // 任务不会自己跑起来；我们只用 /Run 主动触发它。
         let ok = schtasks(&[
-            "/Create",
-            "/TN",
-            TASK_NAME,
-            "/TR",
-            &tr,
-            "/SC",
-            "ONCE",
-            "/ST",
-            "00:00",
-            "/RL",
-            "HIGHEST",
-            "/F",
+            "/Create", "/TN", TASK_NAME, "/TR", &tr, "/SC", "ONCE", "/ST", "00:00", "/RL",
+            "HIGHEST", "/F",
         ])?;
         if !ok {
             return Err(AppError::internal("schtasks /Create 失败（详见日志）"));
@@ -270,12 +260,7 @@ mod imp {
 
     /// `--silent-worker` 入口：做完一件事就退出（不常驻、不建托盘、不进 Tauri setup）
     pub fn worker_main() -> i32 {
-        crate::logging::init(
-            &crate::paths::logs_dir(),
-            log::LevelFilter::Info,
-            true,
-            7,
-        );
+        crate::logging::init(&crate::paths::logs_dir(), log::LevelFilter::Info, true, 7);
         log::info!(
             target: "elevation",
             "静默提权工作进程启动（elevated={}）",
@@ -337,9 +322,7 @@ mod imp {
             }
             let Ok(meta) = entry.metadata() else { continue };
             let Ok(mtime) = meta.modified() else { continue };
-            let age = SystemTime::now()
-                .duration_since(mtime)
-                .unwrap_or_default();
+            let age = SystemTime::now().duration_since(mtime).unwrap_or_default();
             let path = entry.path();
             if age > FRESH_WINDOW {
                 let _ = std::fs::remove_file(&path);
@@ -476,11 +459,7 @@ mod macos_impl {
     }
 
     /// 计划任务通道只属于 Windows；macOS 的提权路径在 `elevation.rs` 里直接走 helper
-    pub fn run(
-        _task: &str,
-        _payload: serde_json::Value,
-        _timeout: Duration,
-    ) -> Result<TaskOutput> {
+    pub fn run(_task: &str, _payload: serde_json::Value, _timeout: Duration) -> Result<TaskOutput> {
         Err(crate::error::AppError::internal(
             "macOS 不使用计划任务通道（请走 helper）",
         ))

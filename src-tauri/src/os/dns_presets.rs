@@ -278,7 +278,11 @@ const P: &[RawPreset] = &[
         v6: &["2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff"],
         doh: Some("https://dns.adguard-dns.com/dns-query"),
         dot: Some("dns.adguard-dns.com"),
-        features: f(&[DnsFeature::AdBlock, DnsFeature::NoLog, DnsFeature::Encrypted]),
+        features: f(&[
+            DnsFeature::AdBlock,
+            DnsFeature::NoLog,
+            DnsFeature::Encrypted,
+        ]),
         note: "拦截广告与跟踪器，全球 100+ 节点",
     },
     RawPreset {
@@ -374,10 +378,7 @@ const P: &[RawPreset] = &[
         name: "DNS.WATCH",
         region: DnsRegion::Global,
         v4: &["84.200.69.80", "84.200.70.40"],
-        v6: &[
-            "2001:1608:10:25::1c04:b12f",
-            "2001:1608:10:25::9249:d69b",
-        ],
+        v6: &["2001:1608:10:25::1c04:b12f", "2001:1608:10:25::9249:d69b"],
         doh: None,
         dot: None,
         features: f(&[DnsFeature::NoLog]),

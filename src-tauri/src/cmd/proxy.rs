@@ -1,7 +1,7 @@
 //! 代理相关命令（[无提权]：HKCU 用户 hive 可写）
 
 use crate::apply::{self, ApplyTargets, ProxyEndpoint, ProxyTarget};
-use crate::error::{AppError, Result};
+use crate::error::{AppError, Result, E3005};
 use crate::os::system_proxy::{self, ProxyState};
 use crate::state::{SharedState, CLEAR_UNDO_WINDOW};
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,9 @@ pub struct ProxyConfig {
     /// 前端可覆盖全局设置（§3.4 第 2 步的"仍然开启"出口）
     #[serde(default)]
     pub force: bool,
+    /// 用户确认 PAC 与手动代理冲突后，显式停用 PAC/WPAD。
+    #[serde(default)]
+    pub disable_pac: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -50,7 +53,10 @@ pub async fn proxy_get(state: State<'_, SharedState>) -> Result<ProxyView> {
                 let can = rt.last_clear.is_some() && !rt.clear_expired();
                 let ms = rt
                     .clear_deadline
-                    .map(|d| d.saturating_duration_since(std::time::Instant::now()).as_millis() as u64)
+                    .map(|d| {
+                        d.saturating_duration_since(std::time::Instant::now())
+                            .as_millis() as u64
+                    })
                     .unwrap_or(0);
                 (can, ms)
             })
@@ -91,7 +97,10 @@ fn scope_table() -> Vec<(String, String)> {
 fn scope_table() -> Vec<(String, String)> {
     [
         ("Safari / 系统 WebKit", "跟随"),
-        ("Chrome / Edge / Firefox（macOS 版）", "跟随（读系统代理设置）"),
+        (
+            "Chrome / Edge / Firefox（macOS 版）",
+            "跟随（读系统代理设置）",
+        ),
         ("Electron 应用（VS Code / Discord）", "跟随"),
         ("大部分原生应用（App Store / 邮件 / 信息）", "跟随"),
         ("软件更新 / 系统更新", "部分跟随"),
@@ -114,6 +123,31 @@ pub async fn proxy_set(
 ) -> Result<apply::ApplyReport> {
     let s = state.inner().clone();
     let report = crate::cmd::blocking(move || {
+        if cfg.enable && !cfg.disable_pac {
+            let current = system_proxy::read()?;
+            if current.pac_present {
+                let error = AppError::coded(crate::error::E3005).with_detail(
+                    "检测到 PAC/WPAD 自动代理，系统会优先使用它。请确认停用 PAC 后再启用手动代理。",
+                );
+                return Ok(apply::ApplyReport {
+                    ok: false,
+                    steps: vec![crate::ipc::ApplyStep {
+                        kind: "proxy".into(),
+                        applied: false,
+                        verified: false,
+                        message: format!(
+                            "[{E3005}] {}",
+                            error.detail.as_deref().unwrap_or("PAC 冲突")
+                        ),
+                    }],
+                    rolled_back: false,
+                    recovery_required: false,
+                    snapshot_id: None,
+                    message: error.to_string(),
+                    prompted: false,
+                });
+            }
+        }
         let bypass = if cfg.bypass.trim().is_empty() {
             crate::config::DEFAULT_BYPASS.to_string()
         } else {
@@ -132,8 +166,9 @@ pub async fn proxy_set(
                 // 只填一半的要留到校验里报错，所以这里只滤掉"完全为空"的
                 https: cfg.https.clone().filter(|e| !empty_endpoint(e)),
                 socks: cfg.socks.clone().filter(|e| !empty_endpoint(e)),
+                disable_pac: cfg.disable_pac,
             }),
-            strict_verify: false,
+            strict_verify: cfg.enable,
             ..Default::default()
         };
         apply::apply(&s, &targets, "手动设置系统代理")
@@ -164,7 +199,10 @@ fn empty_endpoint(e: &ProxyEndpoint) -> bool {
 
 /// [无提权] 彻底清零 + 可撤销（§5.5.6 / §5.5.7）
 #[tauri::command]
-pub async fn proxy_clear(app: AppHandle, state: State<'_, SharedState>) -> Result<apply::ClearReport> {
+pub async fn proxy_clear(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+) -> Result<apply::ClearReport> {
     let s = state.inner().clone();
     let report = crate::cmd::blocking(move || apply::clear_proxy(&s)).await?;
     crate::cmd::after_change(&app);
@@ -195,7 +233,11 @@ pub fn tray_clear_proxy(app: &AppHandle) -> Result<()> {
         "已清除系统代理设置",
         &format!(
             "（清除前：{}）{} 秒内可撤销",
-            if report.before.enable { "代理开启" } else { "代理关闭" },
+            if report.before.enable {
+                "代理开启"
+            } else {
+                "代理关闭"
+            },
             CLEAR_UNDO_WINDOW.as_secs()
         ),
         vec![crate::notify::action("撤销", "proxy:undo_clear")],
@@ -205,10 +247,7 @@ pub fn tray_clear_proxy(app: &AppHandle) -> Result<()> {
 }
 
 #[tauri::command]
-pub async fn proxy_undo_clear(
-    app: AppHandle,
-    state: State<'_, SharedState>,
-) -> Result<bool> {
+pub async fn proxy_undo_clear(app: AppHandle, state: State<'_, SharedState>) -> Result<bool> {
     let s = state.inner().clone();
     let done = crate::cmd::blocking(move || apply::undo_clear(&s)).await?;
     crate::cmd::after_change(&app);
@@ -222,7 +261,9 @@ pub async fn proxy_undo_clear(
             false,
         );
     } else {
-        return Err(AppError::internal("没有可撤销的清除操作（暂存只保留最近一次）"));
+        return Err(AppError::internal(
+            "没有可撤销的清除操作（暂存只保留最近一次）",
+        ));
     }
     Ok(done)
 }

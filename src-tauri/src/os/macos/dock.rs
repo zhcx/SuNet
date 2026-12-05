@@ -84,8 +84,14 @@ mod tests {
     fn debounce_window_matches_tao() {
         let now = Instant::now();
         // 刚 show 过（去抖窗口内）：tao 会丢掉这次 hide，我们必须补一次
-        assert!(debounced_by_tao(Some(now), now + Duration::from_millis(100)));
-        assert!(debounced_by_tao(Some(now), now + DEBOUNCE - Duration::from_millis(1)));
+        assert!(debounced_by_tao(
+            Some(now),
+            now + Duration::from_millis(100)
+        ));
+        assert!(debounced_by_tao(
+            Some(now),
+            now + DEBOUNCE - Duration::from_millis(1)
+        ));
         // 过了窗口（或本会话还没 show 过）：正常 hide，不需要补
         assert!(!debounced_by_tao(Some(now), now + DEBOUNCE));
         assert!(!debounced_by_tao(Some(now), now + Duration::from_secs(30)));

@@ -4,7 +4,10 @@
 //   未安装为服务、无常驻提权进程、提权子进程不加载 WebView2
 // 分流放在 main() 的第一行 —— 提权子进程不进 Tauri setup、不建托盘、干完就退。
 
-#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
 
 mod apply;
 mod backup;
@@ -115,6 +118,8 @@ pub fn quit_app(app: &AppHandle) {
 
 fn run_gui() {
     let _ = paths::ensure_dirs();
+    // 必须在写入本次启动标记前读取旧标记，否则会把上次崩溃状态覆盖掉。
+    let crash = state::detect_crash_recovery();
     state::write_session_marker(false);
 
     let (cfg, read_only) = match config::load() {
@@ -141,12 +146,10 @@ fn run_gui() {
         log::error!(target: "boot", "配置只读模式：{err}");
     }
 
-    let crash = state::detect_crash_recovery();
     // --minimized（自启路径）优先；用户设置 start_minimized 仅在已完成首次运行后生效，
     // 免得第一次双击图标什么都没有发生
-    let minimized =
-        std::env::args().any(|a| a == "--minimized")
-            || (cfg.settings.start_minimized && cfg.initialized);
+    let minimized = std::env::args().any(|a| a == "--minimized")
+        || (cfg.settings.start_minimized && cfg.initialized);
     let restore_flag = std::env::args().any(|a| a == "--restore");
     // --panel：直接弹出快捷面板（可做成桌面快捷方式，跳过主窗口）
     let panel_only = std::env::args().any(|a| a == "--panel");

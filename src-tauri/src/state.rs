@@ -194,29 +194,50 @@ pub fn clear_session_marker() {
 /// 启动时检测上次是否异常退出（§6.3：**不做自动还原**，只给信息 + 给选择）
 pub fn detect_crash_recovery() -> Option<CrashInfo> {
     let marker = read_session_marker()?;
-    let my_pid = std::process::id();
-    if marker.pid == my_pid {
+    startup_crash_info(&marker, std::process::id())
+}
+
+/// 纯决策函数：必须先检查旧标记，再写入本次启动的新标记。
+pub fn startup_crash_info(marker: &SessionMarker, current_pid: u32) -> Option<CrashInfo> {
+    if marker.pid == current_pid || !marker.dirty {
         return None;
     }
-    // 同 pid 进程仍在运行 → 不是崩溃（几乎不会发生，pid 复用概率极低）
-    if marker.dirty {
-        let snapshot_id = crate::backup::latest().ok().flatten().map(|s| s.id);
-        log::warn!(
-            target: "recovery",
-            "检测到上次异常退出：pid={} 于 {}，未回滚变更，对应快照 {}",
-            marker.pid,
-            marker.started_at,
-            snapshot_id.clone().unwrap_or_else(|| "无".into())
-        );
-        Some(CrashInfo {
-            detected_at: chrono::Local::now().to_rfc3339(),
-            marker: format!("pid={} 启动于 {}", marker.pid, marker.started_at),
-            snapshot_id,
-        })
-    } else {
-        None
-    }
+    let snapshot_id = crate::backup::latest().ok().flatten().map(|s| s.id);
+    log::warn!(
+        target: "recovery",
+        "检测到上次异常退出：pid={} 于 {}，未回滚变更，对应快照 {}",
+        marker.pid,
+        marker.started_at,
+        snapshot_id.clone().unwrap_or_else(|| "无".into())
+    );
+    Some(CrashInfo {
+        detected_at: chrono::Local::now().to_rfc3339(),
+        marker: format!("pid={} 启动于 {}", marker.pid, marker.started_at),
+        snapshot_id,
+    })
 }
 
 /// 撤销窗口时长（§5.5.7：5 秒）
 pub const CLEAR_UNDO_WINDOW: Duration = Duration::from_secs(5);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_preserves_previous_dirty_marker() {
+        let previous = SessionMarker {
+            pid: 123,
+            started_at: "old".into(),
+            dirty: true,
+        };
+        let current = SessionMarker {
+            pid: 456,
+            started_at: "new".into(),
+            dirty: false,
+        };
+        assert!(startup_crash_info(&previous, current.pid).is_some());
+        assert!(startup_crash_info(&previous, previous.pid).is_none());
+        assert!(startup_crash_info(&current, previous.pid).is_none());
+    }
+}

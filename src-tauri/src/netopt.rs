@@ -7,17 +7,16 @@
 //!   · 退出码有语义（0 正常 / 10 告警 / 20 故障 / 30 需管理员 / 40 不支持）；
 //!   · 后端只产出 argv 计划，执行放在核心层 —— 界面可以先展示计划再决定执行。
 //!
-//! 集成方式：**整包嵌进可执行文件**（`include_str!`），首次使用时释放到家目录。
-//! 不放 app 资源目录，是因为提权子进程（root）要读同一份脚本，而 root 的家目录
-//! 不是用户的；绝对路径随载荷一起传过去，两边读到的必然是同一份文件。
+//! 集成方式：**整包嵌进可执行文件**（`include_str!`），Python 源码经 stdin 交给
+//! 固定的引导程序在内存中加载，不释放也不执行载荷指定的脚本路径。
 //!
 //! 安全边界（与 `task_runner` 的既有约定一致）：
 //!   · 子进程只按任务名分派到固定函数表；
-//!   · 脚本路径必须形如 `<…>/netopt/netopt.py`（`validate_script`），不接受任意脚本；
+//!   · 提权载荷只允许业务字段，解释器与脚本来自固定代码；
+//!   · 提权解释器必须位于系统/管理员所有的标准目录，忽略 `SUNET_PYTHON`；
 //!   · 所有外部命令走 argv 数组，不经过 shell。
 
 use crate::error::{AppError, Result};
-use crate::paths;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -53,49 +52,15 @@ const SCRIPTS: &[(&str, &str)] = &[
 ];
 
 // ---------------------------------------------------------------------------
-// 脚本释放与解释器定位
+// 解释器定位
 // ---------------------------------------------------------------------------
 
-/// 释放内嵌源码到 `<配置目录>/netopt/`，返回入口脚本的绝对路径。
-///
-/// 内容一致就不重写：这个函数在每次巡检前都会调用，没必要每次落盘。
-/// 版本升级时内容自然不同 → 自动覆盖。
-pub fn ensure_scripts() -> Result<PathBuf> {
-    let dir = paths::appdata_dir().join("netopt");
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| AppError::internal(format!("无法创建目录 {}：{e}", dir.display())))?;
-    for (name, body) in SCRIPTS {
-        let path = dir.join(name);
-        let same = std::fs::read(&path)
-            .map(|old| old == body.as_bytes())
-            .unwrap_or(false);
-        if !same {
-            std::fs::write(&path, body.as_bytes()).map_err(|e| {
-                AppError::internal(format!("无法写入 {}：{e}", path.display()))
-            })?;
-        }
-    }
-    Ok(dir.join("netopt.py"))
-}
-
-/// 校验脚本路径形状：必须是绝对路径，且落在名为 `netopt` 的目录下、文件名为 `netopt.py`
-///
-/// 提权子进程会以 root 身份执行这个路径，所以不能是任意文件。不比对"用户配置目录"
-/// 是因为 root 的 `appdata_dir()` 不是用户的那个，比对必然失败。
-fn validate_script(script: &str) -> Result<PathBuf> {
-    let p = PathBuf::from(script);
-    let ok = p.is_absolute()
-        && p.file_name().map(|n| n == "netopt.py").unwrap_or(false)
-        && p.parent()
-            .and_then(|d| d.file_name())
-            .map(|n| n == "netopt")
-            .unwrap_or(false)
-        && p.exists();
-    if !ok {
-        return Err(AppError::coded(crate::error::E7001)
-            .with_detail(format!("拒绝执行非 netopt 脚本：{script}")));
-    }
-    Ok(p)
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TrustMode {
+    /// 普通巡检可以沿用用户自己安装的 Python。
+    Audit,
+    /// 提权执行只允许系统/管理员所有的标准 Python 安装。
+    Elevated,
 }
 
 /// 家目录：netopt 的基线快照放在 `~/Library/Application Support/netopt/`，
@@ -132,29 +97,138 @@ const PYTHON_CANDIDATES: &[&str] = &["python3", "python"];
 
 /// 找可用的 Python 3 解释器
 pub fn find_python() -> Option<String> {
-    if let Ok(custom) = std::env::var("SUNET_PYTHON") {
-        let custom = custom.trim();
-        if !custom.is_empty() && probe_python(custom) {
-            return Some(custom.to_string());
+    find_python_for(TrustMode::Audit)
+}
+
+fn find_python_for(mode: TrustMode) -> Option<String> {
+    if mode == TrustMode::Audit {
+        if let Ok(custom) = std::env::var("SUNET_PYTHON") {
+            let custom = custom.trim();
+            if !custom.is_empty() && probe_python(custom) {
+                return Some(custom.to_string());
+            }
         }
     }
-    for c in PYTHON_CANDIDATES {
+    let candidates: Vec<String> = if mode == TrustMode::Elevated {
+        elevated_python_candidates()
+    } else {
+        PYTHON_CANDIDATES.iter().map(|s| (*s).to_string()).collect()
+    };
+    for candidate in candidates {
         // 绝对路径先看文件在不在：`-V` 在不存在的路径上只会报错，但在 macOS 的
         // `/usr/bin/python3` shim 上会拉起安装提示，所以能静态排除的先排除
-        if c.starts_with('/') && !Path::new(c).exists() {
+        if candidate.starts_with('/') && !Path::new(&candidate).exists() {
             continue;
         }
-        if probe_python(c) {
-            return Some((*c).to_string());
+        if mode == TrustMode::Elevated && !is_trusted_elevated_python(&candidate) {
+            continue;
+        }
+        if probe_python(&candidate) {
+            return Some(candidate);
         }
     }
     None
 }
 
+#[cfg(target_os = "macos")]
+fn elevated_python_candidates() -> Vec<String> {
+    [
+        "/Library/Developer/CommandLineTools/usr/bin/python3",
+        "/Applications/Xcode.app/Contents/Developer/usr/bin/python3",
+        "/usr/local/bin/python3",
+        "/opt/homebrew/bin/python3",
+        "/usr/bin/python3",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect()
+}
+
+#[cfg(target_os = "windows")]
+fn elevated_python_candidates() -> Vec<String> {
+    use std::os::windows::fs::MetadataExt;
+
+    let mut out = Vec::new();
+    let mut roots = Vec::new();
+    if let Ok(root) = std::env::var("ProgramFiles") {
+        roots.push(PathBuf::from(root));
+    }
+    if let Ok(root) = std::env::var("ProgramFiles(x86)") {
+        roots.push(PathBuf::from(root));
+    }
+    if let Ok(root) = std::env::var("SystemRoot") {
+        roots.push(PathBuf::from(root).join("Program Files"));
+    }
+    for root in roots.into_iter().map(|p| p.canonicalize().unwrap_or(p)) {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if !name.starts_with("python") {
+                continue;
+            }
+            let exe = entry.path().join("python.exe");
+            let Ok(meta) = exe.metadata() else { continue };
+            // FILE_ATTRIBUTE_REPARSE_POINT：链接到用户目录的解释器不允许提权执行。
+            if meta.file_attributes() & 0x400 != 0 {
+                continue;
+            }
+            out.push(exe.to_string_lossy().to_string());
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn elevated_python_candidates() -> Vec<String> {
+    vec!["/usr/bin/python3".into()]
+}
+
+fn is_trusted_elevated_python(bin: &str) -> bool {
+    // 候选路径本身也必须是普通文件；macOS 上不接受任何符号链接，
+    // 即使它当前指向 root 文件（链接可在后续被替换成用户可写目标）。
+    let Ok(candidate) = std::fs::symlink_metadata(bin) else {
+        return false;
+    };
+    if !candidate.is_file() {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    if candidate.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(path) = Path::new(bin).canonicalize() else {
+        return false;
+    };
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let Ok(meta) = path.metadata() else {
+            return false;
+        };
+        meta.file_attributes() & 0x400 == 0
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(meta) = path.metadata() else {
+            return false;
+        };
+        meta.uid() == 0 && meta.mode() & 0o022 == 0
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        path == Path::new("/usr/bin/python3")
+    }
+}
+
 fn probe_python(bin: &str) -> bool {
     let mut cmd = std::process::Command::new(bin);
     cmd.arg("-V");
-    match run_capture(cmd, Duration::from_secs(5)) {
+    match run_capture(cmd, None, Duration::from_secs(5)) {
         Ok((0, out, _)) => out.trim().starts_with("Python 3"),
         _ => false,
     }
@@ -164,68 +238,149 @@ fn probe_python(bin: &str) -> bool {
 // 调用
 // ---------------------------------------------------------------------------
 
-/// 一次 netopt 调用的完整参数。
-///
-/// 提权子进程拿到的就是这个结构（走 IPC 载荷），保证父进程与 root 子进程
-/// 用的是同一个解释器、同一份脚本、同一份快照目录。
+/// 提权 IPC 只接受业务字段；解释器和源码都不来自载荷。
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct ElevatedRequest {
+    #[serde(default)]
+    pub only: Option<String>,
+    #[serde(default)]
+    pub home: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub plan_fingerprint: Option<String>,
+}
+
+/// 固定引导程序：从 stdin 读取内嵌源码，在内存中建立模块后执行 CLI。
+/// 不读取任何由 IPC 指定的 Python 文件。
+const PYTHON_BOOTSTRAP: &str = r#"
+import json, sys, types
+bundle = json.load(sys.stdin)
+modules = {}
+for name, source in bundle["sources"].items():
+    module = types.ModuleType(name[:-3])
+    module.__file__ = "<su-net-embedded:" + name + ">"
+    modules[name] = (module, source)
+sys.modules.update({name[:-3]: module for name, (module, _) in modules.items()})
+for name in ("netopt_core.py", "backend_macos.py", "backend_linux.py", "backend_windows.py"):
+    module, source = modules[name]
+    exec(compile(source, module.__file__, "exec"), module.__dict__)
+sys.argv = ["netopt.py"] + bundle["args"]
+module, source = modules["netopt.py"]
+exec(compile(source, module.__file__, "exec"),
+     {"__name__": "__main__", "__file__": module.__file__})
+"#;
+
+/// 一次 netopt 调用的完整参数。脚本永远来自 `SCRIPTS`，不保存可执行路径。
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Invocation {
     pub python: String,
-    pub script: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub only: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_fingerprint: Option<String>,
 }
 
 impl Invocation {
     /// `only` : `None` = 全部子系统；`Some("dns,ipv6")` = 只处理这些
     pub fn new(only: Option<String>) -> Result<Self> {
-        let python = find_python().ok_or_else(|| {
-            AppError::coded(crate::error::E7001).with_detail("未找到 Python 3 解释器")
+        Self::with_mode(only, TrustMode::Audit, None, user_home())
+    }
+
+    /// 提权侧重新选择可信解释器，不能沿用父进程载荷里的路径。
+    pub fn elevated(only: Option<String>) -> Result<Self> {
+        Self::with_mode(only, TrustMode::Elevated, None, user_home())
+    }
+
+    /// 父进程确认过的计划指纹；普通执行与提权执行都必须携带。
+    pub fn with_plan(only: Option<String>, plan_fingerprint: String) -> Result<Self> {
+        if !is_plan_fingerprint(&plan_fingerprint) {
+            return Err(AppError::coded(crate::error::E4002).with_detail("非法 plan_fingerprint"));
+        }
+        Self::with_mode(only, TrustMode::Audit, Some(plan_fingerprint), user_home())
+    }
+
+    fn with_mode(
+        only: Option<String>,
+        mode: TrustMode,
+        plan_fingerprint: Option<String>,
+        home: Option<String>,
+    ) -> Result<Self> {
+        let python = find_python_for(mode).ok_or_else(|| {
+            let detail = match mode {
+                TrustMode::Audit => "未找到 Python 3 解释器".to_string(),
+                TrustMode::Elevated => "未找到系统/管理员所有的 Python 3 解释器".to_string(),
+            };
+            AppError::coded(crate::error::E7001).with_detail(detail)
         })?;
-        let script = ensure_scripts()?;
         Ok(Self {
             python,
-            script: script.to_string_lossy().to_string(),
             only: normalize_only(only)?,
-            home: user_home(),
+            home,
+            plan_fingerprint,
         })
     }
 
-    /// 从载荷还原（提权子进程侧，多一道脚本形状校验）
-    pub fn from_payload(data: &Value) -> Result<Self> {
-        let python = data["python"]
-            .as_str()
-            .ok_or_else(|| AppError::coded(crate::error::E1004).with_detail("缺少 python"))?;
-        let script = data["script"]
-            .as_str()
-            .ok_or_else(|| AppError::coded(crate::error::E1004).with_detail("缺少 script"))?;
-        validate_script(script)?;
-        let only = data["only"].as_str().map(|s| s.to_string());
-        Ok(Self {
-            python: python.to_string(),
-            script: script.to_string(),
-            only: normalize_only(only)?,
-            home: data["home"].as_str().map(|s| s.to_string()),
-        })
+    /// 从提权载荷还原。未知字段（包括 python/script）一律拒绝。
+    pub fn from_payload(data: &Value, elevated: bool) -> Result<Self> {
+        let request: ElevatedRequest = serde_json::from_value(data.clone()).map_err(|e| {
+            AppError::coded(crate::error::E1004).with_detail(format!("非法 netopt 提权载荷：{e}"))
+        })?;
+        if request
+            .plan_fingerprint
+            .as_deref()
+            .is_some_and(|s| !is_plan_fingerprint(s))
+        {
+            return Err(AppError::coded(crate::error::E1004).with_detail("非法 plan_fingerprint"));
+        }
+        let mode = if elevated {
+            TrustMode::Elevated
+        } else {
+            TrustMode::Audit
+        };
+        Self::with_mode(request.only, mode, request.plan_fingerprint, request.home)
     }
 
-    fn command(&self, sub: &str, commit: bool) -> std::process::Command {
+    fn command(&self) -> std::process::Command {
         let mut cmd = std::process::Command::new(&self.python);
-        cmd.arg(&self.script).arg("--json").arg(sub);
-        if let Some(only) = self.only.as_deref() {
-            cmd.arg("--only").arg(only);
-        }
-        if commit {
-            cmd.arg("--commit");
-        }
+        // 隔离模式忽略 PYTHONPATH/PYTHONHOME、用户 site 和当前目录，防止提权时导入被劫持。
+        cmd.arg("-I").arg("-c").arg(PYTHON_BOOTSTRAP);
         // 统一 UTF-8：Windows 上 Python 默认按控制台代码页写管道，中文会变乱码
         cmd.env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
         if let Some(home) = self.home.as_deref() {
             cmd.env("HOME", home).env("USERPROFILE", home);
         }
         cmd
+    }
+
+    fn bundle(&self, sub: &str, commit: bool, to: Option<&str>) -> Result<Vec<u8>> {
+        let mut args = vec!["--json".to_string(), sub.to_string()];
+        if let Some(only) = self.only.as_deref() {
+            args.push("--only".to_string());
+            args.push(only.to_string());
+        }
+        if commit {
+            args.push("--commit".to_string());
+        }
+        if sub == "apply" {
+            if let Some(fingerprint) = self.plan_fingerprint.as_deref() {
+                args.push("--expect-plan".to_string());
+                args.push(fingerprint.to_string());
+            }
+        }
+        if let Some(to) = to {
+            args.push("--to".to_string());
+            args.push(to.to_string());
+        }
+        let sources: serde_json::Map<String, Value> = SCRIPTS
+            .iter()
+            .map(|(name, source)| ((*name).to_string(), Value::String((*source).to_string())))
+            .collect();
+        serde_json::to_vec(&serde_json::json!({ "sources": sources, "args": args }))
+            .map_err(|e| AppError::internal(format!("编码 netopt 内嵌源码失败：{e}")))
     }
 
     /// 只读巡检：`audit`
@@ -240,20 +395,35 @@ impl Invocation {
 
     /// 真正执行：`apply --commit`（提权子进程里调用）
     pub fn commit(&self) -> Result<Value> {
+        let fingerprint = self.plan_fingerprint.as_deref().ok_or_else(|| {
+            AppError::coded(crate::error::E4002)
+                .with_detail("执行 netopt 计划缺少 plan_fingerprint")
+        })?;
+        if !is_plan_fingerprint(fingerprint) {
+            return Err(AppError::coded(crate::error::E4002).with_detail("非法 plan_fingerprint"));
+        }
         self.exec("apply", true, APPLY_TIMEOUT)
     }
 
     /// 回滚：`rollback --to <latest|baseline> --commit`
     pub fn rollback(&self, to: &str) -> Result<Value> {
-        let to = if to == "baseline" { "baseline" } else { "latest" };
-        let mut cmd = self.command("rollback", true);
-        cmd.arg("--to").arg(to);
-        finish(cmd, APPLY_TIMEOUT)
+        let to = if to == "baseline" {
+            "baseline"
+        } else {
+            "latest"
+        };
+        let input = self.bundle("rollback", true, Some(to))?;
+        finish(self.command(), &input, APPLY_TIMEOUT)
     }
 
     fn exec(&self, sub: &str, commit: bool, timeout: Duration) -> Result<Value> {
-        finish(self.command(sub, commit), timeout)
+        let input = self.bundle(sub, commit, None)?;
+        finish(self.command(), &input, timeout)
     }
+}
+
+fn is_plan_fingerprint(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn normalize_only(only: Option<String>) -> Result<Option<String>> {
@@ -282,9 +452,9 @@ fn normalize_only(only: Option<String>) -> Result<Option<String>> {
 ///
 /// netopt 在"有告警 / 有故障"时退出码非 0，但 **stdout 仍是完整 JSON** ——
 /// 所以这里不按退出码判失败，只在解析不出来时才报错。
-fn finish(cmd: std::process::Command, timeout: Duration) -> Result<Value> {
-    let (code, out, err) =
-        run_capture(cmd, timeout).map_err(|e| AppError::internal(format!("执行 netopt 失败：{e}")))?;
+fn finish(cmd: std::process::Command, input: &[u8], timeout: Duration) -> Result<Value> {
+    let (code, out, err) = run_capture(cmd, Some(input), timeout)
+        .map_err(|e| AppError::internal(format!("执行 netopt 失败：{e}")))?;
     let text = out.trim();
     if text.is_empty() {
         return Err(AppError::internal(format!(
@@ -292,9 +462,8 @@ fn finish(cmd: std::process::Command, timeout: Duration) -> Result<Value> {
             first_line(&err)
         )));
     }
-    serde_json::from_str::<Value>(text).map_err(|e| {
-        AppError::internal(format!("netopt 输出不是合法 JSON（退出码 {code}）：{e}"))
-    })
+    serde_json::from_str::<Value>(text)
+        .map_err(|e| AppError::internal(format!("netopt 输出不是合法 JSON（退出码 {code}）：{e}")))
 }
 
 fn first_line(s: &str) -> String {
@@ -305,11 +474,19 @@ fn first_line(s: &str) -> String {
 ///
 /// 必须先起读者线程再等：输出超过管道缓冲（Windows 约 4KB / POSIX 64KB）时，
 /// 父进程还在 `wait` 而子进程阻塞在 `write` 上 —— 直接死锁。
-fn run_capture(mut cmd: std::process::Command, timeout: Duration) -> Result<(i32, String, String)> {
-    use std::io::Read;
+fn run_capture(
+    mut cmd: std::process::Command,
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<(i32, String, String)> {
+    use std::io::{Read, Write};
 
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
+    if input.is_some() {
+        cmd.stdin(std::process::Stdio::piped());
+    } else {
+        cmd.stdin(std::process::Stdio::null());
+    }
+    cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     #[cfg(target_os = "windows")]
     {
@@ -323,6 +500,7 @@ fn run_capture(mut cmd: std::process::Command, timeout: Duration) -> Result<(i32
             cmd.get_program().to_string_lossy()
         ))
     })?;
+    let mut stdin = child.stdin.take();
     let mut out_pipe = child
         .stdout
         .take()
@@ -333,6 +511,13 @@ fn run_capture(mut cmd: std::process::Command, timeout: Duration) -> Result<(i32
         .ok_or_else(|| AppError::internal("无法读取 netopt 的错误管道"))?;
 
     let (out_buf, err_buf, status, timed_out) = std::thread::scope(|scope| {
+        let h_in = input.map(|bytes| {
+            let mut pipe = stdin.take().expect("piped stdin");
+            scope.spawn(move || {
+                let _ = pipe.write_all(bytes);
+                // 写完即关闭，让 Python 的 json.load 收到 EOF。
+            })
+        });
         let h_out = scope.spawn(move || {
             let mut buf = Vec::new();
             let _ = out_pipe.read_to_end(&mut buf);
@@ -364,6 +549,9 @@ fn run_capture(mut cmd: std::process::Command, timeout: Duration) -> Result<(i32
                 }
             }
         };
+        if let Some(h_in) = h_in {
+            let _ = h_in.join();
+        }
         (
             h_out.join().unwrap_or_default(),
             h_err.join().unwrap_or_default(),
@@ -406,6 +594,8 @@ pub struct PlanItem {
     pub argv: Vec<String>,
     #[serde(default)]
     pub needs_admin: bool,
+    #[serde(default)]
+    pub restorable: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -447,6 +637,10 @@ pub struct View {
     pub summary: Summary,
     pub sections: Vec<Section>,
     pub exit_code: i32,
+    /// 本次确认计划的规范化 SHA-256；执行时必须原样带回。
+    pub plan_fingerprint: String,
+    /// 计划中是否存在需要管理员权限的项；false 时走普通权限本地执行。
+    pub needs_admin: bool,
     /// 实际使用的解释器（排查"跑的是哪个 python"用）
     pub python: Option<String>,
     pub error: Option<String>,
@@ -480,6 +674,9 @@ impl View {
                 .filter(|s| s.status == "unsupported")
                 .count() as u32,
         });
+        let needs_admin = sections
+            .iter()
+            .any(|s| s.plan.iter().any(|p| p.needs_admin));
         Self {
             available: true,
             version: doc["version"].as_str().unwrap_or_default().to_string(),
@@ -488,6 +685,11 @@ impl View {
             summary,
             sections,
             exit_code: doc["exit_code"].as_i64().unwrap_or(0) as i32,
+            plan_fingerprint: doc["plan_fingerprint"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            needs_admin,
             python,
             error: doc["error"].as_str().map(|s| s.to_string()),
         }
@@ -505,7 +707,7 @@ impl View {
 
 /// 执行 `apply --commit`（提权子进程内调用）
 pub fn apply_elevated(data: &Value) -> crate::ipc::TaskOutput {
-    let inv = match Invocation::from_payload(data) {
+    let inv = match Invocation::from_payload(data, true) {
         Ok(v) => v,
         Err(e) => return crate::ipc::TaskOutput::fail(e),
     };
@@ -513,26 +715,56 @@ pub fn apply_elevated(data: &Value) -> crate::ipc::TaskOutput {
         Ok(v) => v,
         Err(e) => return crate::ipc::TaskOutput::fail(e),
     };
+    apply_document(&doc)
+}
+
+/// 把一次 apply 的真实动作记录翻译成事务报告；普通权限本地执行也走这里。
+pub fn apply_document(doc: &Value) -> crate::ipc::TaskOutput {
+    if let Some(error) = doc["error"].as_str() {
+        let code = if error == "plan_changed" {
+            crate::error::E4005
+        } else if error == "missing_plan_fingerprint" {
+            crate::error::E4002
+        } else {
+            crate::error::E4003
+        };
+        let mut out =
+            crate::ipc::TaskOutput::fail(AppError::coded(code).with_detail(error.to_string()));
+        out.extra = doc.clone();
+        return out;
+    }
     let actions = doc["actions"].as_array().cloned().unwrap_or_default();
     let mut out = crate::ipc::TaskOutput {
         ok: true,
         ..crate::ipc::TaskOutput::ok()
     };
     let mut failed = 0usize;
+    let mut rollback_attempted = false;
+    let mut rollback_incomplete = false;
     for a in &actions {
         let result = a["result"].as_str().unwrap_or("unknown");
         let desc = a["desc"].as_str().unwrap_or("未命名操作");
-        let applied = matches!(result, "applied" | "planned");
-        // netopt 执行完会自己回读，`applied` 即已确认
-        let verified = result == "applied";
+        let applied = matches!(result, "applied" | "planned" | "rolled_back");
+        // netopt 的 applied / rolled_back 都来自命令退出码；回读复检结果仍在 extra 中。
+        let verified = matches!(result, "applied" | "rolled_back");
         if !applied {
             failed += 1;
         }
+        if a["phase"].as_str() == Some("rollback") {
+            rollback_attempted = true;
+            if !matches!(result, "rolled_back") {
+                rollback_incomplete = true;
+            }
+        }
         let note = match result {
+            "applied" if a["restorable"].as_bool() == Some(false) => "（已执行，但无法自动回滚）",
             "applied" => "",
             "planned" => "（预览，未执行）",
+            "rolled_back" => "（已恢复）",
             "skipped_need_admin" => "（缺少管理员权限，未执行）",
             "error" => "（执行失败）",
+            "rollback_error" => "（回滚失败，需要人工处理）",
+            "not_restorable" => "（没有恢复命令，需要人工处理）",
             _ => "（结果未知）",
         };
         out.steps.push(crate::ipc::ApplyStep {
@@ -551,7 +783,9 @@ pub fn apply_elevated(data: &Value) -> crate::ipc::TaskOutput {
         });
     }
     // 全量文档留在 extra 里：父进程要把"执行后的真实状态"交给界面复现
-    out.extra = doc;
+    out.extra = doc.clone();
+    out.rolled_back = rollback_attempted && !rollback_incomplete;
+    out.recovery_required = rollback_incomplete;
     out.ok = failed == 0;
     if !out.ok {
         out.error = Some(
@@ -565,7 +799,7 @@ pub fn apply_elevated(data: &Value) -> crate::ipc::TaskOutput {
 /// 回滚到最近一次 / 首次执行前的快照（提权子进程内调用）
 pub fn rollback_elevated(data: &Value) -> crate::ipc::TaskOutput {
     let to = data["to"].as_str().unwrap_or("latest");
-    let inv = match Invocation::from_payload(data) {
+    let inv = match Invocation::from_payload(data, true) {
         Ok(v) => v,
         Err(e) => return crate::ipc::TaskOutput::fail(e),
     };
@@ -576,11 +810,15 @@ pub fn rollback_elevated(data: &Value) -> crate::ipc::TaskOutput {
     let mut out = crate::ipc::TaskOutput::ok();
     let actions = doc["actions"].as_array().cloned().unwrap_or_default();
     let mut failed = 0usize;
+    let mut recovery_required = false;
     for a in &actions {
         let result = a["result"].as_str().unwrap_or("unknown");
-        let applied = matches!(result, "applied" | "planned");
+        let applied = matches!(result, "applied" | "planned" | "rolled_back");
         if !applied {
             failed += 1;
+        }
+        if matches!(result, "rollback_error" | "not_restorable") {
+            recovery_required = true;
         }
         out.steps.push(crate::ipc::ApplyStep {
             kind: "netopt".into(),
@@ -614,6 +852,7 @@ pub fn rollback_elevated(data: &Value) -> crate::ipc::TaskOutput {
         );
     }
     out.extra = doc;
+    out.recovery_required = recovery_required;
     out
 }
 
@@ -632,16 +871,68 @@ mod tests {
     }
 
     #[test]
-    fn script_path_shape_is_enforced() {
-        // 非 netopt.py / 非 netopt 目录 / 相对路径 一律拒绝
-        assert!(validate_script("/tmp/netopt/netopt.py").is_err());
-        assert!(validate_script("/tmp/evil/netopt.py").is_err());
-        assert!(validate_script("netopt/netopt.py").is_err());
-        assert!(validate_script(&format!(
-            "{}/netopt/netopt.py",
-            std::env::temp_dir().display()
-        ))
-        .is_err());
+    fn elevated_payload_rejects_executable_paths_and_unknown_fields() {
+        let bad = serde_json::json!({
+            "python": "C:\\evil\\python.exe",
+            "script": "C:\\evil\\netopt\\netopt.py",
+            "only": "dns"
+        });
+        assert!(Invocation::from_payload(&bad, true).is_err());
+
+        let unknown = serde_json::json!({ "only": "dns", "extra": true });
+        assert!(Invocation::from_payload(&unknown, true).is_err());
+
+        let good = serde_json::json!({ "only": "dns", "home": "C:\\Users\\me" });
+        let parsed: ElevatedRequest = serde_json::from_value(good).unwrap();
+        assert_eq!(parsed.only.as_deref(), Some("dns"));
+        assert!(parsed.home.is_some());
+        assert!(parsed.plan_fingerprint.is_none());
+    }
+
+    #[test]
+    fn commit_requires_a_plan_fingerprint_before_launching_python() {
+        let inv = Invocation {
+            python: "must-not-run".into(),
+            only: None,
+            home: None,
+            plan_fingerprint: None,
+        };
+        let err = inv.commit().unwrap_err();
+        assert_eq!(err.code, "E4002");
+        assert!(err.to_string().contains("plan_fingerprint"));
+    }
+
+    #[test]
+    fn bundle_uses_embedded_sources_and_never_a_script_path() {
+        let inv = Invocation {
+            python: "python3".into(),
+            only: Some("dns".into()),
+            home: None,
+            plan_fingerprint: Some("a".repeat(64)),
+        };
+        let bytes = inv.bundle("apply", true, None).unwrap();
+        let bundle: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(bundle["sources"].as_object().unwrap().len(), 5);
+        assert!(bundle.get("script").is_none());
+        assert_eq!(
+            bundle["args"],
+            serde_json::json!([
+                "--json",
+                "apply",
+                "--only",
+                "dns",
+                "--commit",
+                "--expect-plan",
+                "a".repeat(64)
+            ])
+        );
+    }
+
+    #[test]
+    fn plan_fingerprint_must_be_sha256_hex() {
+        assert!(is_plan_fingerprint(&"A".repeat(64)));
+        assert!(!is_plan_fingerprint("abc"));
+        assert!(!is_plan_fingerprint(&"g".repeat(64)));
     }
 
     #[test]
@@ -651,11 +942,12 @@ mod tests {
             "generated_at": "2026-11-01T14:50:12+08:00",
             "mode": "audit",
             "exit_code": 10,
+            "plan_fingerprint": "a".repeat(64),
             "summary": { "ok": 3, "warn": 1, "fail": 0, "unsupported": 1 },
             "sections": [
                 { "id": "dns", "title": "DNS 解析器", "supported": true, "status": "warn",
                   "findings": [{ "code": "dns.single", "level": "warn", "message": "只有一台解析器" }],
-                  "plan": [{ "desc": "设置 DNS", "argv": ["networksetup"], "needs_admin": true }] },
+                  "plan": [{ "desc": "设置 DNS", "argv": ["networksetup"], "needs_admin": true, "restorable": true }] },
                 { "id": "unknown", "title": "未知", "supported": true, "status": "ok" }
             ]
         });
@@ -664,7 +956,36 @@ mod tests {
         assert_eq!(v.sections.len(), 1, "未知子系统要被过滤掉");
         assert_eq!(v.plan_count(), 1);
         assert_eq!(v.summary.warn, 1);
+        assert!(v.needs_admin);
+        assert_eq!(v.plan_fingerprint, "a".repeat(64));
         assert_eq!(v.python.as_deref(), Some("/usr/bin/python3"));
+    }
+
+    #[test]
+    fn apply_document_reports_plan_drift_without_success_steps() {
+        let out = apply_document(&serde_json::json!({
+            "error": "plan_changed", "exit_code": 1, "actions": []
+        }));
+        assert!(!out.ok);
+        assert!(out.steps.is_empty());
+        assert_eq!(out.error.unwrap().code, crate::error::E4005);
+    }
+
+    #[test]
+    fn apply_document_marks_incomplete_rollback_for_recovery() {
+        let out = apply_document(&serde_json::json!({
+            "actions": [
+                { "section": "dns", "desc": "修改 DNS", "result": "applied", "restorable": true },
+                { "section": "dns", "desc": "回滚：修改 DNS", "phase": "rollback",
+                  "result": "rollback_error", "restorable": true },
+                { "section": "proxy", "desc": "无法恢复", "phase": "rollback",
+                  "result": "not_restorable", "restorable": false }
+            ]
+        }));
+        assert!(!out.ok);
+        assert!(!out.rolled_back);
+        assert!(out.recovery_required);
+        assert_eq!(out.steps.len(), 3);
     }
 
     #[test]

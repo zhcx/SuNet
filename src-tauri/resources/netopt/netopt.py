@@ -22,7 +22,10 @@ import json
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# 直接运行源码时需要同目录模块；Rust 嵌入模式的 __file__ 是虚拟路径，
+# 且解释器已用 -I 隔离，绝不能把可写 CWD 重新插回提权进程的搜索路径。
+if not str(__file__).startswith("<su-net-embedded:"):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import netopt_core as core
 
@@ -41,6 +44,8 @@ def build_parser():
     common.add_argument("--ipv6-probe", dest="ipv6_probe", default=argparse.SUPPRESS,
                         help="IPv6 可达性探测目标地址")
     common.add_argument("--gateway", default=argparse.SUPPRESS, help="网关地址（默认自动探测）")
+    common.add_argument("--expect-plan", default=argparse.SUPPRESS,
+                        help="commit 前必须匹配的规范化计划 SHA-256 指纹")
 
     p = argparse.ArgumentParser(
         prog="netopt",
@@ -54,6 +59,8 @@ def build_parser():
     p.add_argument("--dns", default=None, help="指定的 DNS 目标，逗号分隔")
     p.add_argument("--ipv6-probe", dest="ipv6_probe", default=None, help="IPv6 探测目标")
     p.add_argument("--gateway", default=None, help="网关地址")
+    p.add_argument("--expect-plan", default=None,
+                   help="commit 前必须匹配的规范化计划 SHA-256 指纹")
 
     sub = p.add_subparsers(dest="cmd")
     sub.add_parser("audit", parents=[common], help="只读巡检（默认动作）")
@@ -139,18 +146,19 @@ def main(argv=None):
                    "error": "没有可用快照（%s）" % args.to, "exit_code": core.EXIT_USAGE}
             emit(doc, fmt)
             return core.EXIT_USAGE
-        ops = core.rollback_ops(backend, snap)
-        records = []
-        for item in ops:
-            if not args.commit:
-                records.append({"desc": item["desc"], "result": "planned"})
-                continue
-            if not core.is_admin():
-                records.append({"desc": item["desc"], "result": "skipped_need_admin"})
-                continue
-            rc, out, err = core.run(item["argv"], timeout=30)
-            records.append({"desc": item["desc"], "result": "applied" if rc == 0 else "error",
-                            "exit_code": rc, "stderr": err[:300]})
+        try:
+            ops = core.rollback_ops(backend, snap)
+        except Exception as exc:
+            records = [{"section": "rollback", "desc": "生成回滚计划失败：%s" % exc,
+                        "argv": [], "phase": "rollback", "restorable": False,
+                        "result": "not_restorable", "stderr": str(exc)}]
+            doc = core.build_document("rollback", backend, [], records=records,
+                                      snapshot=path, error="rollback_plan_failed")
+            doc["exit_code"] = core.EXIT_FAIL
+            emit(doc, fmt)
+            return core.EXIT_FAIL
+        records = core.execute(backend, [{"id": "rollback", "plan": ops}],
+                               commit=args.commit, admin=core.is_admin())
         doc = {"schema": core.SCHEMA, "version": core.VERSION, "generated_at": core.now_iso(),
                "mode": "rollback", "platform": core.platform_info(backend),
                "snapshot": path, "actions": records,
@@ -166,7 +174,22 @@ def main(argv=None):
         emit(doc, fmt)
         return doc["exit_code"]
 
-    # apply
+    # apply：冻结校验、快照和执行必须使用这一次巡检的同一份 sections。
+    # commit 必须携带预览指纹，不能靠调用方“记得传”；缺失时零快照、零写入。
+    if args.commit and not args.expect_plan:
+        doc = core.build_document("apply", backend, sections, records=[],
+                                  error="missing_plan_fingerprint")
+        doc["exit_code"] = core.EXIT_USAGE
+        emit(doc, fmt)
+        return core.EXIT_USAGE
+    if args.commit and args.expect_plan:
+        actual = core.plan_fingerprint(sections)
+        if actual != args.expect_plan.lower():
+            doc = core.build_document("apply", backend, sections, records=[], error="plan_changed")
+            doc["exit_code"] = core.EXIT_USAGE
+            emit(doc, fmt)
+            return core.EXIT_USAGE
+
     admin = core.is_admin()
     total_ops = sum(len(s["plan"]) for s in sections)
     needs_admin = any(item.get("needs_admin") for s in sections for item in s["plan"])
@@ -185,6 +208,8 @@ def main(argv=None):
 
     doc = core.build_document("apply" if args.commit else "apply-preview", backend, after,
                               records=records, snapshot=snapshot)
+    if any(r["result"] in ("error", "rollback_error", "not_restorable") for r in records):
+        doc["exit_code"] = core.EXIT_FAIL
     emit(doc, fmt)
     return doc["exit_code"]
 
