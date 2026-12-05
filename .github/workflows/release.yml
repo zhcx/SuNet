@@ -172,17 +172,37 @@ jobs:
           } > build-env.txt
           cat build-env.txt
 
-      - name: 构建安装包
+      - name: 配置 macOS 签名环境（仅当配置了证书时才启用）
         shell: bash
         env:
-          # 仅当仓库配置了这些 secrets 时才做 Developer ID 签名 + 公证；
-          # 缺省为空 → Tauri 回退到 tauri.macos.conf.json 的 ad-hoc 签名 "-"。
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          # 注意：GitHub 即使 secret 未配置，也会把引用展开成空字符串注入 env。
+          # 若把空字符串直接交给 tauri，它仍会尝试 `security import` 空证书而失败
+          # （报 "failed to import keychain certificate"）。因此只有确实配置了
+          # 证书（非空）时，才把这些变量写入后续步骤的环境；否则保持未设置，
+          # 让 Tauri 使用 tauri.macos.conf.json 里的 ad-hoc 签名 "-"。
+          if [ -n "$APPLE_CERTIFICATE" ]; then
+            {
+              echo "APPLE_CERTIFICATE=$APPLE_CERTIFICATE"
+              echo "APPLE_CERTIFICATE_PASSWORD=$APPLE_CERTIFICATE_PASSWORD"
+              echo "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY"
+              echo "APPLE_ID=$APPLE_ID"
+              echo "APPLE_PASSWORD=$APPLE_PASSWORD"
+              echo "APPLE_TEAM_ID=$APPLE_TEAM_ID"
+            } >> "$GITHUB_ENV"
+            echo "已配置 Developer ID 证书：执行签名 +（如提供 Apple ID）公证"
+          else
+            echo "未配置 APPLE_CERTIFICATE：使用 ad-hoc 签名（signingIdentity \"-\"），不做公证"
+          fi
+
+      - name: 构建安装包
+        shell: bash
         run: npm run tauri build -- ${{ matrix.args }}
 
       - name: 上传构建制品
