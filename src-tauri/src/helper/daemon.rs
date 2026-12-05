@@ -8,10 +8,11 @@ use crate::error::{AppError, E1002, E1004};
 use crate::ipc::TaskOutput;
 use serde::Deserialize;
 use serde_json::Value;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::time::Duration;
 
 #[derive(Deserialize)]
 struct Request {
@@ -69,14 +70,27 @@ fn handle(mut stream: UnixStream) {
         return;
     }
 
+    // 防御：限制单次请求大小与读写时长，避免同用户进程用超长行/挂起连接耗尽 helper
+    // （审计项 3 / N 系列：帮助器单线程、不受限读取可被同一用户的进程拖住）。
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    const MAX_REQ: u64 = 1024 * 1024;
     let mut line = String::new();
     let read = {
-        let mut reader = BufReader::new(&stream);
+        let mut reader = BufReader::new((&stream).take(MAX_REQ));
         reader.read_line(&mut line)
     };
     match read {
         Ok(0) => return,
-        Ok(_) => {}
+        Ok(_) => {
+            if !line.ends_with('\n') {
+                eprintln!("[sunet-helper] 请求过长或未以换行结束，拒绝");
+                let out =
+                    TaskOutput::fail(AppError::coded(E1004).with_detail("helper 请求过长或被截断"));
+                let _ = write_line(&mut stream, &out);
+                return;
+            }
+        }
         Err(e) => {
             eprintln!("[sunet-helper] 读请求失败：{e}");
             return;

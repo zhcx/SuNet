@@ -43,7 +43,35 @@ impl Drop for HandleGuard {
 #[cfg(target_os = "windows")]
 pub fn with_critical_section<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     let name = wide(IPC_MUTEX);
-    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    // 受限 DACL：只允许 SYSTEM / 内置管理员 / 所有者(OW) 打开该互斥体，
+    // 防止同一会话内的其他低权限进程预先创建同名互斥体来抢占或制造 DoS（审计 N8）。
+    let mut sd: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut sa = SecurityAttributes {
+        nLength: std::mem::size_of::<SecurityAttributes>() as DWORD,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: 0,
+    };
+    let sddl = wide("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)");
+    let sa_ptr = if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    } != 0
+    {
+        sa.lpSecurityDescriptor = sd;
+        &sa as *const SecurityAttributes as *const std::ffi::c_void
+    } else {
+        log::warn!(target: "critsec", "构造互斥体安全描述符失败，使用默认 DACL");
+        std::ptr::null()
+    };
+    let handle = unsafe { CreateMutexW(sa_ptr, 0, name.as_ptr()) };
+    if !sd.is_null() {
+        // CreateMutexW 会把安全描述符合并进内核对象，之后可释放本地副本
+        unsafe { LocalFree(sd as HANDLE) };
+    }
     if handle.is_null() {
         return Err(AppError::internal(format!(
             "创建命名互斥体失败：{}",

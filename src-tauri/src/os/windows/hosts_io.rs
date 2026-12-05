@@ -22,18 +22,26 @@ pub fn hosts_path() -> PathBuf {
 }
 
 /// 同目录临时文件路径
+///
+/// 用随机名（而非固定 `hosts.tmp`）：固定名可被低权限进程提前放置符号链接，
+/// 诱使提权写入跟随链接写到别处（审计项 6 / N 系列）。随机名 + `create_new`
+/// 让“抢占同名文件”不可行。
 fn tmp_path_for(path: &Path) -> PathBuf {
     path.parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("hosts.tmp")
+        .join(format!("hosts.{}.tmp", uuid::Uuid::new_v4()))
 }
 
 /// 写临时文件 → 原子替换 → 清理。返回**是否走了回退路径**。
 pub fn replace_atomic(path: &Path, bytes: &[u8]) -> Result<bool> {
     let tmp_path = tmp_path_for(path);
     {
-        let mut f = std::fs::File::create(&tmp_path)
+        // create_new：文件已存在（例如被抢占/残留）直接失败，绝不跟随既有链接写入
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
             .map_err(|e| AppError::coded(E2001).with_detail(format!("创建临时文件失败: {e}")))?;
         f.write_all(bytes)
             .map_err(|e| AppError::coded(E2001).with_detail(format!("写入临时文件失败: {e}")))?;

@@ -267,6 +267,13 @@ mod imp {
             crate::os::privilege::is_elevated()
         );
 
+        // 防御性断言：计划任务以 HIGHEST 拉起，正常必然已提权；若未提权则拒绝执行，
+        // 避免被以非提权方式误触发时仍去读载荷、执行任务（审计项 2 加固）。
+        if !crate::os::privilege::is_elevated() {
+            log::error!(target: "elevation", "静默提权工作进程未以管理员身份运行，拒绝执行");
+            return 6;
+        }
+
         let Some((in_path, out_path)) = wait_for_job() else {
             log::info!(target: "elevation", "静默提权工作进程：没有等待中的作业，退出");
             return 0;

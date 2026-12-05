@@ -69,17 +69,27 @@ pub fn install() -> Result<String> {
             .map_err(|e| AppError::internal(format!("创建 {} 失败：{e}", dir.display())))?;
         set_owner_mode(dir, 0o755)?;
     }
-    std::fs::copy(&src, bin)
-        .map_err(|e| AppError::internal(format!("拷贝 helper 到 {} 失败：{e}", bin.display())))?;
-    set_owner_mode(bin, 0o755)?;
+    // 原子安装：先写到同目录临时文件并设好属主/权限，再 rename 覆盖，
+    // 避免旧 helper 在拷贝中途被读到半截（审计项 3 加固）。
+    let tmp_bin = bin.with_extension("new");
+    let _ = std::fs::remove_file(&tmp_bin);
+    std::fs::copy(&src, &tmp_bin)
+        .map_err(|e| AppError::internal(format!("拷贝 helper 到临时文件失败：{e}")))?;
+    set_owner_mode(&tmp_bin, 0o755)?;
+    std::fs::rename(&tmp_bin, bin)
+        .map_err(|e| AppError::internal(format!("原子替换 helper 失败：{e}")))?;
 
     let plist = Path::new(crate::helper::PLIST_PATH);
     if let Some(dir) = plist.parent() {
         std::fs::create_dir_all(dir).ok();
     }
-    std::fs::write(plist, plist_xml().as_bytes())
-        .map_err(|e| AppError::internal(format!("写 {} 失败：{e}", plist.display())))?;
-    set_owner_mode(plist, 0o644)?;
+    let tmp_plist = plist.with_extension("plist.new");
+    let _ = std::fs::remove_file(&tmp_plist);
+    std::fs::write(&tmp_plist, plist_xml().as_bytes())
+        .map_err(|e| AppError::internal(format!("写临时 plist 失败：{e}")))?;
+    set_owner_mode(&tmp_plist, 0o644)?;
+    std::fs::rename(&tmp_plist, plist)
+        .map_err(|e| AppError::internal(format!("原子替换 plist 失败：{e}")))?;
 
     // 清理旧实例：bootout 目标可能不存在，失败忽略
     let _ = net::try_run(

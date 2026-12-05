@@ -98,6 +98,12 @@ extern "system" {
         ppSecurityDescriptor: *mut *mut c_void,
     ) -> DWORD;
     pub fn ConvertSidToStringSidW(Sid: *mut c_void, StringSid: *mut LPWSTR) -> BOOL;
+    pub fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        StringSecurityDescriptor: LPCWSTR,
+        StringSDRevision: DWORD,
+        SecurityDescriptor: *mut *mut c_void,
+        SecurityDescriptorSize: *mut DWORD,
+    ) -> BOOL;
 }
 
 pub const TOKEN_QUERY: DWORD = 0x0008;
@@ -105,11 +111,20 @@ pub const TOKEN_USER_CLASS: c_int = 1; // TokenUser
 pub const TOKEN_ELEVATION_CLASS: c_int = 20; // TokenElevation
 pub const SE_FILE_OBJECT: c_int = 1;
 pub const OWNER_SECURITY_INFORMATION: DWORD = 0x0000_0001;
+pub const SDDL_REVISION_1: DWORD = 1;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 pub struct TokenElevation {
     pub TokenIsElevated: DWORD,
+}
+
+/// `SECURITY_ATTRIBUTES`（用于给命名互斥体设置受限 DACL）
+#[repr(C)]
+pub struct SecurityAttributes {
+    pub nLength: DWORD,
+    pub lpSecurityDescriptor: *mut c_void,
+    pub bInheritHandle: BOOL,
 }
 
 // ---------------------------------------------------------------------------

@@ -81,6 +81,14 @@ pub fn verify_payload_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 读取并校验提权载荷（macOS）：先做形状 / 属主校验再读取。
+/// 与 Windows 版 `read_verified_payload` 对应，供 `ipc::read_payload` 跨平台调用。
+pub fn read_verified_payload(path: &Path) -> Result<String> {
+    verify_payload_file(path)?;
+    std::fs::read_to_string(path)
+        .map_err(|e| AppError::coded(E1004).with_detail(format!("读取载荷失败：{e}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

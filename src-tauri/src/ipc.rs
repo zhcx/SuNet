@@ -94,9 +94,8 @@ pub fn prepare(task: &str, data: serde_json::Value) -> Result<(PathBuf, PathBuf)
 /// 子进程侧：读取载荷。校验不通过一律拒绝（E1004）
 pub fn read_payload(in_path: &str) -> Result<Payload> {
     let path = PathBuf::from(in_path);
-    fs_security::verify_payload_file(&path)?;
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| AppError::coded(E1004).with_detail(format!("读取载荷失败：{e}")))?;
+    // 在同一文件句柄上完成「防替换 + 属主校验 + 读取」，消除 verify→read 的 TOCTOU 窗口（N6）
+    let text = fs_security::read_verified_payload(&path)?;
     // 读完立即删除（先删再解析，避免解析失败时留下残留文件）
     let _ = std::fs::remove_file(&path);
     // 容忍 UTF-8 BOM：外部工具生成的载荷可能带 BOM，不该因此被拒
