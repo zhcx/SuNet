@@ -274,9 +274,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          mapfile -t files < <(find dist -type f | sort)
+          # 只上传真正的安装包：排除 DMG 制作脚本 / 图标 / 模板等杂项，
+          # 并避免不同架构产出的同名辅助文件在 Release 资产中重名冲突
+          # （否则 gh 会报 HTTP 422 ReleaseAsset.name already exists）。
+          mapfile -t files < <(find dist -type f \( -name '*.dmg' -o -name '*.msi' -o -name '*-setup.exe' \) | sort)
           printf '资产文件：\n%s\n' "${files[*]}"
-          ( cd dist && sha256sum $(find . -type f | sed 's|^\./||' | sort) ) > SHA256SUMS.txt
+          ( cd dist && sha256sum $(find . -type f \( -name '*.dmg' -o -name '*.msi' -o -name '*-setup.exe' \) | sed 's|^\./||' | sort) ) > SHA256SUMS.txt
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${files[@]}"
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber SHA256SUMS.txt
 
