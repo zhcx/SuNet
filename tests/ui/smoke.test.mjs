@@ -67,12 +67,17 @@ async function openApp(t, path = "/") {
       transformCallback() { return ++callback; }, unregisterCallback() {},
       async invoke(cmd, args) {
         window.__test.calls.push({ cmd, args });
-        if (cmd === "get_app_state") return state;
+        if (cmd === "get_app_state") {
+          if (window.__test.delayState) await new Promise((resolve) => setTimeout(resolve, 120));
+          return state;
+        }
         if (cmd === "profile_list") return [profile];
         if (cmd === "proxy_get") return { state: proxy, can_undo: false, probe_before_enable: true, scope: [] };
         if (cmd === "hosts_list") {
           if (window.__test.delayHosts) await new Promise((resolve) => setTimeout(resolve, 300));
-          return { entries: [], stats, duplicates: [], pending: false, preview: "" };
+          const entries = window.__test.hostsEntries || [];
+          const stats2 = { ...stats, total_entries: entries.length, enabled_entries: entries.filter((e) => e.enabled).length };
+          return { entries, stats: stats2, duplicates: [], pending: false, preview: "" };
         }
         if (cmd === "sources_list") return [{ id: "test-sub", name: "测试订阅", url: "https://example.com/hosts", interval_hours: 24 }];
         if (cmd === "shortcut_status") return {};
@@ -329,4 +334,95 @@ test("logs scroll to latest rows after tab mounts", async (t) => {
     const logs = document.querySelector("#lg-view");
     return logs && logs.scrollHeight > logs.clientHeight && logs.scrollTop > 0;
   });
+});
+
+// ---------------- 阶段 5：状态一致性 / 交互 / 安全 ----------------
+
+async function hostsTab(page) {
+  await page.getByRole("tab", { name: "Hosts", exact: true }).click();
+  await page.waitForSelector("#hs-ip");
+}
+
+test("hosts form draft and focus survive a background deep refresh", async (t) => {
+  const page = await openApp(t);
+  await hostsTab(page);
+  await page.locator("#hs-ip").fill("10.0.0.9");
+  await page.locator("#hs-host").fill("draft.example.com");
+  await page.locator("#hs-comment").fill("keep me");
+  await page.locator("#hs-host").focus();
+  const before = await page.evaluate(() => ({ id: document.activeElement && document.activeElement.id }));
+  assert.equal(before.id, "hs-host");
+  await page.evaluate(() => window.__sunetRefresh(true));
+  await page.waitForTimeout(30);
+  assert.equal(await page.locator("#hs-ip").inputValue(), "10.0.0.9");
+  assert.equal(await page.locator("#hs-host").inputValue(), "draft.example.com");
+  assert.equal(await page.locator("#hs-comment").inputValue(), "keep me");
+  assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.id), "hs-host");
+});
+
+test("concurrent refresh requests coalesce into bounded get_app_state calls", async (t) => {
+  const page = await openApp(t);
+  await hostsTab(page);
+  await page.waitForTimeout(20);
+  const before = await page.evaluate(() => window.__test.calls.filter((c) => c.cmd === "get_app_state").length);
+  await page.evaluate(async () => {
+    const jobs = [];
+    for (let i = 0; i < 6; i++) jobs.push(window.__sunetRefresh(true));
+    await Promise.all(jobs);
+  });
+  const after = await page.evaluate(() => window.__test.calls.filter((c) => c.cmd === "get_app_state").length);
+  const delta = after - before;
+  assert.ok(delta >= 1 && delta <= 2, `6 并发刷新只应触发 1–2 次 get_app_state，实际 ${delta}`);
+});
+
+test("large hosts list is windowed and can reveal more rows", async (t) => {
+  const page = await openApp(t);
+  await page.evaluate(() => {
+    window.__test.hostsEntries = Array.from({ length: 1200 }, (_, i) => ({
+      id: `h${i}`, ip: "0.0.0.0", hostname: `h${i}.example.com`, enabled: true, comment: "", origin: "manual",
+    }));
+  });
+  await hostsTab(page);
+  await page.waitForSelector("#hs-tbody tr");
+  const rows = await page.locator("#hs-tbody tr").count();
+  assert.ok(rows <= 301, `大列表应只渲染约 300 行，实际 ${rows}`);
+  const more = page.getByRole("button", { name: /显示更多/ });
+  assert.equal(await more.count(), 1);
+  await more.click();
+  const rows2 = await page.locator("#hs-tbody tr").count();
+  assert.ok(rows2 > rows, `点击显示更多后行数应增加，${rows} -> ${rows2}`);
+});
+
+test("rapid double click on add submits only once", async (t) => {
+  const page = await openApp(t);
+  await hostsTab(page);
+  await page.locator("#hs-ip").fill("1.2.3.4");
+  await page.locator("#hs-host").fill("once.example.com");
+  await page.evaluate(() => {
+    const b = document.querySelector("#hs-add");
+    b.click();
+    b.click();
+  });
+  await page.waitForTimeout(60);
+  const n = await page.evaluate(() => window.__test.calls.filter((c) => c.cmd === "hosts_upsert").length);
+  assert.equal(n, 1, "连点两次「添加」只应提交一次");
+});
+
+test("hosts content is escaped and never executed as HTML", async (t) => {
+  const page = await openApp(t);
+  await page.evaluate(() => {
+    window.__test.hostsEntries = [{
+      id: "x1", ip: "1.1.1.1",
+      hostname: "<img src=x onerror=window.__xss=1>",
+      enabled: true,
+      comment: "<script>window.__xss=2</script>",
+      origin: "manual",
+    }];
+  });
+  await hostsTab(page);
+  await page.waitForSelector("#hs-tbody tr");
+  await page.waitForTimeout(80);
+  assert.equal(await page.evaluate(() => window.__xss), undefined, "恶意 HTML 不应被执行");
+  const text = await page.locator("#hs-tbody").innerText();
+  assert.ok(text.includes("<img src=x onerror=window.__xss=1>"), "应把尖括号按文本显示");
 });

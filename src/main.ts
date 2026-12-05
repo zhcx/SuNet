@@ -5,7 +5,7 @@ import { api, errText, proxyEndpoints, type AppStateView, type Settings } from "
 import * as ui from "./ui";
 import { initTheme, onThemeChange } from "./theme";
 import { icon } from "./icons";
-import { renderHosts } from "./tabs/hosts";
+import { renderHosts, updateHosts } from "./tabs/hosts";
 import { renderProxy } from "./tabs/proxy";
 import { renderDns } from "./tabs/dns";
 import { renderProfiles } from "./tabs/profiles";
@@ -25,12 +25,19 @@ export interface TabCtx {
 }
 
 export type TabRender = (root: HTMLElement, ctx: TabCtx) => Promise<void> | void;
+/**
+ * 可选的“增量更新”钩子：同一标签页在后台刷新时，若该页提供 update，
+ * 就地在既有 DOM 上打补丁并返回 true（成功接管），从而避免整块 innerHTML
+ * 重建——既省掉大列表的重排，也天然保住输入焦点与未提交草稿。
+ * 返回 false 表示结构已不适用，交回主流程做整块重渲。
+ */
+export type TabUpdate = (root: HTMLElement, ctx: TabCtx) => Promise<boolean> | boolean;
 
 type TabIcon = keyof typeof icon;
 
-const TABS: { id: string; label: string; icon: TabIcon; render: TabRender }[] = [
+const TABS: { id: string; label: string; icon: TabIcon; render: TabRender; update?: TabUpdate }[] = [
   { id: "profiles", label: "方案", icon: "profile", render: renderProfiles },
-  { id: "hosts", label: "Hosts", icon: "hosts", render: renderHosts },
+  { id: "hosts", label: "Hosts", icon: "hosts", render: renderHosts, update: updateHosts },
   { id: "proxy", label: "代理", icon: "proxy", render: renderProxy },
   { id: "dns", label: "DNS", icon: "dns", render: renderDns },
   { id: "logs", label: "日志", icon: "logs", render: renderLogs },
@@ -180,6 +187,43 @@ function renderFooter(): void {
 
 let renderGeneration = 0;
 
+/** 记录当前焦点元素（仅限 view 内、带 id 的控件），用于整块重渲后回填焦点。 */
+interface FocusSnapshot {
+  id: string;
+  start: number | null;
+  end: number | null;
+}
+
+function captureFocus(view: HTMLElement): FocusSnapshot | null {
+  const el = document.activeElement as HTMLElement | null;
+  if (!el || !el.id || !view.contains(el)) return null;
+  const input = el as HTMLInputElement;
+  const hasSel = typeof input.selectionStart === "number";
+  return {
+    id: el.id,
+    start: hasSel ? input.selectionStart : null,
+    end: hasSel ? input.selectionEnd : null,
+  };
+}
+
+function restoreFocus(snap: FocusSnapshot | null): void {
+  if (!snap) return;
+  const el = document.getElementById(snap.id) as HTMLElement | null;
+  if (!el || !document.contains(el)) return;
+  try {
+    el.focus({ preventScroll: true });
+  } catch {
+    el.focus();
+  }
+  if (snap.start != null && "setSelectionRange" in el) {
+    try {
+      (el as HTMLInputElement).setSelectionRange(snap.start, snap.end ?? snap.start);
+    } catch {
+      /* 部分控件（number 等）不支持选区，忽略 */
+    }
+  }
+}
+
 async function renderActiveTab(): Promise<void> {
   const generation = ++renderGeneration;
   // 启动初期的竞态：状态还没回来时点标签，不能再静默吞掉（否则表现为"点了没反应"），
@@ -191,6 +235,30 @@ async function renderActiveTab(): Promise<void> {
   const view = h("view");
   const tab = TABS.find((t) => t.id === activeTab) ?? TABS[0];
   const sameTab = view.dataset.tab === activeTab;
+  const ctx: TabCtx = {
+    state,
+    refresh: refreshState,
+    openSettings: openSettingsModal,
+    navigate: (t) => navigate(t),
+  };
+  // 同标签页的后台刷新：若该页支持增量更新，就在既有 DOM 上打补丁并直接返回。
+  // 不整块 replaceChildren，大列表不重排，输入焦点与草稿也不会丢。
+  if (sameTab && tab.update) {
+    const mounted = view.firstElementChild as HTMLElement | null;
+    if (mounted) {
+      let handled = false;
+      try {
+        handled = await tab.update(mounted, ctx);
+      } catch {
+        handled = false;
+      }
+      if (generation !== renderGeneration) return;
+      if (handled) {
+        renderTabs();
+        return;
+      }
+    }
+  }
   // 只有「真的换页」才显示占位符：deep 刷新同一页时保留现有内容，
   // 否则每次后台刷新都会闪一下"加载中…"（观感上的卡顿）
   if (!sameTab) {
@@ -199,12 +267,7 @@ async function renderActiveTab(): Promise<void> {
   }
   // 同页刷新要保住滚动位置：后台刷新不该把用户正在看的地方弹回顶部
   const keepScroll = sameTab ? view.scrollTop : 0;
-  const ctx: TabCtx = {
-    state,
-    refresh: refreshState,
-    openSettings: openSettingsModal,
-    navigate: (t) => navigate(t),
-  };
+  const focus = captureFocus(view);
   // 每次先在独立容器渲染。较慢的旧请求只能改它自己的容器，不能覆盖后来选中的标签页。
   const content = document.createElement("div");
   try {
@@ -223,6 +286,8 @@ async function renderActiveTab(): Promise<void> {
     view.scrollTop = keepScroll;
     view.style.scrollBehavior = prev;
   }
+  // 整块重渲无法避免时（其他标签页），至少把焦点和光标位置还回去。
+  restoreFocus(focus);
   renderTabs();
 }
 
@@ -508,6 +573,12 @@ window.addEventListener("unhandledrejection", (e) => {
 // 供设置弹层读取当前 settings
 export function currentSettings(): Settings | null {
   return state?.settings ?? null;
+}
+
+// 仅测试环境：暴露一次手动刷新入口，便于验证「后台刷新保住焦点/草稿」与并发合并。
+// 生产环境 window.__test 不存在，此分支不生效。
+if ((window as any).__test) {
+  (window as any).__sunetRefresh = (deep?: boolean) => refreshState(deep);
 }
 
 // 主窗口入口。快捷面板是独立入口 quick.html（见 src/quick-main.ts）

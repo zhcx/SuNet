@@ -217,3 +217,18 @@
 - [ ] 无新增静默吞错 / 无新增安全问题
 - [ ] 展示 `git diff`，独立 commit
 - [ ] 输出：改了什么文件、关键函数、验证结果、风险
+
+---
+
+## 12. 阶段执行状态（追加记录）
+
+| 阶段 | 状态 | 提交 | 说明 |
+| --- | --- | --- | --- |
+| 0 基线/审计复核 | ✅ 完成 | db88cb6（基线固化）、3cb3d29（文档） | PROJECT_BASELINE / AUDIT_RECHECK / DEPENDENCY_MAP / REPAIR_PLAN |
+| 1 提权与安全边界 | ✅ 完成 | 720c694、c212bf8、19ba67c | PHASE1_SECURITY_REPORT.md |
+| 2 事务与回滚 | ✅ 完成 | 0b71de2 | PHASE2_TRANSACTION_REPORT.md |
+| 3 平台适配 | ✅ 完成 | 9cfe198 | PHASE3_PLATFORM_REPORT.md（macOS 项标注待真机） |
+| 4 订阅与网络优化 | ✅ 完成 | 577d832 | PHASE4_SUBSCRIPTION_REPORT.md |
+| 5 前端状态与交互 | ✅ 完成 | 见 git log（阶段5） | PHASE5_FRONTEND_REPORT.md；npm check/test/test:ui 全绿（19 UI 用例） |
+| 6 依赖与发布安全 | ⏳ 待开始 | — | — |
+| 7 全量回归与交付 | ⏳ 待开始 | — | — |

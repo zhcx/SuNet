@@ -4,6 +4,52 @@ import { api, errText, type HostsEntry, type HostsView, type Source, type Staged
 import type { TabCtx } from "../main";
 import * as ui from "../ui";
 
+/** 新增区草稿：后台刷新或切页回来时保留用户正在输入的内容（成功后清空）。 */
+interface HostsDraft {
+  ip: string;
+  host: string;
+  comment: string;
+  resolve: string;
+}
+let draft: HostsDraft = { ip: "", host: "", comment: "", resolve: "" };
+/** 上一次渲染时条目集合的签名，用于增量更新判断是否需要重建表格。 */
+let lastSig = "";
+/** 表格当前展示上限；超过 ROW_CAP 时先渲染一部分并提供「显示更多」。 */
+const ROW_CAP = 300;
+let visibleRows = ROW_CAP;
+
+function signatureOf(entries: HostsEntry[]): string {
+  return entries
+    .map((e) => JSON.stringify([e.id, e.ip, e.hostname, e.enabled ? 1 : 0, e.comment]))
+    .join(";");
+}
+
+function statusHtml(view: HostsView): string {
+  const enabledCount = view.entries.filter((e) => e.enabled).length;
+  return `${view.stats.exists ? "文件存在" : "文件不存在"} · 启用 ${enabledCount} 条 / 共 ${view.entries.length} 条 · ${
+    view.pending
+      ? `<span class="warn-text">草稿与系统文件不一致，需要点「写入系统 hosts」</span>`
+      : `<span class="ok-text">已与系统文件同步</span>`
+  }`;
+}
+
+/**
+ * 防重复提交：同一个按钮在异步操作完成前忽略后续点击，并在结束时恢复原来的
+ * disabled 状态（只读页里的按钮本来 disabled，不能被误开启）。
+ */
+async function guard(btn: HTMLButtonElement, fn: () => Promise<void>): Promise<void> {
+  if (btn.dataset.busy === "1") return;
+  const wasDisabled = btn.disabled;
+  btn.dataset.busy = "1";
+  btn.disabled = true;
+  try {
+    await fn();
+  } finally {
+    delete btn.dataset.busy;
+    btn.disabled = wasDisabled;
+  }
+}
+
 export async function renderHosts(root: HTMLElement, ctx: TabCtx): Promise<void> {
   const [view, sources] = await Promise.all([api.hostsList(), api.sourcesList()]);
   const readonly = !!ctx.state.read_only;
@@ -34,9 +80,9 @@ export async function renderHosts(root: HTMLElement, ctx: TabCtx): Promise<void>
 
       <div class="section-title">新增 / 编辑</div>
       <div class="actions">
-        <input type="text" id="hs-ip" placeholder="IP（1.1.1.1 或 2606:4700::1111）" style="width:220px" class="mono" />
-        <input type="text" id="hs-host" placeholder="域名（多个用空格分隔）" style="width:260px" class="mono" />
-        <input type="text" id="hs-comment" placeholder="注释（可选）" style="width:180px" />
+        <input type="text" id="hs-ip" placeholder="IP（1.1.1.1 或 2606:4700::1111）" style="width:220px" class="mono" value="${ui.esc(draft.ip)}" />
+        <input type="text" id="hs-host" placeholder="域名（多个用空格分隔）" style="width:260px" class="mono" value="${ui.esc(draft.host)}" />
+        <input type="text" id="hs-comment" placeholder="注释（可选）" style="width:180px" value="${ui.esc(draft.comment)}" />
         <button class="primary" id="hs-add" ${readonly ? "disabled" : ""}>添加</button>
         <button id="hs-batch" ${readonly ? "disabled" : ""}>批量屏蔽…</button>
         <button class="danger" id="hs-clear" ${readonly ? "disabled" : ""}>清空托管区块</button>
@@ -84,7 +130,7 @@ export async function renderHosts(root: HTMLElement, ctx: TabCtx): Promise<void>
       <h2>诊断</h2>
       <p class="hint">区分「命中 hosts」与「走 DNS」——改了没反应，多半是 hosts 里已经有这条。</p>
       <div class="actions">
-        <input type="text" id="hs-resolve-host" placeholder="example.com" style="width:280px" />
+        <input type="text" id="hs-resolve-host" placeholder="example.com" style="width:280px" value="${ui.esc(draft.resolve)}" />
         <button id="hs-resolve">解析诊断</button>
       </div>
       <div id="hs-resolve-out" style="margin-top:10px"></div>
@@ -92,14 +138,23 @@ export async function renderHosts(root: HTMLElement, ctx: TabCtx): Promise<void>
   `;
 
   const status = root.querySelector("#hs-status") as HTMLElement;
-  const enabledCount = view.entries.filter((e) => e.enabled).length;
-  status.innerHTML = `${view.stats.exists ? "文件存在" : "文件不存在"} · 启用 ${enabledCount} 条 / 共 ${view.entries.length} 条 · ${
-    view.pending
-      ? `<span class="warn-text">草稿与系统文件不一致，需要点「写入系统 hosts」</span>`
-      : `<span class="ok-text">已与系统文件同步</span>`
-  }`;
+  status.innerHTML = statusHtml(view);
+  lastSig = signatureOf(view.entries);
+  renderTable(root, view, ctx, true);
 
-  renderTable(root, view, ctx);
+  // 输入框与草稿绑定：任何输入即时写入 draft，随后即使被整块重渲也能还原，
+  // 后台刷新也就能保住正在输入的内容（焦点由 main.ts 统一恢复）。
+  const bindDraft = (sel: string, key: keyof HostsDraft) => {
+    const el = root.querySelector(sel) as HTMLInputElement | null;
+    if (!el) return;
+    el.addEventListener("input", () => {
+      draft[key] = el.value;
+    });
+  };
+  bindDraft("#hs-ip", "ip");
+  bindDraft("#hs-host", "host");
+  bindDraft("#hs-comment", "comment");
+  bindDraft("#hs-resolve-host", "resolve");
 
   const errBox = root.querySelector("#hs-err") as HTMLElement;
   const showErr = (e: unknown) => {
@@ -107,69 +162,81 @@ export async function renderHosts(root: HTMLElement, ctx: TabCtx): Promise<void>
   };
   const clearErr = () => (errBox.textContent = "");
 
-  (root.querySelector("#hs-add") as HTMLButtonElement).addEventListener("click", async () => {
-    clearErr();
-    const ip = (root.querySelector("#hs-ip") as HTMLInputElement).value.trim();
-    const hostname = (root.querySelector("#hs-host") as HTMLInputElement).value.trim();
-    const comment = (root.querySelector("#hs-comment") as HTMLInputElement).value.trim();
-    if (!ip || !hostname) {
-      showErr("请填写 IP 与域名");
-      return;
-    }
-    try {
-      await api.hostsUpsert({
-        id: "",
-        ip,
-        hostname,
-        enabled: true,
-        comment,
-        origin: "manual",
+  (root.querySelector("#hs-add") as HTMLButtonElement).addEventListener("click", (ev) => {
+    const btn = ev.currentTarget as HTMLButtonElement;
+    return guard(btn, async () => {
+      clearErr();
+      const ip = (root.querySelector("#hs-ip") as HTMLInputElement).value.trim();
+      const hostname = (root.querySelector("#hs-host") as HTMLInputElement).value.trim();
+      const comment = (root.querySelector("#hs-comment") as HTMLInputElement).value.trim();
+      if (!ip || !hostname) {
+        showErr("请填写 IP 与域名");
+        return;
+      }
+      try {
+        await api.hostsUpsert({
+          id: "",
+          ip,
+          hostname,
+          enabled: true,
+          comment,
+          origin: "manual",
+        });
+        draft.ip = "";
+        draft.host = "";
+        draft.comment = "";
+        await ctx.refresh(true);
+        ui.toast("info", "已加入草稿", "点「写入系统 hosts」后生效");
+      } catch (e) {
+        showErr(e);
+      }
+    });
+  });
+
+  (root.querySelector("#hs-batch") as HTMLButtonElement).addEventListener("click", (ev) => {
+    const btn = ev.currentTarget as HTMLButtonElement;
+    return guard(btn, async () => {
+      clearErr();
+      const raw = (root.querySelector("#hs-host") as HTMLInputElement).value.trim();
+      if (!raw) {
+        showErr("请先在域名输入框里填入要屏蔽的域名（空格分隔）");
+        return;
+      }
+      const domains = raw.split(/\s+/).filter(Boolean);
+      const yes = await ui.confirmModal({
+        title: "批量屏蔽",
+        body: `将把以下 ${domains.length} 个域名指向 0.0.0.0（屏蔽）：\n\n${domains.join("\n")}\n\n屏蔽是静默生效的，请确认清单无误。`,
+        confirmText: "确认屏蔽",
+        danger: true,
       });
-      await ctx.refresh(true);
-      ui.toast("info", "已加入草稿", "点「写入系统 hosts」后生效");
-    } catch (e) {
-      showErr(e);
-    }
+      if (!yes) return;
+      try {
+        await api.hostsBatchBlock(domains);
+        await ctx.refresh(true);
+      } catch (e) {
+        showErr(e);
+      }
+    });
   });
 
-  (root.querySelector("#hs-batch") as HTMLButtonElement).addEventListener("click", async () => {
-    clearErr();
-    const raw = (root.querySelector("#hs-host") as HTMLInputElement).value.trim();
-    if (!raw) {
-      showErr("请先在域名输入框里填入要屏蔽的域名（空格分隔）");
-      return;
-    }
-    const domains = raw.split(/\s+/).filter(Boolean);
-    const yes = await ui.confirmModal({
-      title: "批量屏蔽",
-      body: `将把以下 ${domains.length} 个域名指向 0.0.0.0（屏蔽）：\n\n${domains.join("\n")}\n\n屏蔽是静默生效的，请确认清单无误。`,
-      confirmText: "确认屏蔽",
-      danger: true,
+  (root.querySelector("#hs-clear") as HTMLButtonElement).addEventListener("click", (ev) => {
+    const btn = ev.currentTarget as HTMLButtonElement;
+    return guard(btn, async () => {
+      const yes = await ui.confirmModal({
+        title: "清空托管区块？",
+        body: "会删除所有托管条目（配置草稿也一并清空）。只有在你随后点击「写入系统 hosts」后才会真正从文件里移除。",
+        confirmText: "清空",
+        danger: true,
+        typedWord: "清空",
+      });
+      if (!yes) return;
+      try {
+        await api.hostsClear();
+        await ctx.refresh(true);
+      } catch (e) {
+        showErr(e);
+      }
     });
-    if (!yes) return;
-    try {
-      await api.hostsBatchBlock(domains);
-      await ctx.refresh(true);
-    } catch (e) {
-      showErr(e);
-    }
-  });
-
-  (root.querySelector("#hs-clear") as HTMLButtonElement).addEventListener("click", async () => {
-    const yes = await ui.confirmModal({
-      title: "清空托管区块？",
-      body: "会删除所有托管条目（配置草稿也一并清空）。只有在你随后点击「写入系统 hosts」后才会真正从文件里移除。",
-      confirmText: "清空",
-      danger: true,
-      typedWord: "清空",
-    });
-    if (!yes) return;
-    try {
-      await api.hostsClear();
-      await ctx.refresh(true);
-    } catch (e) {
-      showErr(e);
-    }
   });
 
   (root.querySelector("#hs-preview") as HTMLButtonElement).addEventListener("click", async () => {
@@ -192,32 +259,38 @@ export async function renderHosts(root: HTMLElement, ctx: TabCtx): Promise<void>
     }
   });
 
-  (root.querySelector("#hs-import") as HTMLButtonElement).addEventListener("click", async () => {
-    try {
-      const v = await api.hostsImport();
-      await ctx.refresh(true);
-      ui.toast("info", "已导入", `当前草稿 ${v.entries.length} 条`);
-    } catch (e) {
-      showErr(e);
-    }
+  (root.querySelector("#hs-import") as HTMLButtonElement).addEventListener("click", (ev) => {
+    const btn = ev.currentTarget as HTMLButtonElement;
+    return guard(btn, async () => {
+      try {
+        const v = await api.hostsImport();
+        await ctx.refresh(true);
+        ui.toast("info", "已导入", `当前草稿 ${v.entries.length} 条`);
+      } catch (e) {
+        showErr(e);
+      }
+    });
   });
 
-  (root.querySelector("#hs-apply") as HTMLButtonElement).addEventListener("click", async () => {
-    clearErr();
-    const ok = await ui.elevationNotice("即将写入系统 hosts 文件", ctx.state.settings.confirm_elevation_notice);
-    if (!ok) return;
-    try {
-      const r = await api.hostsApply();
-      if (r.ok) {
-        ui.toast("info", "hosts 已写入", r.message);
-      } else {
-        ui.showReport(r, "hosts 写入结果");
+  (root.querySelector("#hs-apply") as HTMLButtonElement).addEventListener("click", (ev) => {
+    const btn = ev.currentTarget as HTMLButtonElement;
+    return guard(btn, async () => {
+      clearErr();
+      const ok = await ui.elevationNotice("即将写入系统 hosts 文件", ctx.state.settings.confirm_elevation_notice);
+      if (!ok) return;
+      try {
+        const r = await api.hostsApply();
+        if (r.ok) {
+          ui.toast("info", "hosts 已写入", r.message);
+        } else {
+          ui.showReport(r, "hosts 写入结果");
+        }
+        await ctx.refresh(true);
+      } catch (e) {
+        showErr(e);
+        ui.toast("error", "hosts 写入失败", errText(e));
       }
-      await ctx.refresh(true);
-    } catch (e) {
-      showErr(e);
-      ui.toast("error", "hosts 写入失败", errText(e));
-    }
+    });
   });
 
   (root.querySelector("#hs-resolve") as HTMLButtonElement).addEventListener("click", async () => {
@@ -248,14 +321,20 @@ export async function renderHosts(root: HTMLElement, ctx: TabCtx): Promise<void>
   void renderSources(root, sources, ctx);
 }
 
-function renderTable(root: HTMLElement, view: HostsView, ctx: TabCtx): void {
+function renderTable(root: HTMLElement, view: HostsView, ctx: TabCtx, reset = false): void {
+  if (reset) visibleRows = ROW_CAP;
+  drawRows(root, view, ctx);
+}
+
+function drawRows(root: HTMLElement, view: HostsView, ctx: TabCtx): void {
   const tbody = root.querySelector("#hs-tbody") as HTMLElement;
   const empty = root.querySelector("#hs-empty") as HTMLElement;
+  if (!tbody) return;
   tbody.innerHTML = "";
-  empty.hidden = view.entries.length > 0;
+  if (empty) empty.hidden = view.entries.length > 0;
 
   const dupSet = new Set(view.duplicates);
-  for (const e of view.entries) {
+  for (const e of view.entries.slice(0, visibleRows)) {
     const tr = document.createElement("tr");
     // 订阅条目由「远程订阅」同步而来，不在这里逐条编辑/删除（否则会被写回手工草稿，产生重复）
     const isSource = !(e.origin === "manual" || e.origin === "file");
@@ -300,6 +379,48 @@ function renderTable(root: HTMLElement, view: HostsView, ctx: TabCtx): void {
     }
     tbody.appendChild(tr);
   }
+
+  // 大列表分页：超过一屏时先渲染前 visibleRows 条，其余用「显示更多」逐步展开，
+  // 避免一次性构建上千个 <tr> 造成的卡顿。
+  if (view.entries.length > visibleRows) {
+    const rest = view.entries.length - visibleRows;
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 6;
+    const more = document.createElement("button");
+    more.className = "link";
+    more.textContent = `显示更多（还有 ${rest} 条）`;
+    more.addEventListener("click", () => {
+      visibleRows += ROW_CAP;
+      drawRows(root, view, ctx);
+    });
+    td.appendChild(more);
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+  }
+}
+
+/**
+ * 同标签页后台刷新的增量更新：只刷新状态行与表格（条目签名变化时才重建行），
+ * 完全不碰「新增/编辑」输入框，因而保住正在输入的内容与焦点。
+ * 返回 false 表示当前 DOM 结构已不是 hosts 页，交回主流程整块重渲。
+ */
+export async function updateHosts(root: HTMLElement, ctx: TabCtx): Promise<boolean> {
+  if (!root.querySelector("#hs-tbody")) return false;
+  let view: HostsView;
+  try {
+    view = await api.hostsList();
+  } catch {
+    return false;
+  }
+  const status = root.querySelector("#hs-status") as HTMLElement | null;
+  if (status) status.innerHTML = statusHtml(view);
+  const sig = signatureOf(view.entries);
+  if (sig !== lastSig) {
+    lastSig = sig;
+    renderTable(root, view, ctx, true);
+  }
+  return true;
 }
 
 async function editEntry(e: HostsEntry, ctx: TabCtx): Promise<void> {
