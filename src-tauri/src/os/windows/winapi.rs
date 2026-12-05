@@ -41,6 +41,8 @@ extern "system" {
         lpExclude: *mut c_void,
         lpReserved: *mut c_void,
     ) -> BOOL;
+    pub fn MoveFileExW(lpExistingFileName: LPCWSTR, lpNewFileName: LPCWSTR, dwFlags: DWORD)
+        -> BOOL;
     pub fn LocalFree(hMem: HANDLE) -> HANDLE;
     pub fn CreateFileW(
         lpFileName: LPCWSTR,
@@ -69,6 +71,19 @@ pub const FILE_ATTRIBUTE_INVALID: DWORD = 0xFFFF_FFFF;
 pub const REPLACEFILE_IGNORE_MERGE_ERRORS: DWORD = 0x0000_0002;
 pub const ERROR_ALREADY_EXISTS: DWORD = 183;
 pub const ERROR_SUCCESS: DWORD = 0;
+// 文件打开 / 替换 / 安全描述符相关
+pub const FILE_SHARE_READ: DWORD = 0x0000_0001;
+pub const FILE_SHARE_WRITE: DWORD = 0x0000_0002;
+pub const OPEN_EXISTING: DWORD = 3;
+pub const FILE_ATTRIBUTE_NORMAL: DWORD = 0x0000_0080;
+pub const MOVEFILE_REPLACE_EXISTING: DWORD = 0x0000_0001;
+pub const MOVEFILE_WRITE_THROUGH: DWORD = 0x0000_0008;
+pub const READ_CONTROL: DWORD = 0x0002_0000;
+pub const WRITE_DAC: DWORD = 0x0004_0000;
+pub const WRITE_OWNER: DWORD = 0x0008_0000;
+pub const DACL_SECURITY_INFORMATION: DWORD = 0x0000_0004;
+pub const GROUP_SECURITY_INFORMATION: DWORD = 0x0000_0002;
+pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
 
 // ---------------------------------------------------------------------------
 // advapi32
@@ -98,6 +113,15 @@ extern "system" {
         ppSecurityDescriptor: *mut *mut c_void,
     ) -> DWORD;
     pub fn ConvertSidToStringSidW(Sid: *mut c_void, StringSid: *mut LPWSTR) -> BOOL;
+    pub fn SetSecurityInfo(
+        handle: HANDLE,
+        ObjectType: c_int,
+        SecurityInfo: DWORD,
+        psidOwner: *mut c_void,
+        psidGroup: *mut c_void,
+        pDacl: *mut c_void,
+        pSacl: *mut c_void,
+    ) -> DWORD;
     pub fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
         StringSecurityDescriptor: LPCWSTR,
         StringSDRevision: DWORD,

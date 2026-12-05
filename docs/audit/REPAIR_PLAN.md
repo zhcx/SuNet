@@ -125,6 +125,15 @@
 
 **验收**：平台条件单测覆盖读取错误分支；Windows 真机跑通 DNS/hosts 读写与回读；macOS 项标注「待 macOS 真机验证」。
 
+### 执行状态（2026-12-05，已完成，见 `docs/audit/PHASE3_PLATFORM_REPORT.md`）
+- ✅ Windows DNS：`read_manual_dns` 改三态 `Result`；`DnsFamilyState.read_error`；`set/reset` 写入前可读性校验；`backup::capture_dns` 遇未知即中止。单测 `manual_dns_three_state_classification`。
+- ✅ Windows Hosts：唯一临时名 + `create_new` + `sync_all`；`ReplaceFileW` 优先；失败改「复制安全描述符 + `MoveFileExW`」保留 ACL，不再截断丢 ACL；ACL 复制失败报错且原文件不变。单测 `tmp_path_is_unique_and_same_dir`、`replace_atomic_roundtrip_in_temp_dir`。
+- ✅ macOS DNS：`read_dns` 改 `Result<Option<Vec<String>>>`；三态组装；主服务按 `route -n get default` 判定；`set` 先读后写。测试已写入，`NOT RUN`。
+- ✅ macOS Hosts：`fix_ownership` 返回 `Result`（chown/chmod 失败报错 + metadata 回读校验），保留原属主/权限；临时文件唯一名 + `create_new`。`NOT RUN`。
+- ✅ 统一错误模型：`SysErrorKind` + `AppError::sys` + `io_kind`。
+- ✅ 测试：`cargo test --locked` **142 passed**；`cargo fmt --check` 干净；clippy bin 22 = 基线无新增；npm check / test / test:py 全绿。
+- ⛔ macOS 编译与真机、Windows 真实 ACL/DNS 异常/并发：`NOT RUN`（见报告「未解决风险」）。
+
 ---
 
 ## 6. 阶段 4：订阅与网络优化

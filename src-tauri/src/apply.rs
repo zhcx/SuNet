@@ -1399,6 +1399,10 @@ fn build_txn_ops(targets: &ApplyTargets, snap: &Snapshot, steps: &[ApplyStep]) -
 /// `is_dhcp=true` 只要求对方也是自动获取（DHCP 下发的地址本身可能变化）；
 /// 手动模式则按地址集合比较（顺序无关）。
 fn dns_family_matches(a: &DnsFamilyState, b: &DnsFamilyState) -> bool {
+    // 任一侧状态未知（读取异常）都不能判定为「已还原」
+    if a.read_error.is_some() || b.read_error.is_some() {
+        return false;
+    }
     if a.is_dhcp {
         return b.is_dhcp;
     }
@@ -2017,22 +2021,27 @@ mod tests {
         let dhcp = DnsFamilyState {
             is_dhcp: true,
             servers: vec!["9.9.9.9".into()],
+            read_error: None,
         };
         let dhcp2 = DnsFamilyState {
             is_dhcp: true,
             servers: vec!["1.2.3.4".into()],
+            read_error: None,
         };
         let manual = DnsFamilyState {
             is_dhcp: false,
             servers: vec!["1.1.1.1".into(), "8.8.8.8".into()],
+            read_error: None,
         };
         let reordered = DnsFamilyState {
             is_dhcp: false,
             servers: vec!["8.8.8.8".into(), "1.1.1.1".into()],
+            read_error: None,
         };
         let diff = DnsFamilyState {
             is_dhcp: false,
             servers: vec!["8.8.4.4".into()],
+            read_error: None,
         };
         assert!(dns_family_matches(&dhcp, &dhcp2));
         assert!(!dns_family_matches(&dhcp, &manual));

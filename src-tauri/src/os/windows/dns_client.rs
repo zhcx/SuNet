@@ -58,6 +58,10 @@ pub struct DnsFamilyState {
     /// true = 自动获取（DHCP），此时 servers 为 DHCP 下发的地址（仅供展示）
     pub is_dhcp: bool,
     pub servers: Vec<String>,
+    /// 读取原始状态失败时的错误描述。`Some` 表示「未知」——绝不能当作自动获取，
+    /// 也不得据此执行覆盖写入（否则会用错误前提清掉用户真实配置）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_error: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -123,12 +127,62 @@ const GAA_FLAGS: u32 = winapi::GAA_FLAG_SKIP_ANYCAST
 /// 官方建议的初始工作缓冲（不足时按返回值扩一倍重试）
 const GAA_BUF_INIT: usize = 15 * 1024;
 
-fn read_manual_dns(guid: &str, family: AddressFamily) -> Option<Vec<String>> {
+/// 读取某协议族的「手动 DNS」原始状态（三态，绝不把异常折叠成 DHCP）：
+/// - `Ok(Some(list))` = 手动配置（静态）
+/// - `Ok(None)` = 自动获取（键不存在 / 无 NameServer 值 / 值为空）
+/// - `Err` = 权限拒绝 / 类型错误 / 其他读取失败 —— 调用方必须中止，不得覆盖写入
+fn read_manual_dns(guid: &str, family: AddressFamily) -> Result<Option<Vec<String>>> {
     let svc = family.reg_service();
     let path = format!(r"SYSTEM\CurrentControlSet\Services\{svc}\Parameters\Interfaces\{guid}");
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let key = hklm.open_subkey_with_flags(path, KEY_READ).ok()?;
-    let ns: String = key.get_value("NameServer").ok()?;
+    let key = match hklm.open_subkey_with_flags(&path, KEY_READ) {
+        Ok(k) => k,
+        // 键不存在 = 该族从未手动配置 → 自动获取（不是错误）
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(2) => {
+            return Ok(None)
+        }
+        Err(e) => {
+            let kind = if e.kind() == std::io::ErrorKind::PermissionDenied
+                || e.raw_os_error() == Some(5)
+            {
+                crate::error::SysErrorKind::PermissionDenied
+            } else {
+                crate::error::SysErrorKind::ReadFailed
+            };
+            return Err(AppError::sys(
+                kind,
+                E4003,
+                format!("读取 {svc} 注册表接口键失败：{e}"),
+            ));
+        }
+    };
+    let ns: String = match key.get_value("NameServer") {
+        Ok(v) => v,
+        // 无该值 = 自动获取
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(2) => {
+            return Ok(None)
+        }
+        Err(e) => {
+            let kind = if e.kind() == std::io::ErrorKind::PermissionDenied
+                || e.raw_os_error() == Some(5)
+            {
+                crate::error::SysErrorKind::PermissionDenied
+            } else {
+                // 类型错误（ERROR_INVALID_DATA=13）等也归入读取失败，绝不当作 DHCP
+                crate::error::SysErrorKind::ReadFailed
+            };
+            return Err(AppError::sys(
+                kind,
+                E4003,
+                format!("读取 {svc} NameServer 值失败（类型或权限异常）：{e}"),
+            ));
+        }
+    };
+    Ok(parse_manual_list(&ns))
+}
+
+/// 逗号分隔的 DNS 列表解析；空串/全空白 → None（自动获取）
+fn parse_manual_list(ns: &str) -> Option<Vec<String>> {
     let list: Vec<String> = ns
         .split(',')
         .map(|s| s.trim().to_string())
@@ -138,6 +192,27 @@ fn read_manual_dns(guid: &str, family: AddressFamily) -> Option<Vec<String>> {
         None
     } else {
         Some(list)
+    }
+}
+
+/// 把读取结果 + GAA 实时列表组装成 DnsFamilyState（静态 / 自动 / 未知 三态）
+fn build_family_state(manual: Result<Option<Vec<String>>>, live: Vec<String>) -> DnsFamilyState {
+    match manual {
+        Ok(Some(s)) => DnsFamilyState {
+            is_dhcp: false,
+            servers: s,
+            read_error: None,
+        },
+        Ok(None) => DnsFamilyState {
+            is_dhcp: true,
+            servers: live,
+            read_error: None,
+        },
+        Err(e) => DnsFamilyState {
+            is_dhcp: false,
+            servers: Vec::new(),
+            read_error: Some(e.to_string()),
+        },
     }
 }
 
@@ -319,28 +394,9 @@ fn enumerate_interfaces() -> Result<Vec<NetInterface>> {
                 }
             });
 
-            let manual4 = read_manual_dns(&guid, AddressFamily::V4);
-            let manual6 = read_manual_dns(&guid, AddressFamily::V6);
-            let v4 = match manual4 {
-                Some(s) => DnsFamilyState {
-                    is_dhcp: false,
-                    servers: s,
-                },
-                None => DnsFamilyState {
-                    is_dhcp: true,
-                    servers: d4,
-                },
-            };
-            let v6 = match manual6 {
-                Some(s) => DnsFamilyState {
-                    is_dhcp: false,
-                    servers: s,
-                },
-                None => DnsFamilyState {
-                    is_dhcp: true,
-                    servers: d6,
-                },
-            };
+            // 三态：静态 / 自动（DHCP）/ 未知（读取异常）。未知绝不能当作 DHCP。
+            let v4 = build_family_state(read_manual_dns(&guid, AddressFamily::V4), d4);
+            let v6 = build_family_state(read_manual_dns(&guid, AddressFamily::V6), d6);
 
             out.push(NetInterface {
                 status: oper_status_text(ad.oper_status),
@@ -544,6 +600,8 @@ fn netsh_reset_args(stack: &str, alias: &str) -> Vec<String> {
 pub fn set(alias: &str, family: AddressFamily, servers: &[String]) -> Result<()> {
     let iface = resolve_alias(alias)?;
     let list = validate_servers(family, servers)?;
+    // 需求 §1.5：先确认原始状态可读，读取异常则拒绝覆盖写入（不把异常当 DHCP）
+    read_manual_dns(&iface.guid, family)?;
     if list.is_empty() {
         return reset(&iface.alias, Some(family));
     }
@@ -561,8 +619,8 @@ pub fn set(alias: &str, family: AddressFamily, servers: &[String]) -> Result<()>
         run_netsh(&cmd)?;
     }
 
-    // 写后回读：不一致必须报失败（组策略刷回场景）
-    let manual = read_manual_dns(&iface.guid, family);
+    // 写后回读：不一致必须报失败（组策略刷回场景）；读取异常同样视为不一致
+    let manual = read_manual_dns(&iface.guid, family)?;
     let ok = match manual {
         Some(actual) => {
             let a: Vec<String> = actual.iter().map(|s| s.to_lowercase()).collect();
@@ -595,12 +653,16 @@ pub fn reset(alias: &str, family: Option<AddressFamily>) -> Result<()> {
         Some(f) => vec![f],
         None => vec![AddressFamily::V4, AddressFamily::V6],
     };
+    // 需求 §1.5：覆盖前先确认各族原始状态可读，读取异常则拒绝写入
+    for f in &families {
+        read_manual_dns(&iface.guid, *f)?;
+    }
     for f in &families {
         run_netsh(&netsh_reset_args(netsh_stack(*f), &iface.alias))?;
     }
 
     for f in &families {
-        if read_manual_dns(&iface.guid, *f).is_some() {
+        if read_manual_dns(&iface.guid, *f)?.is_some() {
             return Err(AppError::coded(E4003).with_detail(format!(
                 "{} 还原后仍存在手动 DNS，可能被组策略限制",
                 f.label()
@@ -729,5 +791,47 @@ mod tests {
             preferred,
             &parse("2408:8756::1234")
         ));
+    }
+
+    /// 三态分类：DHCP / 静态 / 读取异常（未知），且 IPv4/IPv6 各自独立。
+    /// 注：真实注册表读取（含权限拒绝、类型错误）属系统级，标记 NOT RUN。
+    #[test]
+    fn manual_dns_three_state_classification() {
+        assert_eq!(parse_manual_list(""), None);
+        assert_eq!(parse_manual_list("   "), None);
+        assert_eq!(
+            parse_manual_list("1.1.1.1, 8.8.8.8"),
+            Some(vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()])
+        );
+
+        // DHCP：无 NameServer → 自动获取，servers 取实时下发值
+        let dhcp = build_family_state(Ok(None), vec!["9.9.9.9".to_string()]);
+        assert!(dhcp.is_dhcp);
+        assert!(dhcp.read_error.is_none());
+
+        // 静态手动
+        let stat = build_family_state(Ok(Some(vec!["1.1.1.1".to_string()])), vec![]);
+        assert!(!stat.is_dhcp);
+        assert_eq!(stat.servers, vec!["1.1.1.1".to_string()]);
+        assert!(stat.read_error.is_none());
+
+        // 读取异常（权限拒绝）→ 未知：既不是 DHCP，也不得据此覆盖写入
+        let unk = build_family_state(
+            Err(AppError::sys(
+                crate::error::SysErrorKind::PermissionDenied,
+                E4003,
+                "access denied",
+            )),
+            vec![],
+        );
+        assert!(!unk.is_dhcp);
+        assert!(unk.servers.is_empty());
+        assert!(unk.read_error.is_some());
+
+        // 双栈：v4/v6 两族独立分类
+        let v4 = build_family_state(Ok(Some(vec!["1.1.1.1".to_string()])), vec![]);
+        let v6 = build_family_state(Ok(Some(vec!["2400:3200::1".to_string()])), vec![]);
+        assert_eq!(v4.servers, vec!["1.1.1.1".to_string()]);
+        assert_eq!(v6.servers, vec!["2400:3200::1".to_string()]);
     }
 }

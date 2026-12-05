@@ -49,6 +49,9 @@ pub struct DnsFamilyState {
     /// true = 自动获取（DHCP）；macOS 无法按族区分，两族同时为 true
     pub is_dhcp: bool,
     pub servers: Vec<String>,
+    /// 读取原始状态失败时的错误描述。`Some` = 未知，绝不当自动获取，也不得据此覆盖写入。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_error: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -173,6 +176,8 @@ fn enumerate() -> Result<Vec<NetInterface>> {
 
     let mut out = Vec::with_capacity(services.len());
     let mut primary_taken = false;
+    // 主服务判定：优先按真实默认路由（`route -n get default`），而非"第一个未停用服务"
+    let default_dev = default_route_device();
     for s in &services {
         if s.name.is_empty() {
             continue;
@@ -188,15 +193,19 @@ fn enumerate() -> Result<Vec<NetInterface>> {
         } else {
             "Down"
         };
-        // 服务顺序里的第一个未停用服务 = 主服务
-        let has_default_gateway = if !s.disabled && !primary_taken {
-            primary_taken = true;
-            true
-        } else {
-            false
+        // 主服务：有真实默认路由时按路由设备匹配；否则退回"第一个未停用服务"
+        let has_default_gateway = match &default_dev {
+            Some(dev) => !s.disabled && &s.device == dev,
+            None => {
+                if !s.disabled && !primary_taken {
+                    primary_taken = true;
+                    true
+                } else {
+                    false
+                }
+            }
         };
-        let (is_dhcp, servers) = read_dns(&s.name);
-        let (v4, v6) = split_by_family(&servers, is_dhcp);
+        let (v4, v6) = build_family_states(read_dns(&s.name));
         out.push(NetInterface {
             alias: s.name.clone(),
             description: if s.hardware_port.is_empty() {
@@ -342,24 +351,69 @@ fn ifconfig_info(device: &str) -> Option<IfInfo> {
 // 读写 DNS
 // ---------------------------------------------------------------------------
 
-/// 读该服务的 DNS 列表；返回 (是否自动获取, 服务器列表)
-fn read_dns(service: &str) -> (bool, Vec<String>) {
+/// 读该服务的 DNS 列表（三态，绝不把读取失败当 DHCP）：
+/// - `Ok(Some(list))` = 手动配置
+/// - `Ok(None)` = 自动获取（"aren't any DNS Servers" 或空输出）
+/// - `Err` = networksetup 失败 / 退出码非 0 / stderr 有错 —— 必须中止，不得覆盖写入
+fn read_dns(service: &str) -> Result<Option<Vec<String>>> {
     let args = vec!["-getdnsservers".to_string(), service.to_string()];
-    match net::networksetup_soft(&args) {
-        Ok((_, stdout)) => {
-            if stdout.contains("aren't any DNS Servers") {
-                return (true, Vec::new());
-            }
-            let servers: Vec<String> = stdout
-                .lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty() && !l.starts_with("There aren"))
-                .collect();
-            (servers.is_empty(), servers)
-        }
+    let (ok, stdout, stderr) = net::try_run(net::NETWORKSETUP, &args)?;
+    // networksetup 在"未配置 DNS"时也可能返回 0 并打印提示；据此判定自动获取
+    if stdout.contains("aren't any DNS Servers") {
+        return Ok(None);
+    }
+    if !ok {
+        let why = net::first_line(&stderr)
+            .or_else(|| net::first_line(&stdout))
+            .unwrap_or_else(|| "无输出".to_string());
+        return Err(AppError::sys(
+            crate::error::SysErrorKind::ReadFailed,
+            E4001,
+            format!("读取网络服务「{service}」DNS 失败（networksetup 退出码非 0）：{why}"),
+        ));
+    }
+    let servers: Vec<String> = stdout
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty() && !l.starts_with("There aren"))
+        .collect();
+    if servers.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(servers))
+    }
+}
+
+/// 把一次读取结果转成两族的 DnsFamilyState（静态 / 自动 / 未知）
+fn build_family_states(read: Result<Option<Vec<String>>>) -> (DnsFamilyState, DnsFamilyState) {
+    match read {
+        Ok(None) => (
+            DnsFamilyState {
+                is_dhcp: true,
+                servers: Vec::new(),
+                read_error: None,
+            },
+            DnsFamilyState {
+                is_dhcp: true,
+                servers: Vec::new(),
+                read_error: None,
+            },
+        ),
+        Ok(Some(servers)) => split_by_family(&servers, false),
         Err(e) => {
-            log::debug!(target: "dns", "读取 {service} 的 DNS 失败：{e}");
-            (true, Vec::new())
+            let msg = Some(e.to_string());
+            (
+                DnsFamilyState {
+                    is_dhcp: false,
+                    servers: Vec::new(),
+                    read_error: msg.clone(),
+                },
+                DnsFamilyState {
+                    is_dhcp: false,
+                    servers: Vec::new(),
+                    read_error: msg,
+                },
+            )
         }
     }
 }
@@ -379,12 +433,37 @@ fn split_by_family(servers: &[String], is_dhcp: bool) -> (DnsFamilyState, DnsFam
         DnsFamilyState {
             is_dhcp,
             servers: v4,
+            read_error: None,
         },
         DnsFamilyState {
             is_dhcp,
             servers: v6,
+            read_error: None,
         },
     )
+}
+
+/// 从 `route -n get default` 的文本里解析默认路由接口设备名（如 en0）
+fn parse_default_route_interface(text: &str) -> Option<String> {
+    for line in text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("interface:") {
+            let dev = rest.trim();
+            if !dev.is_empty() {
+                return Some(dev.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 真实默认路由对应的接口设备名；查不到（离线/无默认路由）→ None
+fn default_route_device() -> Option<String> {
+    let args = vec!["-n".to_string(), "get".to_string(), "default".to_string()];
+    let (ok, stdout, _) = net::try_run(net::ROUTE, &args).ok()?;
+    if !ok {
+        return None;
+    }
+    parse_default_route_interface(&stdout)
 }
 
 fn write_dns(service: &str, list: &[String]) -> Result<()> {
@@ -441,7 +520,8 @@ pub fn get(alias: &str) -> Result<DnsState> {
 /// 写入某一协议族的 DNS（另一族保持原样；空列表 = 该族回到自动获取）
 pub fn set(alias: &str, family: AddressFamily, servers: &[String]) -> Result<()> {
     let iface = resolve_alias(alias)?;
-    let (_, current) = read_dns(&iface.alias);
+    // 读取失败必须中止（不能把读取失败当 DHCP 后合并覆盖）
+    let current = read_dns(&iface.alias)?.unwrap_or_default();
     let mut next: Vec<String> = servers
         .iter()
         .map(|s| s.trim().to_string())
@@ -459,7 +539,7 @@ pub fn set(alias: &str, family: AddressFamily, servers: &[String]) -> Result<()>
     invalidate_cache();
 
     // 回读校验：与 §3.3 的「写完必回读」一致，不一致宁可报错也不假装成功
-    let (_, after) = read_dns(&iface.alias);
+    let after = read_dns(&iface.alias)?.unwrap_or_default();
     let expect: Vec<String> = next.iter().filter(|s| family.matches(s)).cloned().collect();
     let actual: Vec<String> = after
         .iter()
@@ -633,5 +713,37 @@ Device: en1
         assert!(is_virtual_device("awdl0"));
         assert!(!is_virtual_device("en0"));
         assert!(!is_virtual_device("bridge0"));
+    }
+
+    /// 读取三态：自动 / 静态 / 读取失败（未知），未知绝不当自动获取。
+    /// 注：真实 networksetup（Wi-Fi/Ethernet/VPN/多网卡）属系统级，标记 NOT RUN。
+    #[test]
+    fn read_state_three_way_classification() {
+        let (a4, a6) = build_family_states(Ok(None));
+        assert!(a4.is_dhcp && a6.is_dhcp && a4.read_error.is_none());
+
+        let (s4, s6) = build_family_states(Ok(Some(vec![
+            "1.1.1.1".to_string(),
+            "2400:3200::1".to_string(),
+        ])));
+        assert!(!s4.is_dhcp && s4.servers == vec!["1.1.1.1".to_string()]);
+        assert!(!s6.is_dhcp && s6.servers == vec!["2400:3200::1".to_string()]);
+        assert!(s4.read_error.is_none() && s6.read_error.is_none());
+
+        let (u4, u6) = build_family_states(Err(AppError::sys(
+            crate::error::SysErrorKind::ReadFailed,
+            E4001,
+            "boom",
+        )));
+        assert!(!u4.is_dhcp && u4.read_error.is_some());
+        assert!(!u6.is_dhcp && u6.read_error.is_some());
+    }
+
+    #[test]
+    fn default_route_interface_parsed() {
+        let text =
+            "   route to: default\ndestination: default\ninterface: en0\n    flags: <UP,GATEWAY>\n";
+        assert_eq!(parse_default_route_interface(text), Some("en0".to_string()));
+        assert_eq!(parse_default_route_interface("no route\n"), None);
     }
 }

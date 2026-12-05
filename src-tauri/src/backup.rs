@@ -137,12 +137,28 @@ fn capture_dns(aliases: &[String]) -> Result<Vec<DnsInterfaceSnapshot>> {
     let mut dns = Vec::new();
     for alias in aliases {
         match dns_client::get(alias) {
-            Ok(state) => dns.push(DnsInterfaceSnapshot {
-                interface_alias: state.interface_alias,
-                interface_guid: state.interface_guid,
-                v4: state.v4,
-                v6: state.v6,
-            }),
+            Ok(state) => {
+                // 若某族原始状态读取失败（read_error=Some），属「未知」——绝不能当作
+                // 自动获取后继续写入，否则回滚失去依据。任一族未知都中止整个事务。
+                if let Some(err) = state
+                    .v4
+                    .read_error
+                    .as_deref()
+                    .or(state.v6.read_error.as_deref())
+                {
+                    return Err(
+                        crate::error::AppError::coded(crate::error::E4003).with_detail(format!(
+                            "网卡「{alias}」的 DNS 原始状态读取异常（未知），已中止写入：{err}"
+                        )),
+                    );
+                }
+                dns.push(DnsInterfaceSnapshot {
+                    interface_alias: state.interface_alias,
+                    interface_guid: state.interface_guid,
+                    v4: state.v4,
+                    v6: state.v6,
+                });
+            }
             Err(e) => {
                 return Err(
                     crate::error::AppError::coded(crate::error::E4003).with_detail(format!(

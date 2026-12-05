@@ -15,6 +15,7 @@ use std::process::Command;
 pub const NETWORKSETUP: &str = "/usr/sbin/networksetup";
 pub const SCUTIL: &str = "/usr/sbin/scutil";
 pub const IFCONFIG: &str = "/sbin/ifconfig";
+pub const ROUTE: &str = "/sbin/route";
 pub const LAUNCHCTL: &str = "/bin/launchctl";
 pub const OSASCRIPT: &str = "/usr/bin/osascript";
 pub const SW_VERS: &str = "/usr/bin/sw_vers";

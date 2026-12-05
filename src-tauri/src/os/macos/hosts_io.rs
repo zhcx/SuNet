@@ -26,46 +26,105 @@ pub fn replace_atomic(path: &Path, bytes: &[u8]) -> Result<bool> {
     let dir = path
         .parent()
         .ok_or_else(|| AppError::coded(E2001).with_detail("hosts 路径没有父目录"))?;
-    let tmp = dir.join(format!("hosts.tmp.{}", std::process::id()));
+    // 唯一临时名（不用固定 hosts.tmp.<pid>，防两次并发/残留冲突）
+    let tmp = dir.join(format!("hosts.tmp.{}", uuid::Uuid::new_v4()));
+    // 先记录原文件属主/权限，替换后按原样还原（保留原有权限和属主信息）
+    let original = std::fs::metadata(path).ok().map(|m| {
+        use std::os::unix::fs::MetadataExt;
+        (m.uid(), m.gid(), m.mode() & 0o777)
+    });
 
     let write_tmp = || -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()
     };
     write_tmp().map_err(|e| {
-        AppError::coded(E2001).with_detail(format!(
-            "写临时文件 {} 失败：{e}（需要管理员权限）",
-            tmp.display()
-        ))
+        AppError::sys(
+            AppError::io_kind(&e),
+            E2001,
+            format!("写临时文件 {} 失败：{e}（需要管理员权限）", tmp.display()),
+        )
     })?;
 
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(AppError::coded(E2001).with_detail(format!(
-            "替换 {} 失败：{e}（需要管理员权限）",
-            path.display()
-        )));
+        return Err(AppError::sys(
+            AppError::io_kind(&e),
+            E2001,
+            format!("替换 {} 失败：{e}（需要管理员权限）", path.display()),
+        ));
     }
 
-    fix_ownership(path);
+    // 权限修复失败必须向上报错，不得在失败时仍返回成功
+    fix_ownership(path, original)?;
     Ok(false)
 }
 
-/// 把 /etc/hosts 的属主与权限修正为 `root:wheel 0644`
-fn fix_ownership(path: &Path) {
+/// 把 hosts 的属主与权限还原为原文件值（缺省 root:wheel 0644）。
+///
+/// chown / chmod 失败必须返回错误（不再只 warn）；最后回读 metadata 校验一致，
+/// 不一致报 VerificationFailed。`original = (uid, gid, mode)`。
+fn fix_ownership(path: &Path, original: Option<(u32, u32, u32)>) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
-    let c = match std::ffi::CString::new(path.as_os_str().as_bytes()) {
-        Ok(c) => c,
-        Err(_) => return, // 路径含 NUL，不可能出现在真实路径里
-    };
+    use std::os::unix::fs::MetadataExt;
+    let (uid, gid, mode) = original.unwrap_or((0, 0, 0o644));
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        AppError::sys(
+            crate::error::SysErrorKind::WriteFailed,
+            E2001,
+            "hosts 路径含 NUL 字节",
+        )
+    })?;
     unsafe {
-        // wheel 的 gid = 0
-        if libc::chown(c.as_ptr(), 0, 0) != 0 {
-            log::warn!(target: "hosts", "chown({}) 失败（errno {}）", path.display(), *libc::__error());
+        if libc::chown(c.as_ptr(), uid, gid) != 0 {
+            return Err(AppError::sys(
+                crate::error::SysErrorKind::PermissionDenied,
+                E2001,
+                format!(
+                    "chown({}) 失败（errno {}）",
+                    path.display(),
+                    *libc::__error()
+                ),
+            ));
         }
-        if libc::chmod(c.as_ptr(), 0o644) != 0 {
-            log::warn!(target: "hosts", "chmod({}) 失败（errno {}）", path.display(), *libc::__error());
+        if libc::chmod(c.as_ptr(), mode) != 0 {
+            return Err(AppError::sys(
+                crate::error::SysErrorKind::PermissionDenied,
+                E2001,
+                format!(
+                    "chmod({}) 失败（errno {}）",
+                    path.display(),
+                    *libc::__error()
+                ),
+            ));
         }
     }
+    // 回读验证
+    let m = std::fs::metadata(path).map_err(|e| {
+        AppError::sys(
+            AppError::io_kind(&e),
+            E2001,
+            format!("回读 {} 元数据失败：{e}", path.display()),
+        )
+    })?;
+    if m.uid() != uid || m.gid() != gid || (m.mode() & 0o777) != mode {
+        return Err(AppError::sys(
+            crate::error::SysErrorKind::VerificationFailed,
+            E2001,
+            format!(
+                "hosts 属主/权限回读不一致：期望 {}:{} {:o}，实际 {}:{} {:o}",
+                uid,
+                gid,
+                mode,
+                m.uid(),
+                m.gid(),
+                m.mode() & 0o777
+            ),
+        ));
+    }
+    Ok(())
 }

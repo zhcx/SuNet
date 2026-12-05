@@ -74,12 +74,45 @@ pub fn text(code: &str) -> &'static str {
     }
 }
 
+/// 系统操作错误类别（阶段 3 统一错误模型 §5）。
+///
+/// 用「类别」承载根因，避免用宽泛字符串把「权限不足 / 不存在 / 读取失败」
+/// 混成同一种失败（那正是旧实现把"读不到"当成"自动获取"的根源）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SysErrorKind {
+    PermissionDenied,
+    NotFound,
+    Unsupported,
+    ReadFailed,
+    WriteFailed,
+    VerificationFailed,
+    RollbackFailed,
+}
+
+impl SysErrorKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SysErrorKind::PermissionDenied => "PermissionDenied",
+            SysErrorKind::NotFound => "NotFound",
+            SysErrorKind::Unsupported => "Unsupported",
+            SysErrorKind::ReadFailed => "ReadFailed",
+            SysErrorKind::WriteFailed => "WriteFailed",
+            SysErrorKind::VerificationFailed => "VerificationFailed",
+            SysErrorKind::RollbackFailed => "RollbackFailed",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppError {
     pub code: String,
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// 系统操作错误类别（非系统操作类错误为 None）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 impl AppError {
@@ -88,6 +121,7 @@ impl AppError {
             code: code.to_string(),
             message: message.into(),
             detail: None,
+            kind: None,
         }
     }
 
@@ -97,6 +131,28 @@ impl AppError {
             code: code.to_string(),
             message: text(code).to_string(),
             detail: None,
+            kind: None,
+        }
+    }
+
+    /// 系统操作错误：显式带上类别与子系统错误码，detail 前加 `[类别]` 便于日志/报告检索。
+    pub fn sys(kind: SysErrorKind, code: &str, detail: impl Into<String>) -> Self {
+        Self {
+            code: code.to_string(),
+            message: text(code).to_string(),
+            detail: Some(format!("[{}] {}", kind.as_str(), detail.into())),
+            kind: Some(kind.as_str().to_string()),
+        }
+    }
+
+    /// 从 `std::io::Error` 归类为系统操作错误类别（供平台层统一使用）。
+    pub fn io_kind(e: &std::io::Error) -> SysErrorKind {
+        use std::io::ErrorKind::*;
+        match e.kind() {
+            PermissionDenied => SysErrorKind::PermissionDenied,
+            NotFound => SysErrorKind::NotFound,
+            Unsupported => SysErrorKind::Unsupported,
+            _ => SysErrorKind::ReadFailed,
         }
     }
 
@@ -110,6 +166,7 @@ impl AppError {
             code: E0000.to_string(),
             message: "内部错误".to_string(),
             detail: Some(detail.into()),
+            kind: None,
         }
     }
 
