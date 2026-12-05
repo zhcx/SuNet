@@ -1,0 +1,7 @@
+# 统一换行，避免平台差异破坏“按字节计算哈希”的内嵌资源完整性校验。
+#
+# src-tauri/resources/netopt/*.py 在编译期以 include_str! 内嵌，并在运行时按
+# 文件字节的 SHA-256 与 SCRIPT_MANIFEST 比对。若 Windows 检出把这些文件转成
+# CRLF，字节变化会导致哈希不匹配、运行时就绪自检（ensure_scripts）失败。
+# 因此强制这些源码在仓库与检出中始终为 LF。
+*.py text eol=lf
