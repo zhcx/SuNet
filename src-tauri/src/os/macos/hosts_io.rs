@@ -91,7 +91,7 @@ fn fix_ownership(path: &Path, original: Option<(u32, u32, u32)>) -> Result<()> {
                 ),
             ));
         }
-        if libc::chmod(c.as_ptr(), mode) != 0 {
+        if libc::chmod(c.as_ptr(), mode as libc::mode_t) != 0 {
             return Err(AppError::sys(
                 crate::error::SysErrorKind::PermissionDenied,
                 E2001,

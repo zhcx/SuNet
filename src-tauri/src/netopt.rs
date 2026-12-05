@@ -19,7 +19,7 @@
 use crate::error::{AppError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 /// 巡检超时：DNS / IPv6 探测单项就有 1.5 秒级的等待，留足余量
@@ -278,6 +278,7 @@ fn elevated_python_candidates() -> Vec<String> {
 #[cfg(target_os = "windows")]
 fn elevated_python_candidates() -> Vec<String> {
     use std::os::windows::fs::MetadataExt;
+    use std::path::PathBuf;
 
     let mut out = Vec::new();
     let mut roots = Vec::new();
