@@ -258,12 +258,13 @@ jobs:
         shell: bash
         run: |
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # 先删旧资产再切草稿：切为草稿后 /releases/tags/{tag} REST 接口会返回 404
+            gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].id' |
+              while read -r id; do
+                [ -n "$id" ] && gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${id}"
+              done
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft \
               --title "速网 SuNet $TAG" --notes-file release-notes.md
-            gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq '.assets[].id' |
-              while read -r id; do
-                gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${id}"
-              done
           else
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
               --title "速网 SuNet $TAG" --notes-file release-notes.md

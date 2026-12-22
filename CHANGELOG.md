@@ -23,6 +23,24 @@
 
 - Rust 测试 119 → 144（+25）；Python 27 → 32（+5）；UI 回归 14 → 19（+5）。
 
+## [0.0.9] - 2026-12-22
+
+### 优化与代理能力提升（含 NAS 远端代理适配）
+
+- **NAS / 局域网远端代理自适应探测**：本机回环保持 `800ms` 快速失败，非回环地址自动放宽至 `2500ms`；多协议并发探测按主机名去重并共享一次 DNS 解析；区分「端口不可达」与「端口可达但协议握手/上游响应超时」。
+- **跨平台自动绕过代理主机自身**：抽离并复用 `os::proxy_addr::ensure_proxy_hosts_bypassed()`，Windows 写入 `ProxyOverride` 前与 macOS 一样自动补齐代理落点 host，防止自环与代理套代理。
+- **混合端口快捷同步**：代理设置页新增「同 HTTP」按钮，一键将 HTTP 地址与端口同步填入 HTTPS / SOCKS；修复前端 `splitEp()` 对 IPv6（`[::1]:7890` 与裸 `::1`）的拆分问题。
+- **性能优化**：`probe.rs` IP 字面量零线程直通、`read_until` 改为分块缓冲、`socks_probe` 固定栈数组、`probe_internet` 并发探测；macOS `write_manual` 复用并发快照避免重复读取网络服务；`hosts_file.rs` 零拷贝换行归一化与轻量统计计数；`subscribe.rs` 解析提前 fail-fast、提交索引由 O(N×M) 降为 O(N+M)。
+
+### 修复
+
+- **修复「仍然开启（`force: true`）」被复检回滚**：接通 `strict_verify`，强制开启时正确跳过协议复检回滚；前置探测已通过且回读一致时不再重复第二轮直连探测。
+- **修复 Release 工作流复用已有标签时 404**：`release.yml` 改为先用 `gh release view --json assets` 获取并删除旧资产，再将 Release 设为草稿，避免草稿状态下 REST `/releases/tags/{tag}` 接口返回 404。
+
+### 其他
+
+- 版本号 0.0.8 → 0.0.9。
+
 ## [0.0.8] - 2026-12-05
 
 ### 修复
