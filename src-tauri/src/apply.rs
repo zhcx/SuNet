@@ -448,7 +448,7 @@ pub fn apply(state: &AppState, targets: &ApplyTargets, reason: &str) -> Result<A
     }
 
     // ── Verify：代理配置回读 + 协议级复检 ──
-    if failure.is_none() {
+    if failure.is_none() && targets.strict_verify {
         if let Some(p) = proxy_plan.as_ref() {
             let enabled_manual = matches!(&p.write, ProxyWrite::Manual(m) if m.enable);
             if enabled_manual {
@@ -457,10 +457,14 @@ pub fn apply(state: &AppState, targets: &ApplyTargets, reason: &str) -> Result<A
                     .rev()
                     .find(|s| s.kind == "proxy")
                     .is_some_and(|s| s.verified);
-                let result = if readback_ok {
-                    verify_manual_proxy_protocols(&p.write)
-                } else {
+                let result = if !readback_ok {
                     Err(AppError::coded(E3002).with_detail("代理写入后回读不一致，已自动回滚"))
+                } else if p.pre_probed() {
+                    // 前置探测刚刚已经通过了相同的直连协议握手，回读也已确认系统配置一致，
+                    // 不再重复发一轮外部请求，避免每次开启代理耗时翻倍。
+                    Ok(())
+                } else {
+                    verify_manual_proxy_protocols(&p.write)
                 };
                 if let Err(e) = result {
                     steps.push(step_soft(
@@ -469,7 +473,14 @@ pub fn apply(state: &AppState, targets: &ApplyTargets, reason: &str) -> Result<A
                     ));
                     failure = Some(e);
                 } else {
-                    steps.push(step_ok("verify", "代理协议复检通过"));
+                    steps.push(step_ok(
+                        "verify",
+                        if p.pre_probed() {
+                            "代理回读与前置协议探测均已通过"
+                        } else {
+                            "代理协议复检通过"
+                        },
+                    ));
                 }
             }
         }
@@ -761,6 +772,13 @@ struct ProxyPlan {
     report: ProxyReport,
 }
 
+impl ProxyPlan {
+    /// 前置协议级探测是否已经通过（开启代理时 `probe=true` 会先执行并失败即中止）
+    fn pre_probed(&self) -> bool {
+        matches!(self.report, ProxyReport::Enabled { probe: true, .. })
+    }
+}
+
 impl ProxyWrite {
     /// macOS 的 networksetup 要 root；Windows 写 HKCU 不需要（见 `os::system_proxy`）
     fn needs_root(&self) -> bool {
@@ -846,52 +864,57 @@ fn validate_endpoint(label: Option<&str>, e: &ProxyEndpoint) -> Result<()> {
     Ok(())
 }
 
-/// 前置连通性自检：没有这一条，这个功能会造成全网中断（§3.4）
-fn probe_endpoint(label: Option<&str>, e: &ProxyEndpoint) -> Result<()> {
-    let protocol = match label {
+fn protocol_for_label(label: Option<&str>) -> probe::ProxyProtocol {
+    match label {
         Some("HTTPS") => probe::ProxyProtocol::Https,
         Some("SOCKS") => probe::ProxyProtocol::Socks,
         _ => probe::ProxyProtocol::Http,
-    };
-    if probe::probe_proxy_protocol(protocol, e.host.trim(), e.port, probe::PROXY_PROBE_TIMEOUT) {
-        return Ok(());
     }
-    let what = match label {
-        Some(l) => format!("（{l} 代理）"),
-        None => String::new(),
-    };
-    Err(AppError::coded(E3001).with_detail(format!(
-        "无法通过 {} 协议连接到 {}:{}{what}，开启后使用该协议的应用可能无法联网。请先启动代理软件，或检查地址和端口。",
-        protocol.label(),
-        e.host.trim(),
-        e.port
-    )))
 }
 
-/// 逐协议并发探测，失败时按 HTTP → HTTPS → SOCKS 的顺序报**第一个**失败的协议。
-///
-/// 串行探测最坏是 3 × 800ms（三个协议都没起来时）—— 用户点一次"开启"要等
-/// 2.4 秒才看到那句"无法连接到…"，而这期间界面只有一个忙碌态。并发之后
-/// 墙钟压到单次探测的上限，报告出来的仍是第一处问题（顺序由参数决定，
-/// 不能让"谁先失败"取决于调度，否则同样的配置每次报的协议都可能不同）。
+/// 逐协议并发探测（按主机去重 DNS 解析，局域网 / NAS 地址自动放宽超时），
+/// 失败时按 HTTP → HTTPS → SOCKS 的顺序报**第一个**失败的协议。
 fn probe_endpoints(endpoints: &[(Option<&'static str>, ProxyEndpoint)]) -> Result<()> {
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = endpoints
-            .iter()
-            .map(|(label, e)| scope.spawn(move || (*label, e, probe_endpoint(*label, e))))
-            .collect();
-        // join 顺序 = endpoints 顺序 = 报告的优先级
-        for h in handles {
-            match h.join() {
-                Ok((_, _, Err(e))) => return Err(e),
-                Ok(_) => {}
-                Err(_) => {
-                    return Err(AppError::internal("代理探测线程异常终止"));
-                }
-            }
+    let items: Vec<(probe::ProxyProtocol, &str, u16, Duration)> = endpoints
+        .iter()
+        .map(|(label, e)| {
+            let host = e.host.trim();
+            (
+                protocol_for_label(*label),
+                host,
+                e.port,
+                probe::probe_timeout_for_host(host),
+            )
+        })
+        .collect();
+    let outcomes = probe::probe_endpoints_detailed(&items);
+    for ((label, e), outcome) in endpoints.iter().zip(outcomes.into_iter()) {
+        if outcome.ok {
+            continue;
         }
-        Ok(())
-    })
+        let protocol = protocol_for_label(*label);
+        let what = match label {
+            Some(l) => format!("（{l} 代理）"),
+            None => String::new(),
+        };
+        let detail = if outcome.tcp_connected {
+            format!(
+                "端口 {}:{} 可达，但 {} 协议握手或上游响应失败/超时{what}。请检查代理协议类型、是否需要鉴权，或代理端（如 NAS）的外网连通性。",
+                e.host.trim(),
+                e.port,
+                protocol.label()
+            )
+        } else {
+            format!(
+                "无法通过 {} 协议连接到 {}:{}{what}，开启后使用该协议的应用可能无法联网。请先启动代理软件，或检查地址和端口。",
+                protocol.label(),
+                e.host.trim(),
+                e.port
+            )
+        };
+        return Err(AppError::coded(E3001).with_detail(detail));
+    }
+    Ok(())
 }
 
 /// 写入后的协议级复检：直接外网探测不能证明系统代理可用，必须实际走
@@ -919,22 +942,27 @@ fn verify_manual_proxy_protocols(write: &ProxyWrite) -> Result<()> {
         endpoints.push((protocol, host, port));
     }
     let owned: Vec<(probe::ProxyProtocol, String, u16)> = endpoints;
-    let refs: Vec<(probe::ProxyProtocol, &str, u16)> = owned
+    let items: Vec<(probe::ProxyProtocol, &str, u16, Duration)> = owned
         .iter()
-        .map(|(protocol, host, port)| (*protocol, host.as_str(), *port))
+        .map(|(protocol, host, port)| {
+            (
+                *protocol,
+                host.as_str(),
+                *port,
+                probe::probe_timeout_for_host(host).max(Duration::from_millis(1000)),
+            )
+        })
         .collect();
-    // 写入刚生效的瞬间，系统网络栈 / 代理进程可能有短暂抖动：单次 800ms 探测
-    // 失败就整单回滚过于敏感（点「切换」时偶发误判，把可用的代理回滚掉）。
-    // 这里做 3 轮、轮间 300ms 的重试，任一协议在某一轮全部通过即视为通过；
-    // 真正不可用的代理仍会在约 3 秒后失败，不改变「绝不把系统留在坏代理上」的安全语义。
-    let probe_timeout = std::time::Duration::from_millis(1000);
+    // 写入刚生效的瞬间，系统网络栈 / 代理进程可能有短暂抖动：单次探测失败就
+    // 整单回滚过于敏感。这里做 3 轮、轮间 300ms 的重试，并复用同一主机的 DNS 解析；
+    // 局域网 / NAS 地址按自适应超时（2500ms）放宽，避免公网出口慢误判回滚。
     let mut last_failed: Option<usize> = None;
     for round in 0..3 {
         if round > 0 {
             std::thread::sleep(std::time::Duration::from_millis(300));
         }
-        let results = probe::probe_endpoints_protocol(&refs, probe_timeout);
-        match results.iter().position(|ok| !ok) {
+        let results = probe::probe_endpoints_detailed(&items);
+        match results.iter().position(|o| !o.ok) {
             None => return Ok(()),
             Some(index) => last_failed = Some(index),
         }

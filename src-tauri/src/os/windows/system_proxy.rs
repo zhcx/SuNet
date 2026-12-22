@@ -232,13 +232,35 @@ pub fn write_manual(p: &crate::os::ManualProxy) -> Result<()> {
     key.set_value("ProxyServer", &join_server(p))
         .map_err(|e| crate::error::AppError::new(E3003, format!("写入 ProxyServer 失败：{e}")))?;
     if !p.bypass.trim().is_empty() {
-        key.set_value("ProxyOverride", &p.bypass).map_err(|e| {
+        let bypass = bypass_with_proxy_hosts(p);
+        key.set_value("ProxyOverride", &bypass).map_err(|e| {
             crate::error::AppError::new(E3003, format!("写入 ProxyOverride 失败：{e}"))
         })?;
     }
     key.set_value("ProxyEnable", &1u32)
         .map_err(|e| crate::error::AppError::new(E3003, format!("写入 ProxyEnable 失败：{e}")))?;
     Ok(())
+}
+
+/// 将本次代理落点的主机名/IP 补入绕过列表，确保局域网 NAS 或自定义域名自身始终直连。
+fn bypass_with_proxy_hosts(p: &crate::os::ManualProxy) -> String {
+    let mut hosts: Vec<String> = Vec::new();
+    for raw in [
+        Some(p.http.as_str()),
+        p.https.as_deref(),
+        p.socks.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some((host, _)) = crate::os::proxy_addr::parse(raw) {
+            if !host.is_empty() {
+                hosts.push(host);
+            }
+        }
+    }
+    let refs: Vec<&str> = hosts.iter().map(String::as_str).collect();
+    crate::os::proxy_addr::ensure_proxy_hosts_bypassed(&p.bypass, &refs)
 }
 
 /// 完整写回（含 PAC），用于快照还原
@@ -554,5 +576,22 @@ mod tests {
             st.endpoints(),
             vec![("HTTP", "127.0.0.1:7890"), ("SOCKS", "127.0.0.1:1080")]
         );
+    }
+
+    #[test]
+    fn windows_bypass_includes_remote_nas_host() {
+        let p = crate::os::ManualProxy {
+            enable: true,
+            http: "nas.home:7890".into(),
+            https: Some("100.64.0.10:7891".into()),
+            socks: Some("192.168.1.50:1080".into()),
+            bypass: "localhost;127.*;192.168.*;<local>".into(),
+            disable_pac: false,
+        };
+        let out = bypass_with_proxy_hosts(&p);
+        assert!(out.split(';').any(|t| t == "nas.home"), "{out}");
+        assert!(out.split(';').any(|t| t == "100.64.0.10"), "{out}");
+        // 192.168.1.50 已被 192.168.* 覆盖，不重复追加
+        assert!(!out.split(';').any(|t| t == "192.168.1.50"), "{out}");
     }
 }

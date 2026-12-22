@@ -180,6 +180,11 @@ pub fn parse_content(text: &str) -> Result<(Vec<HostsEntry>, Vec<String>)> {
             continue;
         }
         total_lines += 1;
+        if total_lines > MAX_ENTRIES {
+            return Err(AppError::coded(E6003).with_detail(format!(
+                "单源条目数超过上限 {MAX_ENTRIES}，已整源拒绝（不悄悄截断）"
+            )));
+        }
         if line.len() > MAX_LINE_LEN {
             rejected.push(format!("超长行（>{} 字符）", MAX_LINE_LEN));
             continue;
@@ -194,7 +199,12 @@ pub fn parse_content(text: &str) -> Result<(Vec<HostsEntry>, Vec<String>)> {
             rejected.push("含通配符的行（本工具只做精确映射）".into());
             continue;
         }
-        if line.contains(|c: char| "[](){}|+?^$\\".contains(c)) {
+        if line.contains(|c: char| {
+            matches!(
+                c,
+                '[' | ']' | '(' | ')' | '{' | '}' | '|' | '+' | '?' | '^' | '$' | '\\'
+            )
+        }) {
             rejected.push(format!("含正则元字符的行：{}", truncate(line)));
             continue;
         }
@@ -242,11 +252,6 @@ pub fn parse_content(text: &str) -> Result<(Vec<HostsEntry>, Vec<String>)> {
         });
     }
 
-    if total_lines > MAX_ENTRIES {
-        return Err(AppError::coded(E6003).with_detail(format!(
-            "单源条目数 {total_lines} 超过上限 {MAX_ENTRIES}，已整源拒绝（不悄悄截断）"
-        )));
-    }
     Ok((entries, rejected))
 }
 
@@ -566,17 +571,20 @@ pub fn commit(state: &AppState, source_id: &str, include_sensitive: bool) -> Res
         .collect();
     entries.retain(|e| !removed.contains(&e.hostname.to_ascii_lowercase()));
 
-    // 修改：敏感项需显式接受，否则保留旧值
+    // 修改：敏感项需显式接受，否则保留旧值（建索引避免 O(N×M) 扫描与重复分配）
+    let entry_index: std::collections::HashMap<String, usize> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.hostname.to_ascii_lowercase(), i))
+        .collect();
     let mut changed_applied = 0usize;
     for ch in &staged.changed {
         if ch.sensitive && !include_sensitive {
             continue;
         }
         let key = ch.after.hostname.to_ascii_lowercase();
-        if let Some(slot) = entries
-            .iter_mut()
-            .find(|e| e.hostname.to_ascii_lowercase() == key)
-        {
+        if let Some(&idx) = entry_index.get(&key) {
+            let slot = &mut entries[idx];
             slot.ip = ch.after.ip.clone();
             slot.comment = ch.after.comment.clone();
             changed_applied += 1;

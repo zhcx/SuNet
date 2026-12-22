@@ -12,8 +12,24 @@ export async function renderProxy(root: HTMLElement, ctx: TabCtx): Promise<void>
   // 逐协议落点：三个协议都**可选**（留空 = 关闭该协议，两平台三个开关互相独立），至少要填一个
   const splitEp = (v?: string | null) => {
     if (!v) return { host: "", port: "" };
-    const i = v.lastIndexOf(":");
-    return i <= 0 ? { host: v, port: "" } : { host: v.slice(0, i), port: v.slice(i + 1) };
+    const s = v.trim();
+    if (!s) return { host: "", port: "" };
+    if (s.startsWith("[")) {
+      const end = s.indexOf("]");
+      if (end > 0) {
+        const host = s.slice(0, end + 1);
+        const tail = s.slice(end + 1).trim();
+        const port = tail.startsWith(":") ? tail.slice(1).trim() : "";
+        return { host, port };
+      }
+      return { host: s, port: "" };
+    }
+    // Bare IPv6 address (contains multiple colons without brackets) has no port suffix.
+    const first = s.indexOf(":");
+    const last = s.lastIndexOf(":");
+    if (first === -1) return { host: s, port: "" };
+    if (first !== last) return { host: s, port: "" };
+    return { host: s.slice(0, last), port: s.slice(last + 1) };
   };
   // 兼容旧版只记录原始 ProxyServer 的状态；先按协议解析，再拆地址与端口。
   // SOCKS / HTTPS 的落点不能回填到 HTTP，也不能把 socks= 前缀当成主机名。
@@ -47,11 +63,12 @@ export async function renderProxy(root: HTMLElement, ctx: TabCtx): Promise<void>
         </div>
       </div>
 
-      ${true ? `<div class="field-grid">
+      <div class="field-grid">
         <span>HTTP 代理</span>
         <div style="display:flex;gap:8px">
           <input type="text" id="px-host" value="${ui.esc(host)}" placeholder="留空 = 不启用；IPv6 写 ::1 或 [::1]" />
           <input type="number" id="px-port" min="1" max="65535" value="${ui.esc(port)}" placeholder="7890" style="width:120px" />
+          <button type="button" class="ghost" id="px-sync-http" title="适合 NAS 混合端口：把 HTTP 的地址和端口同步到 HTTPS 与 SOCKS">同 HTTP</button>
         </div>
         <span>HTTPS 代理</span>
         <div style="display:flex;gap:8px">
@@ -65,7 +82,7 @@ export async function renderProxy(root: HTMLElement, ctx: TabCtx): Promise<void>
         </div>
         <span>绕过列表</span>
         <input type="text" id="px-bypass" value="${ui.esc(bypass)}" />
-      </div>` : ""}
+      </div>
 
       <div style="margin:12px 0">
         <label class="row"><input type="checkbox" id="px-probe" ${view.probe_before_enable ? "checked" : ""} />
@@ -178,6 +195,24 @@ export async function renderProxy(root: HTMLElement, ctx: TabCtx): Promise<void>
 
   root.querySelectorAll<HTMLInputElement>(".field-grid input").forEach((input) => {
     input.addEventListener("input", saveForm);
+  });
+  root.querySelector("#px-sync-http")?.addEventListener("click", () => {
+    const h = val("#px-host").trim();
+    const p = val("#px-port").trim();
+    if (!h || !p) {
+      ui.toast("warn", "请先填写 HTTP 代理的地址与端口", "再点击「同 HTTP」同步到 HTTPS / SOCKS");
+      return;
+    }
+    const setVal = (sel: string, v: string) => {
+      const el = root.querySelector<HTMLInputElement>(sel);
+      if (el) el.value = v;
+    };
+    setVal("#px-https-host", h);
+    setVal("#px-https-port", p);
+    setVal("#px-socks-host", h);
+    setVal("#px-socks-port", p);
+    saveForm();
+    ui.toast("info", "已同步混合端口", `HTTPS 与 SOCKS 已设为 ${h}:${p}`);
   });
   root.querySelector("#px-clear-draft")?.addEventListener("click", () => {
     clearStoredDraft();

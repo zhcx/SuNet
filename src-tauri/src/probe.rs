@@ -10,10 +10,35 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
-/// 默认探测超时（§3.4：800ms）
+/// 默认探测超时（本机回环，§3.4：800ms）
 pub const PROXY_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
+/// 非回环（局域网 / NAS / 远端）代理探测超时。
+///
+/// 协议级探测会经由代理访问外部目标（如 example.com），对 NAS 场景还包含
+/// 域名解析（.local / mDNS）、Wi-Fi 抖动、容器唤醒以及 NAS 到公网的往返耗时，
+/// 800ms 容易误判为不可用。
+pub const REMOTE_PROXY_PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
 /// 开启后的外网复检超时（§3.4 第 4 步：5 秒内不通 → 提示）
 pub const INTERNET_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 判断主机是否指向本机回环（localhost / 127.0.0.0/8 / ::1，兼容方括号 IPv6）
+pub fn is_loopback_host(host: &str) -> bool {
+    let h = crate::os::proxy_addr::strip_brackets(host);
+    if h.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    h.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// 按目标地址自适应选择探测超时：本机 800ms 快速失败，局域网 / NAS / 远端 2500ms。
+pub fn probe_timeout_for_host(host: &str) -> Duration {
+    if is_loopback_host(host) {
+        PROXY_PROBE_TIMEOUT
+    } else {
+        REMOTE_PROXY_PROBE_TIMEOUT
+    }
+}
 
 /// 主机名合法性（形状校验；与写前校验共用同一份规则，见
 /// [`crate::os::proxy_addr::host_ok`]）。
@@ -35,8 +60,18 @@ fn host_shape_ok(host: &str) -> bool {
 /// 预定的 800ms 附近结束，而不是被解析器拖走。线程本身无法被强杀，
 /// 但它只是阻塞在系统调用上，不持有任何锁，也不会影响后续操作。
 fn resolve_within(host: &str, port: u16, timeout: Duration) -> Option<Vec<SocketAddr>> {
+    // Fast path: IP literal (including bracketed IPv6) needs no DNS lookup or OS thread.
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        return Some(vec![SocketAddr::new(ip, port)]);
+    }
+
     let (tx, rx) = std::sync::mpsc::channel();
-    let host = host.to_string();
+    let host = trimmed.to_string();
     let log_host = host.clone();
     std::thread::spawn(move || {
         let addrs = (host, port)
@@ -98,6 +133,13 @@ impl ProxyProtocol {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProtocolProbeOutcome {
+    pub ok: bool,
+    /// TCP 端口本身是否已连通（区分「NAS/代理未启动」与「协议不匹配/上游超时」）
+    pub tcp_connected: bool,
+}
+
 /// 协议级代理探测：端口能连上并不代表代理协议可用。
 pub fn probe_proxy_protocol(
     protocol: ProxyProtocol,
@@ -105,59 +147,170 @@ pub fn probe_proxy_protocol(
     port: u16,
     timeout: Duration,
 ) -> bool {
+    probe_proxy_protocol_detailed(protocol, host, port, timeout).ok
+}
+
+pub fn probe_proxy_protocol_detailed(
+    protocol: ProxyProtocol,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> ProtocolProbeOutcome {
     if !host_shape_ok(host) || port == 0 {
-        return false;
+        return ProtocolProbeOutcome {
+            ok: false,
+            tcp_connected: false,
+        };
     }
     let deadline = Instant::now() + timeout;
     let Some(addrs) = resolve_within(host, port, timeout) else {
-        return false;
+        return ProtocolProbeOutcome {
+            ok: false,
+            tcp_connected: false,
+        };
     };
-    for addr in addrs {
-        let remain = deadline.saturating_duration_since(Instant::now());
-        if remain.is_zero() {
-            return false;
-        }
-        if probe_protocol_at(protocol, addr, remain) {
-            return true;
-        }
-    }
-    false
+    probe_resolved_addrs(protocol, &addrs, deadline)
 }
 
-/// 多协议并发探测，结果顺序与输入一致。
-pub fn probe_endpoints_protocol(
-    endpoints: &[(ProxyProtocol, &str, u16)],
-    timeout: Duration,
-) -> Vec<bool> {
+fn probe_resolved_addrs(
+    protocol: ProxyProtocol,
+    addrs: &[SocketAddr],
+    deadline: Instant,
+) -> ProtocolProbeOutcome {
+    let mut tcp_connected = false;
+    for &addr in addrs {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            break;
+        }
+        let outcome = probe_protocol_at(protocol, addr, remain);
+        if outcome.ok {
+            return outcome;
+        }
+        tcp_connected |= outcome.tcp_connected;
+    }
+    ProtocolProbeOutcome {
+        ok: false,
+        tcp_connected,
+    }
+}
+
+/// 多协议并发探测（按主机名去重并复用 DNS 解析结果），结果顺序与输入一致。
+///
+/// 对于指向同一台 NAS（尤其 `.local` / 内网域名）的 HTTP / HTTPS / SOCKS 混合端口，
+/// 只发起一次主机解析，避免并发重复查询慢速 mDNS / LLMNR。
+pub fn probe_endpoints_detailed(
+    endpoints: &[(ProxyProtocol, &str, u16, Duration)],
+) -> Vec<ProtocolProbeOutcome> {
+    use std::collections::HashMap;
+    use std::net::IpAddr;
+
+    let started = Instant::now();
+    // 按归一化主机名聚合解析超时（取同一主机所有协议中的最大值）
+    let mut unique_hosts: Vec<(String, Duration)> = Vec::new();
+    let mut host_idx: HashMap<String, usize> = HashMap::new();
+    let mut endpoint_host_idx: Vec<Option<usize>> = Vec::with_capacity(endpoints.len());
+
+    for &(_, host, port, timeout) in endpoints {
+        if !host_shape_ok(host) || port == 0 {
+            endpoint_host_idx.push(None);
+            continue;
+        }
+        let key = crate::os::proxy_addr::strip_brackets(host).to_ascii_lowercase();
+        let idx = match host_idx.get(&key) {
+            Some(&i) => {
+                if timeout > unique_hosts[i].1 {
+                    unique_hosts[i].1 = timeout;
+                }
+                i
+            }
+            None => {
+                let i = unique_hosts.len();
+                host_idx.insert(key.clone(), i);
+                unique_hosts.push((key, timeout));
+                i
+            }
+        };
+        endpoint_host_idx.push(Some(idx));
+    }
+
+    // 并发解析每个唯一主机（IP 字面量直接走 resolve_within 的零线程快速路径）
+    let resolved_ips: Vec<Option<Vec<IpAddr>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = unique_hosts
+            .iter()
+            .map(|(h, timeout)| {
+                let h = h.as_str();
+                let timeout = *timeout;
+                scope.spawn(move || {
+                    resolve_within(h, 0, timeout)
+                        .map(|addrs| addrs.into_iter().map(|a| a.ip()).collect())
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().ok().flatten()).collect()
+    });
+
+    // 并发执行各协议握手探测
     std::thread::scope(|scope| {
         let handles: Vec<_> = endpoints
             .iter()
-            .map(|(protocol, host, port)| {
-                let protocol = *protocol;
-                let host = *host;
-                let port = *port;
-                scope.spawn(move || probe_proxy_protocol(protocol, host, port, timeout))
+            .enumerate()
+            .map(|(i, &(protocol, _, port, timeout))| {
+                let addrs = endpoint_host_idx[i]
+                    .and_then(|hi| resolved_ips[hi].as_ref())
+                    .map(|ips| {
+                        ips.iter()
+                            .map(|&ip| SocketAddr::new(ip, port))
+                            .collect::<Vec<_>>()
+                    });
+                let deadline = started + timeout;
+                scope.spawn(move || match addrs {
+                    Some(addrs) if !addrs.is_empty() => {
+                        probe_resolved_addrs(protocol, &addrs, deadline)
+                    }
+                    _ => ProtocolProbeOutcome {
+                        ok: false,
+                        tcp_connected: false,
+                    },
+                })
             })
             .collect();
         handles
             .into_iter()
-            .map(|h| h.join().unwrap_or(false))
+            .map(|h| {
+                h.join().unwrap_or(ProtocolProbeOutcome {
+                    ok: false,
+                    tcp_connected: false,
+                })
+            })
             .collect()
     })
 }
 
-fn probe_protocol_at(protocol: ProxyProtocol, addr: SocketAddr, timeout: Duration) -> bool {
+fn probe_protocol_at(
+    protocol: ProxyProtocol,
+    addr: SocketAddr,
+    timeout: Duration,
+) -> ProtocolProbeOutcome {
     let deadline = Instant::now() + timeout;
     let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
         Ok(s) => s,
-        Err(_) => return false,
+        Err(_) => {
+            return ProtocolProbeOutcome {
+                ok: false,
+                tcp_connected: false,
+            }
+        }
     };
     if stream.set_read_timeout(Some(timeout)).is_err()
         || stream.set_write_timeout(Some(timeout)).is_err()
     {
-        return false;
+        return ProtocolProbeOutcome {
+            ok: false,
+            tcp_connected: true,
+        };
     }
-    match protocol {
+    let ok = match protocol {
         ProxyProtocol::Http => {
             stream
                 .write_all(
@@ -175,6 +328,10 @@ fn probe_protocol_at(protocol: ProxyProtocol, addr: SocketAddr, timeout: Duratio
                     .is_some_and(|line| is_http_status(&line) && line.split_whitespace().nth(1) == Some("200"))
         }
         ProxyProtocol::Socks => socks_probe(&mut stream, deadline),
+    };
+    ProtocolProbeOutcome {
+        ok,
+        tcp_connected: true,
     }
 }
 
@@ -199,9 +356,11 @@ fn socks_probe(stream: &mut TcpStream, deadline: Instant) -> bool {
         return false;
     }
     // 域名类型 CONNECT，避免探测本身依赖 example.com 的解析。
-    let mut request = vec![0x05, 0x01, 0x00, 0x03, 0x0b];
-    request.extend_from_slice(b"example.com");
-    request.extend_from_slice(&443u16.to_be_bytes());
+    const DOMAIN: &[u8] = b"example.com";
+    let mut request = [0u8; 7 + DOMAIN.len()];
+    request[..5].copy_from_slice(&[0x05, 0x01, 0x00, 0x03, DOMAIN.len() as u8]);
+    request[5..5 + DOMAIN.len()].copy_from_slice(DOMAIN);
+    request[5 + DOMAIN.len()..].copy_from_slice(&443u16.to_be_bytes());
     if stream.write_all(&request).is_err() {
         return false;
     }
@@ -222,8 +381,8 @@ fn socks_probe(stream: &mut TcpStream, deadline: Instant) -> bool {
         }
         _ => return false,
     };
-    let mut tail = vec![0u8; tail_len + 2];
-    read_exact_within(stream, &mut tail, deadline).is_ok()
+    let mut tail = [0u8; 255 + 2];
+    read_exact_within(stream, &mut tail[..tail_len + 2], deadline).is_ok()
 }
 
 fn read_until(
@@ -232,12 +391,25 @@ fn read_until(
     cap: usize,
     deadline: Instant,
 ) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(128);
+    let mut chunk = [0u8; 512];
     loop {
-        let mut byte = [0u8; 1];
-        read_exact_within(stream, &mut byte, deadline).ok()?;
-        out.push(byte[0]);
-        if out.ends_with(delimiter) {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            return None;
+        }
+        stream.set_read_timeout(Some(remain)).ok()?;
+        let max_read = chunk.len().min(cap.saturating_sub(out.len()));
+        if max_read == 0 {
+            return None;
+        }
+        let n = stream.read(&mut chunk[..max_read]).ok()?;
+        if n == 0 {
+            return None;
+        }
+        out.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = out.windows(delimiter.len()).position(|w| w == delimiter) {
+            out.truncate(pos + delimiter.len());
             return Some(out);
         }
         if out.len() >= cap {
@@ -273,15 +445,17 @@ fn read_exact_within(
     Ok(())
 }
 
-/// 外网可达性复检（§3.4 第 4 步）：任一目标连通即视为通
+/// 外网可达性复检（§3.4 第 4 步）：并发探测，任一目标连通即视为通
 pub fn probe_internet() -> bool {
     const TARGETS: &[(&str, u16)] = &[("1.1.1.1", 443), ("223.5.5.5", 443)];
-    for (h, p) in TARGETS {
-        if tcp_probe(h, *p, INTERNET_PROBE_TIMEOUT / 2) {
-            return true;
-        }
-    }
-    false
+    let timeout = INTERNET_PROBE_TIMEOUT / 2;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = TARGETS
+            .iter()
+            .map(|&(h, p)| scope.spawn(move || tcp_probe(h, p, timeout)))
+            .collect();
+        handles.into_iter().any(|h| h.join().unwrap_or(false))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -454,35 +628,36 @@ pub struct ResolveResult {
 pub fn resolve_host(host: &str) -> ResolveResult {
     let mut addresses: Vec<String> = Vec::new();
     let mut message = String::new();
+    let host_lower = host.to_ascii_lowercase();
     let hosts_hit = match crate::os::hosts_file::read_block_entries() {
         Ok(entries) => entries
             .into_iter()
             .filter(|e| e.enabled)
-            .find(|e| {
-                e.hostnames()
-                    .iter()
-                    .any(|h| h == &host.to_ascii_lowercase())
-            })
+            .find(|e| e.hostnames().iter().any(|h| h == &host_lower))
             .map(|e| e.ip),
         Err(_) => None,
     };
 
-    match (host, 0u16).to_socket_addrs() {
-        Ok(it) => {
-            for a in it {
+    match resolve_within(host, 0u16, Duration::from_secs(3)) {
+        Some(addrs) => {
+            for a in addrs {
                 addresses.push(a.ip().to_string());
             }
+            if addresses.is_empty() && hosts_hit.is_none() {
+                message = "未命中 hosts，且 DNS 解析失败".to_string();
+            }
         }
-        Err(e) => message = format!("解析失败：{e}"),
+        None => {
+            if hosts_hit.is_none() {
+                message = "未命中 hosts，且 DNS 解析超时".to_string();
+            }
+        }
     }
     let source = if hosts_hit.is_some() {
         "hits_hosts".to_string()
     } else {
         "dns".to_string()
     };
-    if hosts_hit.is_none() && addresses.is_empty() {
-        message = "未命中 hosts，且 DNS 解析失败".to_string();
-    }
     let ping_ok = addresses
         .first()
         .map(|ip| {
@@ -715,5 +890,43 @@ mod tests {
         .unwrap_err();
         srv.join().unwrap();
         assert!(err.contains('3'), "错误信息应包含 RCODE 3：{err}");
+    }
+
+    #[test]
+    fn adaptive_timeout_distinguishes_loopback_and_remote_nas() {
+        assert_eq!(probe_timeout_for_host("127.0.0.1"), PROXY_PROBE_TIMEOUT);
+        assert_eq!(probe_timeout_for_host("localhost"), PROXY_PROBE_TIMEOUT);
+        assert_eq!(probe_timeout_for_host("::1"), PROXY_PROBE_TIMEOUT);
+        assert_eq!(probe_timeout_for_host("[::1]"), PROXY_PROBE_TIMEOUT);
+        assert_eq!(
+            probe_timeout_for_host("192.168.1.50"),
+            REMOTE_PROXY_PROBE_TIMEOUT
+        );
+        assert_eq!(
+            probe_timeout_for_host("nas.local"),
+            REMOTE_PROXY_PROBE_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn detailed_probe_reports_tcp_connected_on_protocol_mismatch() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let _ = stream.read(&mut buf);
+            stream.write_all(b"NOT_SOCKS").unwrap();
+        });
+        let outcomes = probe_endpoints_detailed(&[(
+            ProxyProtocol::Socks,
+            "127.0.0.1",
+            addr.port(),
+            Duration::from_millis(500),
+        )]);
+        assert_eq!(outcomes.len(), 1);
+        assert!(!outcomes[0].ok);
+        assert!(outcomes[0].tcp_connected);
     }
 }

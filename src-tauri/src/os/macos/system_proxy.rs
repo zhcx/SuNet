@@ -275,7 +275,7 @@ fn to_mac_exceptions(bypass: &str) -> Vec<String> {
             continue;
         }
         // `10.*` / `172.16.*` / `192.168.1.*` 这类 IPv4 通配 → CIDR 网段
-        if let Some(cidr) = ipv4_wildcard_to_cidr(item) {
+        if let Some(cidr) = crate::os::proxy_addr::ipv4_wildcard_to_cidr(item) {
             push_unique(&mut out, &cidr);
             continue;
         }
@@ -307,32 +307,6 @@ fn push_unique(out: &mut Vec<String>, s: &str) {
     if !s.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(s)) {
         out.push(s.to_string());
     }
-}
-
-/// `10.*` → `10.0.0.0/8`、`172.16.*` → `172.16.0.0/16`、`192.168.1.*` → `192.168.1.0/24`。
-/// 不是 IPv4 通配模式（必须以 `.*` 结尾、前段是 1~3 节的十进制八位组）就返回 `None`。
-fn ipv4_wildcard_to_cidr(item: &str) -> Option<String> {
-    let head = item.strip_suffix(".*")?;
-    let parts: Vec<&str> = head.split('.').collect();
-    if parts.is_empty() || parts.len() > 3 {
-        return None;
-    }
-    let mut octets = [0u16; 4];
-    for (i, p) in parts.iter().enumerate() {
-        if p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        let v = p.parse::<u16>().ok()?;
-        if v > 255 {
-            return None;
-        }
-        octets[i] = v;
-    }
-    let prefix = parts.len() * 8;
-    Some(format!(
-        "{}.{}.{}.{}/{}",
-        octets[0], octets[1], octets[2], octets[3], prefix
-    ))
 }
 
 /// macOS 例外域名列表 → Windows 风格分号列表
@@ -578,6 +552,8 @@ pub fn write_manual(p: &crate::os::ManualProxy) -> Result<()> {
     // 还原点只在**开启**时留：关闭意味着我们不再接管，此时再记一份"当前状态"
     // （也就是我们写下去的代理）会让下一次关闭按它还原成"代理开着"——
     // 正是 HANDOFF §6.5 那条陈旧还原点故障，只是换了个生成时机。
+    let mut before_states: std::collections::BTreeMap<String, ServiceProxy> =
+        std::collections::BTreeMap::new();
     if p.enable {
         // 旧还原点还成不成立：判据 =「系统代理是否仍等于我们上次写下去的那份」。
         // 用平台层自己的记录（与还原点同目录、同身份读写）：这段代码跑在 root helper 里，
@@ -587,7 +563,11 @@ pub fn write_manual(p: &crate::os::ManualProxy) -> Result<()> {
             (Some(prev), Ok(now)) => crate::os::proxy_snapshot::same_state(&prev, &now),
             _ => true,
         };
-        snapshot_services(&services, still_ours)?; // 先留还原点
+        if let Some(captured) = snapshot_services(&services, still_ours)? {
+            for sp in captured {
+                before_states.insert(sp.service.clone(), sp);
+            }
+        }
     }
     // 兜底：代理服务器自己的 host 一定直连。不开 SOCKS 时连到代理本来就不会被再代理；
     // 但 SOCKS 一旦也开着，macOS 会把"连到 HTTP 代理"的那条 TCP 也塞进 SOCKS ——
@@ -597,11 +577,39 @@ pub fn write_manual(p: &crate::os::ManualProxy) -> Result<()> {
     // 逐服务独立记录：任一服务失败都不能让前面已成功服务的记录丢失；
     // 失败时把已修改的服务按**逆序**写回操作前状态，避免留下半套代理。
     // （阶段 2：Proxy 部分成功回滚 —— 用纯逻辑 helper `proxy_multi` 实现，便于单测）
-    let mut before_states: std::collections::BTreeMap<String, ServiceProxy> =
-        std::collections::BTreeMap::new();
-    for svc in &services {
-        // 本服务尚未修改，先留操作前状态（只读）
-        before_states.insert(svc.clone(), read_service(svc)?);
+    let missing: Vec<&String> = services
+        .iter()
+        .filter(|svc| !before_states.contains_key(*svc))
+        .collect();
+    if !missing.is_empty() {
+        let mut first_err: Option<AppError> = None;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = missing
+                .iter()
+                .map(|svc| scope.spawn(move || read_service(svc)))
+                .collect();
+            for h in handles {
+                match h.join() {
+                    Ok(Ok(sp)) => {
+                        before_states.insert(sp.service.clone(), sp);
+                    }
+                    Ok(Err(e)) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                    Err(_) => {
+                        if first_err.is_none() {
+                            first_err = Some(AppError::coded(E3003)
+                                .with_detail("读取网络服务代理设置线程异常终止"));
+                        }
+                    }
+                }
+            }
+        });
+        if let Some(e) = first_err {
+            return Err(e);
+        }
     }
     let outcome = crate::proxy_multi::run_services(&services, |svc| {
         write_service_manual(svc, &plan, &bypass)
@@ -760,98 +768,14 @@ fn ordered_actions(plan: &ManualPlan) -> Vec<(Proto, Option<(String, u16)>)> {
     out
 }
 
-/// 把本次要写入的代理落点 host 补进绕过名单。
-///
-/// 原因见 [`write_manual`]：SOCKS 与 HTTP/HTTPS 同时开启时，连到代理服务器本身的那条
-/// TCP 也会被塞进 SOCKS，只有把代理 host 排除在代理之外才不会代理套代理。
-/// 若该 host 已以任意等价形式覆盖（精确名、`*.host`、或覆盖它的通配网段），就不重复加。
+/// 绕过名单里补入本次要写入的代理落点 host（与 Windows 共用 `os::proxy_addr::ensure_proxy_hosts_bypassed`）。
 fn bypass_with_proxy_hosts(plan: &ManualPlan, bypass: &str) -> String {
-    let mut hosts: Vec<String> = Vec::new();
-    for (_, target) in plan.per_proto.iter() {
-        if let Some((host, _)) = target {
-            let h = host.trim();
-            if !h.is_empty() && !hosts.iter().any(|x| x.eq_ignore_ascii_case(h)) {
-                hosts.push(h.to_string());
-            }
-        }
-    }
-    if hosts.is_empty() {
-        return bypass.to_string();
-    }
-    let mut parts: Vec<String> = bypass
-        .split(';')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let hosts: Vec<&str> = plan
+        .per_proto
+        .iter()
+        .filter_map(|(_, target)| target.as_ref().map(|(h, _)| h.as_str()))
         .collect();
-    for h in hosts {
-        let covered = parts.iter().any(|p| bypass_token_covers(p, &h));
-        if !covered {
-            parts.push(h);
-        }
-    }
-    parts.join(";")
-}
-
-/// 绕过名单里的单个 token 是否已覆盖（直连）host。
-fn bypass_token_covers(token: &str, host: &str) -> bool {
-    if token.eq_ignore_ascii_case(host) {
-        return true;
-    }
-    // `*.example.com` 覆盖 `a.example.com`（但不覆盖裸域 itself，裸域另有精确 token）
-    if let Some(suffix) = token.strip_prefix("*.") {
-        if let Some(rest) = host.strip_suffix(suffix) {
-            return rest.ends_with('.');
-        }
-        return false;
-    }
-    // `10.*` 这类 Windows 通配，或 CIDR 网段，覆盖其内的 IP host
-    if let Some(net) = ipv4_wildcard_to_cidr(token) {
-        return cidr_contains(&net, host);
-    }
-    if token.contains('/') {
-        return cidr_contains(token, host);
-    }
-    false
-}
-
-/// host（IPv4 字面量）是否落在 CIDR 网段内。非 IPv4 或解析失败一律 false。
-fn cidr_contains(cidr: &str, host: &str) -> bool {
-    let Some((net, bits)) = cidr.split_once('/') else {
-        return false;
-    };
-    let (Ok(bits), Some(net_ip), Some(host_ip)) = (
-        bits.trim().parse::<u32>(),
-        parse_ipv4(net.trim()),
-        parse_ipv4(host.trim()),
-    ) else {
-        return false;
-    };
-    if bits > 32 {
-        return false;
-    }
-    if bits == 0 {
-        return true;
-    }
-    let mask = u32::MAX << (32 - bits);
-    (net_ip & mask) == (host_ip & mask)
-}
-
-fn parse_ipv4(s: &str) -> Option<u32> {
-    let mut acc: u32 = 0;
-    let mut count = 0;
-    for part in s.split('.') {
-        let v: u32 = part.parse().ok()?;
-        if v > 255 {
-            return None;
-        }
-        acc = (acc << 8) | v;
-        count += 1;
-    }
-    if count == 4 {
-        Some(acc)
-    } else {
-        None
-    }
+    crate::os::proxy_addr::ensure_proxy_hosts_bypassed(bypass, &hosts)
 }
 
 /// 按计划写一个服务：逐协议「写地址 + 打开」或「显式关闭」。
@@ -1054,9 +978,12 @@ fn drop_last_applied() {
 /// 现在多一道判据 —— 交给调用方传进来的 `snapshot_still_ours`：
 ///   · 成立 → 沿用（接管还在，旧文件就是接管前的原样）；
 ///   · 不成立 → 用**当前状态**重写一份（下次还原回到的是"这次接管前"）。
-fn snapshot_services(services: &[String], snapshot_still_ours: bool) -> Result<()> {
+fn snapshot_services(
+    services: &[String],
+    snapshot_still_ours: bool,
+) -> Result<Option<Vec<ServiceProxy>>> {
     if snapshot_path().exists() && snapshot_still_ours {
-        return Ok(());
+        return Ok(None);
     }
     // 旧文件不再成立：先丢弃，下面的写入会生成新的一份（写失败时不会留下两份混用的状态）
     if snapshot_path().exists() {
@@ -1085,7 +1012,7 @@ fn snapshot_services(services: &[String], snapshot_still_ours: bool) -> Result<(
     });
     let snap = ServiceSnapshot {
         fmt: SNAPSHOT_FMT,
-        services: list,
+        services: list.clone(),
         created_at: chrono::Local::now().to_rfc3339(),
     };
     let text = serde_json::to_string_pretty(&snap)?;
@@ -1105,7 +1032,7 @@ fn snapshot_services(services: &[String], snapshot_still_ours: bool) -> Result<(
     std::fs::write(&path, text.as_bytes()).map_err(|e| {
         AppError::coded(E3003).with_detail(format!("写入代理还原点失败（{}）：{e}", path.display()))
     })?;
-    Ok(())
+    Ok(Some(list))
 }
 
 fn take_snapshot() -> Result<Option<Vec<ServiceProxy>>> {
@@ -1309,6 +1236,7 @@ mod tests {
 
     #[test]
     fn ipv4_wildcard_to_cidr_cases() {
+        use crate::os::proxy_addr::ipv4_wildcard_to_cidr;
         assert_eq!(ipv4_wildcard_to_cidr("10.*").as_deref(), Some("10.0.0.0/8"));
         assert_eq!(
             ipv4_wildcard_to_cidr("172.16.*").as_deref(),
@@ -1362,6 +1290,7 @@ mod tests {
 
     #[test]
     fn cidr_contains_cases() {
+        use crate::os::proxy_addr::cidr_contains;
         assert!(cidr_contains("10.0.0.0/8", "10.0.0.10"));
         assert!(cidr_contains("192.168.0.0/16", "192.168.5.7"));
         assert!(!cidr_contains("192.168.0.0/16", "10.0.0.1"));

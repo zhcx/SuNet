@@ -169,7 +169,8 @@ pub async fn proxy_set(
                 socks: cfg.socks.clone().filter(|e| !empty_endpoint(e)),
                 disable_pac: cfg.disable_pac,
             }),
-            strict_verify: cfg.enable,
+            // force = 用户在"仍要开启"确认框里明确选择跳过探测与复检回滚
+            strict_verify: cfg.enable && !cfg.force,
             ..Default::default()
         };
         apply::apply(&s, &targets, "手动设置系统代理")

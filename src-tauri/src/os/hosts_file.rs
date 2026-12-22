@@ -148,17 +148,43 @@ pub fn decode(bytes: &[u8]) -> Result<String> {
     Err(AppError::coded(E2002))
 }
 
-/// 统一换行为 LF，便于按行处理（写出时统一回 CRLF）
-fn normalize_newlines(s: &str) -> String {
-    s.replace("\r\n", "\n").replace('\r', "\n")
+/// 统一换行为 LF，便于按行处理（无 `\r` 时零拷贝）
+fn normalize_newlines(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains('\r') {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    std::borrow::Cow::Owned(s.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+/// 统计归一化后的行数（不分配新字符串）
+fn count_lines(s: &str) -> usize {
+    let mut n = 1usize;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                n += 1;
+                if bytes.get(i + 1) == Some(&b'\n') {
+                    i += 1;
+                }
+            }
+            b'\n' => n += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    n
 }
 
 /// 按平台行尾拼接（Windows = CRLF，macOS = LF）
 fn join_lines(lines: &[String]) -> String {
-    let mut out = String::new();
+    let eol = line_ending();
+    let cap: usize = lines.iter().map(|l| l.len() + eol.len()).sum();
+    let mut out = String::with_capacity(cap);
     for l in lines {
         out.push_str(l);
-        out.push_str(line_ending());
+        out.push_str(eol);
     }
     out
 }
@@ -344,18 +370,52 @@ pub fn read_text() -> Result<String> {
     decode(&bytes)
 }
 
+/// 只统计区块里的 (总条目数, 启用条目数)，避免为统计分配 Vec 和 UUID。
+fn count_block_lines(lines: &[String]) -> (usize, usize) {
+    let mut total = 0usize;
+    let mut enabled_count = 0usize;
+    for raw in lines {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (enabled, body) = if let Some(rest) = line.strip_prefix('#') {
+            (false, rest.trim())
+        } else {
+            (true, line)
+        };
+        if body.is_empty() {
+            continue;
+        }
+        let main = match body.split_once('#') {
+            Some((a, _)) => a.trim(),
+            None => body,
+        };
+        let mut parts = main.split_whitespace();
+        let Some(ip) = parts.next() else { continue };
+        if parts.next().is_none() || ip.parse::<IpAddr>().is_err() {
+            continue;
+        }
+        total += 1;
+        if enabled {
+            enabled_count += 1;
+        }
+    }
+    (total, enabled_count)
+}
+
 pub fn stats() -> Result<HostsStats> {
     let (bytes, exists) = read_raw()?;
     let text = decode(&bytes)?;
     let parsed = parse(&text)?;
-    let entries = parse_block_lines(&parsed.block);
+    let (total_entries, enabled_entries) = count_block_lines(&parsed.block);
     Ok(HostsStats {
         path: hosts_path().to_string_lossy().to_string(),
         exists,
         block_present: parsed.block_present || parsed.legacy_present,
-        total_entries: entries.len(),
-        enabled_entries: entries.iter().filter(|e| e.enabled).count(),
-        file_lines: normalize_newlines(&text).split('\n').count(),
+        total_entries,
+        enabled_entries,
+        file_lines: count_lines(&text),
     })
 }
 
@@ -380,7 +440,7 @@ pub fn snapshot() -> Result<(HostsStats, Vec<HostsEntry>)> {
         block_present: parsed.block_present || parsed.legacy_present,
         total_entries: entries.len(),
         enabled_entries: entries.iter().filter(|e| e.enabled).count(),
-        file_lines: normalize_newlines(&text).split('\n').count(),
+        file_lines: count_lines(&text),
     };
     Ok((stats, entries))
 }
