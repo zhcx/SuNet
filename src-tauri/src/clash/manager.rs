@@ -1034,7 +1034,7 @@ pub fn apply_routing_mode(
         );
         let endpoint = crate::os::proxy_addr::format(&inst.host, rule_port);
         let pac_url = pac_server::start_or_update(script, endpoint.clone(), p_cnt, w_cnt)?;
-        crate::os::system_proxy::set_pac_url(Some(&pac_url))?;
+        crate::proxy_ops::set_pac_url(Some(&pac_url))?;
         // 顺手尝试把远端/本机 Mihomo Controller 切成 rule 模式（失败不阻断 PAC）
         if let Ok(client) = client_for(&inst) {
             let _ = client.set_mode(ClashMode::Rule);

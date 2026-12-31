@@ -772,3 +772,10 @@ WinHTTP 代理、PAC 编辑器 / 自动代理模式配置、TUN/虚拟网卡、h
    - **macOS 交叉/CI 验证**：本地为 Windows，`.github/workflows/release.yml` 已加入 `node scripts/fetch-mihomo.mjs ${{ matrix.target }}` 步骤，尚未在 `macos-latest` 实跑带 sidecar 的打包与 `pac_server` / `set_pac_url` 真机验证；发版前建议先确认 macOS `mihomo` 权限（`chmod +x`）与 `scripts/fetch-mihomo.mjs` 校验。
    - **发版收尾**（仅在用户明确要求提交/发版时执行）：先跑 `cargo fmt --check` + `npm run test:py`，决定是否 bump 版本号（如 `v0.0.10` 或 `v0.1.0`）并同步 `package.json` / `package-lock.json` / `src-tauri/tauri.conf.json` / `src-tauri/Cargo.toml`、`CHANGELOG.md`、`README.md`，再提交打 tag 触发 Release Workflow。
    - 另：`src-tauri/src/netopt.rs` 与 `src-tauri/src/probe.rs` 存在既有 `dead_code` 警告（非本轮引入），可按需清理但勿混入无关功能提交。
+
+### 9.7 2026-12-31 晚 macOS 补完（本机 macOS arm64）
+
+- 新增 `proxy_ops::set_pac_url(url: Option<&str>)` 与提权任务 `proxy_pac_set`：macOS 的 `networksetup -setautoproxyurl` 需要 root，原先 GUI 进程直接调用会失败（GFWList PAC 分流在 macOS 不可用）。`task_runner::KNOWN_TASKS` 加白名单项，入参只接受 `pac_server::is_sunet_pac_url` 的回环 PAC 地址或 null（其它 E1004）；4 处调用改为 `proxy_ops::set_pac_url`（`clash/manager.rs`、`cmd/clash.rs` ×2、`main.rs`）。Windows 仍进程内写注册表。
+- 验证：`cargo test --locked` **190 passed / 0 failed**（原 189 + 新增 `proxy_pac_set_rejects_arbitrary_url`）；`npm run check` 0 错误；`npm test` 12 passed；`npm run test:ui` 29 passed；`npm run tauri -- build --target aarch64-apple-darwin --bundles dmg` 成功（2m25s）→ `src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/SuNet_0.0.9_aarch64.dmg`（24.65 MiB，ad-hoc 签名），挂载确认包内 `Contents/MacOS/SuNet`（7.37 MB）与 `Contents/MacOS/mihomo`（62.3 MB）齐全。
+- 坑：`npm run tauri -- build -- --target ...` 会把 `--` 传给 cargo 报 `unexpected argument '--bundles'`；正确写法是 `npm run tauri -- build --target aarch64-apple-darwin --bundles dmg`。
+- 仍未做：macOS 上提权弹窗（osascript / helper）与 PAC 生效的真机交互实测（需人工点击）。

@@ -125,7 +125,7 @@ pub fn quit_app(app: &AppHandle) {
                     .as_deref()
                     .is_some_and(clash::pac_server::is_sunet_pac_url)
                 {
-                    let _ = os::system_proxy::set_pac_url(None);
+                    let _ = proxy_ops::set_pac_url(None);
                 }
             }
         }

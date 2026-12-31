@@ -19,6 +19,11 @@
 - **发布流程**：CI 权限最小化（默认只读，构建与发布分离）；第三方 Action 固定 commit SHA；流水线补齐 cargo test/clippy、前端单测/UI、Python 测试；发布附 CycloneDX SBOM、依赖清单、构建环境与 SHA256 校验文件。
 - **已知遗留**：3 项低危（strict_verify 死字段、少量静默吞错、快照可用性回退）与 macOS 实机/签名公证待完成，详见 `docs/audit/KNOWN_ISSUES.md`。
 
+### macOS 适配补完（2026-12-31）
+
+- **修复 macOS 上 GFWList PAC 分流静默失败**：`networksetup -setautoproxyurl` 需要 root，原先由 GUI 进程直接调用。新增提权任务 `proxy_pac_set`（在 `task_runner::KNOWN_TASKS` 白名单内，只接受 `pac_server::is_sunet_pac_url` 的回环 PAC 地址或 null），`proxy_ops::set_pac_url` 在 macOS 走 `elevation::run_elevated`；4 处调用（`manager.rs`、`cmd/clash.rs`×2、`main.rs`）统一收口。Windows 仍为进程内写注册表。
+- **macOS aarch64 打包验证**：`tauri build --target aarch64-apple-darwin --bundles dmg` 成功，`SuNet_0.0.9_aarch64.dmg`（24.65 MiB）；包内 `Contents/MacOS/SuNet` 与 `Contents/MacOS/mihomo` 齐全，ad-hoc 签名。
+
 ### 测试
 
 - Rust 测试 119 → 144（+25）；Python 27 → 32（+5）；UI 回归 14 → 19（+5）。

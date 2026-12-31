@@ -26,6 +26,7 @@ pub(crate) const KNOWN_TASKS: &[&str] = &[
     "proxy_write",
     "proxy_restore",
     "proxy_clear",
+    "proxy_pac_set",
     "probe",
     // 网络优化（内嵌 netopt）：写 DNS / IPv6 前缀 / 防火墙，只能以管理员身份执行
     "netopt_apply",
@@ -171,6 +172,7 @@ pub fn execute(task: &str, data: &Value) -> TaskOutput {
         "proxy_write" => proxy_write(data),
         "proxy_restore" => proxy_restore(data),
         "proxy_clear" => proxy_clear(),
+        "proxy_pac_set" => proxy_pac_set(data),
         // ── 登录自启的计划任务（任务库只有管理员可写）──
         "autostart_set" => autostart_set(data),
         // ── 静默提权通道（Windows 计划任务）的安装 / 卸载 ──
@@ -691,6 +693,39 @@ fn proxy_clear() -> TaskOutput {
     }
 }
 
+/// proxy_pac_set：设置 / 清除系统 PAC（AutoConfigURL）。
+///
+/// 载荷：`{ url: "http://127.0.0.1:<port>/sunet-gfwlist.pac" | null }`。
+/// 仅接受 SuNet 自己的回环 PAC 地址（或 null）—— 提权任务不能被当成写任意 PAC 的通道。
+fn proxy_pac_set(data: &Value) -> TaskOutput {
+    let url = match data.get("url") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if crate::clash::pac_server::is_sunet_pac_url(s) => Some(s.as_str()),
+        _ => {
+            return TaskOutput::fail(
+                AppError::coded(E1004).with_detail("url 必须是 SuNet 回环 PAC 地址或 null"),
+            )
+        }
+    };
+    let r = crate::critsec::with_critical_section(|| system_proxy::set_pac_url(url));
+    match r {
+        Ok(_) => TaskOutput::ok().with_step(ok_step(
+            "proxy",
+            if url.is_some() {
+                "系统 PAC 已设置为 SuNet 回环 PAC"
+            } else {
+                "系统 PAC 已清除"
+            }
+            .to_string(),
+        )),
+        Err(e) => {
+            let mut out = TaskOutput::fail(e.clone());
+            out.steps.push(bad_step("proxy", e.to_string()));
+            out
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -797,9 +832,20 @@ mod tests {
 
     #[test]
     fn proxy_tasks_are_whitelisted() {
-        for t in ["proxy_write", "proxy_restore", "proxy_clear"] {
+        for t in ["proxy_write", "proxy_restore", "proxy_clear", "proxy_pac_set"] {
             assert!(KNOWN_TASKS.contains(&t), "{t} 不在白名单里");
         }
+    }
+
+    #[test]
+    fn proxy_pac_set_rejects_arbitrary_url() {
+        // 只允许 SuNet 自己的回环 PAC 地址；其它 URL 必须在碰系统配置前被拒
+        let out = execute(
+            "proxy_pac_set",
+            &serde_json::json!({ "url": "http://evil.example/proxy.pac" }),
+        );
+        assert!(!out.ok);
+        assert_eq!(out.error.unwrap().code, E1004);
     }
 
     /// 批处理：失败即停，且已完成的步骤必须上报（父进程靠它决定回滚哪些层）。

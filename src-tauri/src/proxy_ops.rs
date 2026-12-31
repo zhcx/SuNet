@@ -19,6 +19,7 @@ use serde_json::json;
 pub const TASK_WRITE: &str = "proxy_write";
 pub const TASK_RESTORE: &str = "proxy_restore";
 pub const TASK_CLEAR: &str = "proxy_clear";
+pub const TASK_PAC_SET: &str = "proxy_pac_set";
 
 fn via_elevation(task: &str, data: serde_json::Value) -> Result<()> {
     // run_elevated 在 !out.ok 时已把 error 转成 Err，这里只做丢弃
@@ -59,4 +60,17 @@ pub fn hard_clear() -> Result<bool> {
     }
     system_proxy::hard_clear()?;
     Ok(system_proxy::notify_changed())
+}
+
+/// 设置或清除系统 PAC（AutoConfigURL）。
+///
+/// `Some(url)` 只接受本程序回环 PAC 服务的地址（`clash::pac_server::is_sunet_pac_url`），
+/// `None` 为清除。macOS 的 networksetup 需要 root → 走提权任务；Windows 写注册表，
+/// 进程内直接写。
+pub fn set_pac_url(url: Option<&str>) -> Result<()> {
+    if system_proxy::proxy_write_needs_root() {
+        via_elevation(TASK_PAC_SET, json!({ "url": url }))?;
+        return Ok(());
+    }
+    system_proxy::set_pac_url(url)
 }

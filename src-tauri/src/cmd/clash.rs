@@ -297,7 +297,7 @@ pub async fn clash_set_module_enabled(
                         .as_deref()
                         .is_some_and(pac_server::is_sunet_pac_url)
                     {
-                        let _ = crate::os::system_proxy::set_pac_url(None);
+                        let _ = crate::proxy_ops::set_pac_url(None);
                     }
                 }
             }
@@ -815,7 +815,7 @@ pub async fn clash_core_stop(
                 .as_deref()
                 .is_some_and(pac_server::is_sunet_pac_url)
             {
-                let _ = crate::os::system_proxy::set_pac_url(None);
+                let _ = crate::proxy_ops::set_pac_url(None);
             }
         }
         Ok(supervisor::status(&s.cfg_clone()?.clash))
