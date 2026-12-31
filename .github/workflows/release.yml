@@ -120,7 +120,16 @@ jobs:
 
       - name: 拉取并校验内置 Mihomo 内核（sidecar）
         shell: bash
-        run: node scripts/fetch-mihomo.mjs ${{ matrix.target }}
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          node scripts/fetch-mihomo.mjs "$TARGET"
+          # macOS Intel 产物在 ARM runner（macos-latest 现为 Apple Silicon）上交叉构建：
+          # cargo test 按 host triple 编译，Tauri build script 解析 externalBin
+          # 需要宿主侧 aarch64 sidecar；构建目标又需要 x86_64 sidecar，两者都要就位。
+          if [ "$TARGET" = "x86_64-apple-darwin" ]; then
+            node scripts/fetch-mihomo.mjs aarch64-apple-darwin
+          fi
 
       # ---- 测试：本地能跑的项目在流水线里一个都不许少 ----
       - name: 后端单元测试
