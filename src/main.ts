@@ -3,10 +3,22 @@
 import { listen } from "@tauri-apps/api/event";
 import { api, errText, proxyEndpoints, type AppStateView, type Settings } from "./api";
 import * as ui from "./ui";
-import { initTheme, onThemeChange } from "./theme";
+import { initAccent, initTheme, onThemeChange } from "./theme";
 import { icon } from "./icons";
 import { renderHosts, updateHosts } from "./tabs/hosts";
 import { renderProxy } from "./tabs/proxy";
+import {
+  appendClashLogDom,
+  copyClashTerminalEnv,
+  getCachedClashOverview,
+  invalidateClashView,
+  renderClash,
+  setPendingTraceDomain,
+  stopClashTimers,
+  updateClash,
+  updateClashTrafficDom,
+} from "./tabs/clash";
+import { openCommandPalette, type PaletteAction } from "./components/cmd-palette";
 import { renderDns } from "./tabs/dns";
 import { renderProfiles } from "./tabs/profiles";
 import { renderLogs } from "./tabs/logs";
@@ -37,6 +49,7 @@ type TabIcon = keyof typeof icon;
 
 const TABS: { id: string; label: string; icon: TabIcon; render: TabRender; update?: TabUpdate }[] = [
   { id: "profiles", label: "方案", icon: "profile", render: renderProfiles },
+  { id: "clash", label: "Clash", icon: "zap", render: renderClash, update: updateClash },
   { id: "hosts", label: "Hosts", icon: "hosts", render: renderHosts, update: updateHosts },
   { id: "proxy", label: "代理", icon: "proxy", render: renderProxy },
   { id: "dns", label: "DNS", icon: "dns", render: renderDns },
@@ -105,6 +118,11 @@ function renderHeader(): void {
     badge.title = os.NORMAL_TITLE;
   }
 
+  const cmdIcon = document.getElementById("cmd-trigger-icon");
+  if (cmdIcon && !cmdIcon.firstChild) cmdIcon.innerHTML = icon.search(13);
+  const cmdKbd = document.getElementById("cmd-trigger-kbd");
+  if (cmdKbd) cmdKbd.textContent = os.IS_MACOS ? "⌘K" : "Ctrl K";
+
   const themeBtn = h("btn-theme");
   const settingsBtn = h("btn-settings");
   const minBtn = h("btn-min");
@@ -150,6 +168,33 @@ function renderFooter(): void {
   const t = state.tray;
   const hostsOn = state.hosts.block_present && state.hosts.enabled_entries > 0;
   const proxyOn = state.proxy.enable && !state.proxy.pac_present;
+
+  const clashStatus = document.getElementById("status-clash");
+  if (clashStatus) {
+    if (state.clash_enabled) {
+      const ch = state.clash_health;
+      const online = ch?.status === "online";
+      const modeText =
+        ch?.mode === "global" ? "全局" : ch?.mode === "direct" ? "直连" : "规则";
+      clashStatus.hidden = false;
+      clashStatus.innerHTML = ic("zap", 14);
+      clashStatus.append(
+        document.createTextNode(
+          online
+            ? `${ch?.instance_name || "Clash"} · ${modeText}`
+            : ch?.status === "auth_error"
+              ? "Clash 密钥错"
+              : ch?.status === "offline"
+                ? "Clash 离线"
+                : "Clash 就绪",
+        ),
+      );
+      clashStatus.className = `status-item ${online ? "on" : ch?.status === "offline" || ch?.status === "auth_error" ? "err" : ""}`;
+      clashStatus.onclick = () => void navigate("clash");
+    } else {
+      clashStatus.hidden = true;
+    }
+  }
 
   const hosts = h("status-hosts");
   hosts.innerHTML = `${ic("hosts", 14)}hosts ${state.hosts.enabled_entries}${
@@ -318,7 +363,15 @@ function renderTabs(): void {
 
 async function navigate(tab: string): Promise<void> {
   if (!TABS.some((t) => t.id === tab)) return;
+  const prev = activeTab;
   activeTab = tab;
+  if (prev === "clash" && tab !== "clash") {
+    stopClashTimers();
+    void api.clashStreamTraffic(false).catch(() => undefined);
+    void api.clashStreamLogs(false).catch(() => undefined);
+  } else if (prev !== "clash" && tab === "clash" && state?.clash_has_instance) {
+    void api.clashStreamTraffic(true).catch(() => undefined);
+  }
   renderTabs();
   await renderActiveTab();
 }
@@ -398,6 +451,7 @@ async function maybeCrashRecovery(): Promise<void> {
 
 async function boot(): Promise<void> {
   os.markPlatform();
+  initAccent();
   initTheme();
   onThemeChange(() => void api.markNotificationsRead());
 
@@ -435,6 +489,151 @@ async function boot(): Promise<void> {
   );
   await listen<import("./api").ApplyReport>("sunet://report", () => {
     void refreshState(true);
+  });
+  await listen("sunet://refresh", () => {
+    void refreshState(activeTab === "clash");
+  });
+  await listen<import("./api").ClashTraffic>("sunet://clash-traffic", (ev) => {
+    if (activeTab === "clash") {
+      updateClashTrafficDom(h("view"), ev.payload);
+    }
+  });
+  await listen<import("./api").ClashLogLine>("sunet://clash-log", (ev) => {
+    if (activeTab === "clash") {
+      appendClashLogDom(h("view"), ev.payload);
+    }
+  });
+  await listen("sunet://clash-health", () => {
+    void refreshState(activeTab === "clash");
+  });
+
+  const openPalette = () => {
+    const cachedOv = state?.clash_enabled ? getCachedClashOverview() : null;
+    const nodeActions: PaletteAction[] = [];
+    if (cachedOv && cachedOv.status === "online") {
+      for (const g of cachedOv.groups) {
+        if (g.type !== "Selector") continue;
+        for (const n of g.nodes) {
+          nodeActions.push({
+            id: `node:${g.name}:${n.name}`,
+            label: `切节点 [${g.name}] → ${n.name}`,
+            hint: n.name === g.now ? "当前" : n.delay_ms ? `${n.delay_ms} ms` : g.type,
+            keywords: `${g.name} ${n.name} ${n.type} node proxy clash`,
+            run: () =>
+              api
+                .clashSelectProxy(g.name, n.name, cachedOv.instance.id)
+                .then(() => {
+                  g.now = n.name;
+                  invalidateClashView();
+                  ui.toast("info", `${g.name} 已切换`, n.name);
+                  void refreshState(activeTab === "clash");
+                })
+                .catch((err) => ui.toast("error", "切换节点失败", errText(err))),
+          });
+        }
+      }
+    }
+    const actions: PaletteAction[] = [
+      ...TABS.map((t) => ({
+        id: `tab:${t.id}`,
+        label: `打开「${t.label}」`,
+        hint: "标签页",
+        keywords: t.id,
+        run: () => navigate(t.id),
+      })),
+      {
+        id: "open:settings",
+        label: "打开设置",
+        hint: "偏好与权限",
+        keywords: "settings",
+        run: () => openSettingsModal(),
+      },
+      ...(state?.profiles ?? []).map((p) => ({
+        id: `profile:${p.id}`,
+        label: `切换方案「${p.name}」`,
+        hint: p.is_builtin ? "内置" : "方案",
+        run: () => applyProfile(p.id),
+      })),
+      ...(state?.clash_enabled
+        ? ([
+            ...(cachedOv
+              ? [
+                  {
+                    id: "clash:copy-env",
+                    label: "复制终端代理命令（PowerShell / Shell）",
+                    hint: `${cachedOv.instance.host}:${cachedOv.instance.mixed_port || cachedOv.instance.http_port || cachedOv.instance.socks_port}`,
+                    keywords: "export env terminal curl git npm powershell",
+                    run: () => copyClashTerminalEnv(cachedOv.instance),
+                  },
+                ]
+              : []),
+            {
+              id: "clash:rule",
+              label: "Clash：切换为规则模式",
+              hint: "rule",
+              run: () =>
+                api
+                  .clashSetMode("rule")
+                  .then(() => {
+                    invalidateClashView();
+                    return refreshState(true);
+                  })
+                  .catch((err) => ui.toast("error", "切换失败", errText(err))),
+            },
+            {
+              id: "clash:global",
+              label: "Clash：切换为全局模式",
+              hint: "global",
+              run: () =>
+                api
+                  .clashSetMode("global")
+                  .then(() => {
+                    invalidateClashView();
+                    return refreshState(true);
+                  })
+                  .catch((err) => ui.toast("error", "切换失败", errText(err))),
+            },
+            {
+              id: "clash:direct",
+              label: "Clash：切换为直连模式",
+              hint: "direct",
+              run: () =>
+                api
+                  .clashSetMode("direct")
+                  .then(() => {
+                    invalidateClashView();
+                    return refreshState(true);
+                  })
+                  .catch((err) => ui.toast("error", "切换失败", errText(err))),
+            },
+            {
+              id: "clash:rescue",
+              label: "断网自救：关闭系统代理（切回直连）",
+              hint: "proxy off",
+              run: () =>
+                api
+                  .clashSyncSystemProxy(false)
+                  .then(() => refreshState(true))
+                  .catch((err) => ui.toast("error", "操作失败", errText(err))),
+            },
+          ] as PaletteAction[])
+        : []),
+      ...nodeActions,
+    ];
+    openCommandPalette(actions, async (domain) => {
+      setPendingTraceDomain(domain);
+      await navigate("clash");
+    });
+  };
+
+  document.getElementById("btn-cmd-palette")?.addEventListener("click", openPalette);
+
+  // 全局命令面板：Ctrl/Cmd + K（仅主窗口内）
+  document.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      openPalette();
+    }
   });
   // 快捷面板用 sunet://navigate 把用户带到对应位置；settings 是唯一的非标签页目标
   await listen<string>("sunet://navigate", (ev) => {

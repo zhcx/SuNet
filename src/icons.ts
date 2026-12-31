@@ -61,6 +61,19 @@ export const icon = {
   folder: (s?: number) =>
     wrap('<path d="M4 7a1 1 0 0 1 1-1h4l2 2h8a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1z"/>', s),
   zap: (s?: number) => wrap('<path d="M13 3L5 13h6l-1 8 8-10h-6z"/>', s),
+  search: (s?: number) =>
+    wrap('<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.8-3.8"/>', s),
+  terminal: (s?: number) =>
+    wrap('<path d="M4 17l6-5-6-5M12 19h8"/>', s),
+  copy: (s?: number) =>
+    wrap('<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>', s),
+  plus: (s?: number) => wrap('<path d="M12 5v14M5 12h14"/>', s),
+  star: (s?: number) =>
+    wrap('<path d="M12 3.5l2.6 5.3 5.9.8-4.3 4.1 1 5.8L12 16.8l-5.2 2.7 1-5.8-4.3-4.1 5.9-.8z"/>', s),
+  starFill: (s?: number) =>
+    `<svg width="${s ?? 16}" height="${s ?? 16}" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5l2.6 5.3 5.9.8-4.3 4.1 1 5.8L12 16.8l-5.2 2.7 1-5.8-4.3-4.1 5.9-.8z"/></svg>`,
+  gauge: (s?: number) =>
+    wrap('<path d="M12 14l4-4"/><path d="M3.5 17a9 9 0 1 1 17 0"/>', s),
 } as const;
 
 export type IconName = keyof typeof icon;

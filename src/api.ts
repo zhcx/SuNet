@@ -469,6 +469,416 @@ export interface AppStateView {
   crash_recovery?: CrashInfo | null;
   tray: TrayStatus;
   can_undo_clear: boolean;
+  /** Clash 模块总开关是否已启用 */
+  clash_module_enabled?: boolean;
+  /** 快捷窗口 / 托盘是否应显示 Clash 相关信息（模块已启用且已有实例） */
+  clash_enabled?: boolean;
+  clash_has_instance?: boolean;
+  clash_prev_proxy_label?: string | null;
+  clash_health?: ClashHealthSnapshot;
+}
+
+// ---------------- Clash / Mihomo（P0：NAS / 远端控制中心） ----------------
+
+export type ClashMode = "rule" | "global" | "direct";
+
+export interface ClashHealthSnapshot {
+  instance_id?: string | null;
+  instance_name?: string | null;
+  /** unknown | online | offline | auth_error */
+  status: string;
+  mode?: string | null;
+  version?: string | null;
+  fail_count: number;
+  last_checked_at?: string | null;
+  message?: string | null;
+  up_bytes_per_sec: number;
+  down_bytes_per_sec: number;
+}
+
+export interface ClashVersion {
+  version: string;
+  meta: boolean;
+  premium: boolean;
+}
+
+export interface ClashTraffic {
+  up: number;
+  down: number;
+}
+
+export interface ProxyNodeView {
+  name: string;
+  type: string;
+  delay_ms?: number | null;
+  timed_out: boolean;
+  pinned: boolean;
+  udp: boolean;
+}
+
+export interface ProxyGroupView {
+  name: string;
+  type: string;
+  now: string;
+  pinned: boolean;
+  nodes: ProxyNodeView[];
+}
+
+export type ClashRoutingMode = "mixed" | "rule_port" | "gfwlist_pac";
+
+export interface ClashInstanceView {
+  id: string;
+  name: string;
+  kind: "remote" | "local";
+  host: string;
+  mixed_port: number;
+  http_port: number;
+  socks_port: number;
+  rule_port: number;
+  routing_mode: ClashRoutingMode;
+  controller_url: string;
+  has_secret: boolean;
+  allow_insecure_http_lan: boolean;
+  sync_system_proxy: boolean;
+  bypass: string;
+  pinned_groups: string[];
+  pinned_nodes: string[];
+  is_active: boolean;
+}
+
+export interface SaveClashInstanceInput {
+  id?: string;
+  name: string;
+  kind?: "remote" | "local";
+  host: string;
+  mixed_port?: number;
+  http_port?: number;
+  socks_port?: number;
+  rule_port?: number;
+  routing_mode?: ClashRoutingMode;
+  controller_url: string;
+  /** undefined = 保留旧 Secret；"" = 清除；非空 = 更新 */
+  secret?: string | null;
+  allow_insecure_http_lan?: boolean;
+  sync_system_proxy?: boolean;
+  bypass?: string;
+  set_active?: boolean;
+}
+
+export interface ClashOverview {
+  instance: ClashInstanceView;
+  status: "online" | "offline" | "auth_error";
+  version?: ClashVersion | null;
+  mode: ClashMode;
+  groups: ProxyGroupView[];
+  up_bytes_per_sec: number;
+  down_bytes_per_sec: number;
+  message?: string | null;
+  prev_proxy_label?: string | null;
+}
+
+export interface DiscoveredPort {
+  port: number;
+  role: string;
+  ok: boolean;
+  needs_secret: boolean;
+  note: string;
+}
+
+export interface DiscoverResult {
+  host: string;
+  suggested_mixed_port: number;
+  suggested_http_port: number;
+  suggested_socks_port: number;
+  suggested_controller_url?: string | null;
+  controller_needs_secret: boolean;
+  ports: DiscoveredPort[];
+}
+
+export interface DelayResult {
+  name: string;
+  delay_ms?: number | null;
+  ok: boolean;
+  message: string;
+}
+
+export interface BestNodeResult {
+  group: string;
+  selected: string;
+  delay_ms: number;
+}
+
+export interface ClashProbeConfig {
+  test_url: string;
+  concurrency: number;
+  timeout_ms: number;
+  watch_interval_sec: number;
+  fail_threshold: number;
+  auto_fallback: string;
+  auto_select_enabled: boolean;
+  auto_select_interval_sec: number;
+  auto_select_tolerance_ms: number;
+}
+
+export interface ClashRuleItem {
+  type: string;
+  payload: string;
+  proxy: string;
+}
+
+export interface ClashConnectionItem {
+  id: string;
+  host: string;
+  destination_ip: string;
+  destination_port: string;
+  network: string;
+  process: string;
+  rule: string;
+  rule_payload: string;
+  chains: string[];
+  upload: number;
+  download: number;
+  start: string;
+}
+
+export interface ClashConnectionsSnapshot {
+  upload_total: number;
+  download_total: number;
+  connections: ClashConnectionItem[];
+}
+
+export interface ClashLogLine {
+  type: string;
+  payload: string;
+}
+
+export interface TraceLayerView {
+  layer: string;
+  title: string;
+  status: string;
+  summary: string;
+  detail?: string | null;
+}
+
+export interface TraceReport {
+  domain: string;
+  hosts_hit?: string | null;
+  resolved_ips: string[];
+  dns_latency_ms?: number | null;
+  bypassed: boolean;
+  matched_rule?: ClashRuleItem | null;
+  policy_chain: string[];
+  final_delay_ms?: number | null;
+  layers: TraceLayerView[];
+  suggestions: string[];
+  available_groups: string[];
+}
+
+export interface ClashProxyRule {
+  domain: string;
+  target: string;
+}
+
+export interface ClashRulePackBinding {
+  id: string;
+  enabled: boolean;
+  target: string;
+}
+
+export interface ClashCustomGroup {
+  name: string;
+  kind: "select" | "url-test" | "fallback" | "load-balance";
+  filter: string;
+  interval_sec: number;
+  dialer_proxy: string;
+}
+
+export interface RulePackMeta {
+  id: string;
+  name: string;
+  default_target: string;
+  domain_count: number;
+  sample: string[];
+  note: string;
+}
+
+export interface ClashProviderItem {
+  name: string;
+  kind: "proxy" | "rule";
+  vehicle_type: string;
+  count: number;
+  updated_at: string;
+}
+
+export interface ClashProvidersSnapshot {
+  proxy_providers: ClashProviderItem[];
+  rule_providers: ClashProviderItem[];
+}
+
+export interface ClashOverrides {
+  direct_domains: string[];
+  proxy_rules: ClashProxyRule[];
+  rule_packs: ClashRulePackBinding[];
+  custom_groups: ClashCustomGroup[];
+  bypass_tailscale: boolean;
+  bypass_private_ipv6: boolean;
+  merge_yaml: string;
+}
+
+export interface OverridesView {
+  overrides: ClashOverrides;
+  rule_pack_catalog: RulePackMeta[];
+  yaml_snippet: string;
+  rule_count: number;
+}
+
+export interface ClashUserInfo {
+  upload: number;
+  download: number;
+  total: number;
+  expire: number;
+}
+
+export interface ClashSubscription {
+  id: string;
+  name: string;
+  url: string;
+  mirror: string;
+  interval_hours: number;
+  allow_insecure_http_lan: boolean;
+  last_sync?: string | null;
+  last_status: string;
+  last_message?: string | null;
+  userinfo?: ClashUserInfo | null;
+  proxy_count: number;
+  rule_count: number;
+  warnings: string[];
+}
+
+export interface ClashSyncReport {
+  subscription: ClashSubscription;
+  ok: boolean;
+  used_url: string;
+  prev_proxy_count: number;
+  prev_rule_count: number;
+  message: string;
+}
+
+export interface SubSnapshotItem {
+  id: string;
+  file_name: string;
+  bytes: number;
+  created_at: string;
+}
+
+export interface CoreStatusView {
+  installed: boolean;
+  bundled: boolean;
+  running: boolean;
+  privileged_tun: boolean;
+  binary_path: string;
+  sha256: string;
+  version: string;
+  pid?: number | null;
+  mixed_port: number;
+  controller_port: number;
+  auto_port_fallback: boolean;
+  auto_start: boolean;
+  active_subscription_id?: string | null;
+  enable_tun: boolean;
+  tun_stack: string;
+  dns_leak_guard: boolean;
+  enable_ipv6: boolean;
+  allow_lan: boolean;
+  sniffer_enabled: boolean;
+  unified_delay: boolean;
+  warnings: string[];
+  message?: string | null;
+}
+
+export interface ClashCoreConfig {
+  binary_path: string;
+  expected_sha256: string;
+  version: string;
+  mixed_port: number;
+  controller_port: number;
+  auto_port_fallback: boolean;
+  auto_start: boolean;
+  active_subscription_id?: string | null;
+  enable_tun: boolean;
+  tun_stack: string;
+  dns_leak_guard: boolean;
+  enable_ipv6: boolean;
+  allow_lan: boolean;
+  sniffer_enabled: boolean;
+  unified_delay: boolean;
+}
+
+export interface ClashSceneRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  trigger: "nas_offline" | "nas_online";
+  action: "direct_system" | "switch_instance" | "apply_profile";
+  target_id: string;
+}
+
+export interface GfwListConfig {
+  enabled: boolean;
+  url: string;
+  mirror: string;
+  allow_insecure_http_lan: boolean;
+  target_group: string;
+  inject_to_core: boolean;
+  last_sync?: string | null;
+  last_status: string;
+  last_message?: string | null;
+  proxy_count: number;
+  whitelist_count: number;
+}
+
+export interface GfwListPreset {
+  id: string;
+  name: string;
+  url: string;
+  mirror: string;
+  note: string;
+}
+
+export interface GfwListStatusView {
+  config: GfwListConfig;
+  presets: GfwListPreset[];
+  cache_exists: boolean;
+  sample_proxy: string[];
+  sample_whitelist: string[];
+}
+
+export interface GfwListSyncReport {
+  config: GfwListConfig;
+  ok: boolean;
+  used_url: string;
+  proxy_count: number;
+  whitelist_count: number;
+  message: string;
+}
+
+export interface PacServerStatus {
+  running: boolean;
+  url?: string | null;
+  target_endpoint: string;
+  proxy_domain_count: number;
+  whitelist_domain_count: number;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!bytes || bytes < 1024) return `${Math.max(0, Math.round(bytes || 0))} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export function formatBytesRate(bytes: number): string {
+  return `${formatBytes(bytes)}/s`;
 }
 
 export interface Source {
@@ -585,6 +995,89 @@ export const api = {
   proxyClear: () => call<ClearReport>("proxy_clear"),
   proxyUndoClear: () => call<boolean>("proxy_undo_clear"),
 
+  // clash / mihomo（P0：NAS / 远端控制中心）
+  clashListInstances: () => call<ClashInstanceView[]>("clash_list_instances"),
+  clashSaveInstance: (input: SaveClashInstanceInput) =>
+    call<ClashInstanceView>("clash_save_instance", { input }),
+  clashDeleteInstance: (id: string) => call<void>("clash_delete_instance", { id }),
+  clashActivateInstance: (id: string) =>
+    call<ClashInstanceView>("clash_activate_instance", { id }),
+  clashDiscover: (host: string) => call<DiscoverResult>("clash_discover", { host }),
+  clashOverview: (instanceId?: string | null) =>
+    call<ClashOverview>("clash_overview", { instanceId: instanceId ?? null }),
+  clashSetMode: (mode: ClashMode, instanceId?: string | null) =>
+    call<void>("clash_set_mode", { instanceId: instanceId ?? null, mode }),
+  clashSelectProxy: (group: string, name: string, instanceId?: string | null) =>
+    call<void>("clash_select_proxy", { instanceId: instanceId ?? null, group, name }),
+  clashTestDelay: (name: string, instanceId?: string | null) =>
+    call<DelayResult>("clash_test_delay", { instanceId: instanceId ?? null, name }),
+  clashTestGroup: (group: string, instanceId?: string | null) =>
+    call<DelayResult[]>("clash_test_group", { instanceId: instanceId ?? null, group }),
+  clashSelectBest: (group: string, instanceId?: string | null) =>
+    call<BestNodeResult>("clash_select_best", { instanceId: instanceId ?? null, group }),
+  clashCloseConnections: (instanceId?: string | null) =>
+    call<void>("clash_close_connections", { instanceId: instanceId ?? null }),
+  clashCloseConnection: (id: string, instanceId?: string | null) =>
+    call<void>("clash_close_connection", { instanceId: instanceId ?? null, id }),
+  clashConnections: (instanceId?: string | null) =>
+    call<ClashConnectionsSnapshot>("clash_connections", { instanceId: instanceId ?? null }),
+  clashRules: (instanceId?: string | null) =>
+    call<ClashRuleItem[]>("clash_rules", { instanceId: instanceId ?? null }),
+  clashTraceDomain: (domain: string, instanceId?: string | null) =>
+    call<TraceReport>("clash_trace_domain", { domain, instanceId: instanceId ?? null }),
+  clashOverridesGet: () => call<OverridesView>("clash_overrides_get"),
+  clashOverridesSave: (overrides: ClashOverrides, reloadCore = false) =>
+    call<[OverridesView, boolean]>("clash_overrides_save", { overrides, reloadCore }),
+  clashOverrideQuickAdd: (domain: string, target: string) =>
+    call<OverridesView>("clash_override_quick_add", { domain, target }),
+  clashProvidersList: (instanceId?: string | null) =>
+    call<ClashProvidersSnapshot>("clash_providers_list", { instanceId: instanceId ?? null }),
+  clashProviderUpdate: (kind: "proxy" | "rule", name: string, instanceId?: string | null) =>
+    call<void>("clash_provider_update", { instanceId: instanceId ?? null, kind, name }),
+  clashSetModuleEnabled: (enabled: boolean) =>
+    call<boolean>("clash_set_module_enabled", { enabled }),
+  clashBypassAdd: (domain: string) => call<ApplyReport>("clash_bypass_add", { domain }),
+  clashStreamLogs: (enabled: boolean, level?: string) =>
+    call<void>("clash_stream_logs", { enabled, level: level ?? "info" }),
+  clashSubsList: () => call<ClashSubscription[]>("clash_subs_list"),
+  clashSubsSave: (sub: ClashSubscription) => call<ClashSubscription>("clash_subs_save", { sub }),
+  clashSubsDelete: (id: string) => call<void>("clash_subs_delete", { id }),
+  clashSubsSync: (id: string) => call<ClashSyncReport>("clash_subs_sync", { id }),
+  clashSubsSnapshots: (id: string) => call<SubSnapshotItem[]>("clash_subs_snapshots", { id }),
+  clashSubsRestore: (id: string, snapId: string) =>
+    call<ClashSubscription>("clash_subs_restore", { id, snapId }),
+  clashCoreStatus: () => call<CoreStatusView>("clash_core_status"),
+  clashCoreImport: (path: string) => call<CoreStatusView>("clash_core_import", { path }),
+  clashCoreSaveConfig: (core: ClashCoreConfig) =>
+    call<CoreStatusView>("clash_core_save_config", { core }),
+  clashCoreStart: () => call<CoreStatusView>("clash_core_start"),
+  clashCoreStop: () => call<CoreStatusView>("clash_core_stop"),
+  clashSceneList: () => call<[ClashSceneRule[], boolean]>("clash_scene_list"),
+  clashSceneSave: (rule: ClashSceneRule) => call<ClashSceneRule[]>("clash_scene_save", { rule }),
+  clashSceneDelete: (id: string) => call<ClashSceneRule[]>("clash_scene_delete", { id }),
+  clashSceneSetPaused: (paused: boolean) => call<boolean>("clash_scene_set_paused", { paused }),
+  clashPinGroup: (group: string, instanceId?: string | null) =>
+    call<string[]>("clash_pin_group", { instanceId: instanceId ?? null, group }),
+  clashPinNode: (node: string, instanceId?: string | null) =>
+    call<string[]>("clash_pin_node", { instanceId: instanceId ?? null, node }),
+  clashGetProbeConfig: () => call<ClashProbeConfig>("clash_get_probe_config"),
+  clashSaveProbeConfig: (probe: ClashProbeConfig) =>
+    call<ClashProbeConfig>("clash_save_probe_config", { probe }),
+  clashAutoSelectNow: (instanceId?: string | null) =>
+    call<BestNodeResult | null>("clash_auto_select_now", { instanceId: instanceId ?? null }),
+  clashSyncSystemProxy: (enable: boolean, instanceId?: string | null) =>
+    call<ApplyReport>("clash_sync_system_proxy", { instanceId: instanceId ?? null, enable }),
+  clashRestorePrevProxy: () => call<ApplyReport>("clash_restore_prev_proxy"),
+  clashSetRoutingMode: (mode: ClashRoutingMode, instanceId?: string | null) =>
+    call<ApplyReport>("clash_set_routing_mode", { instanceId: instanceId ?? null, mode }),
+  clashGfwlistStatus: () => call<GfwListStatusView>("clash_gfwlist_status"),
+  clashGfwlistSave: (config: GfwListConfig) => call<GfwListConfig>("clash_gfwlist_save", { config }),
+  clashGfwlistSync: () => call<GfwListSyncReport>("clash_gfwlist_sync"),
+  clashGfwlistExportYaml: () => call<string>("clash_gfwlist_export_yaml"),
+  clashPacStatus: () => call<PacServerStatus>("clash_pac_status"),
+  clashStreamTraffic: (enabled: boolean) =>
+    call<void>("clash_stream_traffic", { enabled }),
+
   // dns
   dnsInterfaces: () => call<DnsInterfaceView[]>("dns_interfaces"),
   dnsGet: (alias: string) => call<DnsState>("dns_get", { alias }),
@@ -660,7 +1153,7 @@ export const api = {
 
 export function errText(e: unknown): string {
   if (e instanceof ApiError) {
-    return e.detail ? `[${e.code}] ${e.message}（${e.detail}）` : `[${e.code}] ${e.message}`;
+    return e.detail ? `${e.message}（${e.detail}）` : e.message;
   }
   return String(e);
 }

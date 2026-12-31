@@ -93,11 +93,19 @@ pub struct DnsTarget {
     pub v6: Option<Vec<String>>,
 }
 
+/// Clash 目标（P2：纳入四层原子事务；切换失败时逆序还原模式）
+#[derive(Clone, Debug, Default)]
+pub struct ClashTarget {
+    pub instance_id: Option<String>,
+    pub mode: Option<crate::clash::ClashMode>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ApplyTargets {
     pub hosts: Option<Vec<HostsEntry>>,
     pub proxy: Option<ProxyTarget>,
     pub dns: Option<DnsTarget>,
+    pub clash: Option<ClashTarget>,
     /// 校验失败（外网不通）时是否自动回滚：方案切换为 true，手动开关为 false
     pub strict_verify: bool,
 }
@@ -175,6 +183,7 @@ pub fn build_targets(cfg: &Config, p: &Profile) -> ApplyTargets {
         hosts,
         proxy,
         dns,
+        clash: None,
         strict_verify: true,
     }
 }
@@ -299,7 +308,11 @@ pub fn apply(state: &AppState, targets: &ApplyTargets, reason: &str) -> Result<A
     // 先剪掉「已经是目标状态」的层：避免为一次 no-op 白弹提权框、白起一个提权子进程
     let targets = &prune_satisfied(&targets);
 
-    if targets.hosts.is_none() && targets.proxy.is_none() && targets.dns.is_none() {
+    if targets.hosts.is_none()
+        && targets.proxy.is_none()
+        && targets.dns.is_none()
+        && targets.clash.is_none()
+    {
         return Ok(ApplyReport {
             ok: true,
             steps: vec![],
@@ -342,6 +355,34 @@ pub fn apply(state: &AppState, targets: &ApplyTargets, reason: &str) -> Result<A
     let mut steps: Vec<ApplyStep> = Vec::new();
     let mut applied: Vec<&'static str> = Vec::new();
     let mut failure: Option<AppError> = None;
+
+    // ── Apply ⓪ clash：先记录原模式，再切换目标模式（回滚逆序时最后还原 Clash）──
+    let mut prev_clash_state: Option<(Option<String>, crate::clash::ClashMode)> = None;
+    if let Some(ct) = targets.clash.as_ref() {
+        if let Some(want_mode) = ct.mode {
+            if let Ok(inst) = crate::clash::manager::resolve_instance(state, ct.instance_id.as_deref()) {
+                let prev_mode = crate::clash::manager::client_for(&inst)
+                    .ok()
+                    .and_then(|c| c.get_mode().ok());
+                match crate::clash::manager::set_mode(state, Some(&inst.id), want_mode) {
+                    Ok(()) => {
+                        if let Some(pm) = prev_mode {
+                            prev_clash_state = Some((Some(inst.id.clone()), pm));
+                        }
+                        steps.push(step_ok(
+                            "clash",
+                            format!("已切换 Clash 模式：{} → {}", inst.name, want_mode.as_str()),
+                        ));
+                        applied.push("clash");
+                    }
+                    Err(e) => {
+                        steps.push(step_err("clash", &e));
+                        failure = Some(e);
+                    }
+                }
+            }
+        }
+    }
 
     // ── Apply ① proxy：父进程侧准备（校验 / 前置探测 / 快照）──
     //
@@ -501,8 +542,24 @@ pub fn apply(state: &AppState, targets: &ApplyTargets, reason: &str) -> Result<A
         }
         let (rollback_steps, recovery) = rollback_layers(&snap, &layers);
         steps.extend(rollback_steps);
+        // 逆序回滚的最后一步：还原 Clash 运行模式
+        if let Some((inst_id, prev_mode)) = prev_clash_state.take() {
+            match crate::clash::manager::set_mode(state, inst_id.as_deref(), prev_mode) {
+                Ok(()) => steps.push(step_ok(
+                    "rollback",
+                    format!("已回滚 Clash 模式为 {}", prev_mode.as_str()),
+                )),
+                Err(e) => {
+                    steps.push(step_soft(
+                        "rollback",
+                        format!("回滚 Clash 模式失败：{e}"),
+                    ));
+                    recovery_required = true;
+                }
+            }
+        }
         rolled_back = true;
-        recovery_required = recovery;
+        recovery_required = recovery_required || recovery;
         if !recovery {
             let _ = backup::mark_restored(&snap.id);
         }
@@ -1018,7 +1075,17 @@ fn prepare_proxy(t: &ProxyTarget) -> Result<ProxyPlan> {
             probe_endpoints(&endpoints)?;
         }
         let before = system_proxy::read()?;
-        ensure_proxy_snapshot(&before)?;
+        let is_sunet_pac = before
+            .autoconfig_url
+            .as_deref()
+            .is_some_and(crate::clash::pac_server::is_sunet_pac_url);
+        if is_sunet_pac {
+            // 切换回 SuNet 方案或手动代理时，自动停用并清理 SuNet 自身的回环 GFWList PAC（绝不动第三方 PAC）
+            crate::clash::pac_server::stop();
+        } else {
+            ensure_proxy_snapshot(&before)?;
+        }
+        let effective_disable_pac = t.disable_pac || is_sunet_pac;
 
         let manual = ManualProxy {
             enable: true,
@@ -1031,7 +1098,7 @@ fn prepare_proxy(t: &ProxyTarget) -> Result<ProxyPlan> {
             https: https.as_ref().map(ProxyEndpoint::to_server),
             socks: socks.as_ref().map(ProxyEndpoint::to_server),
             bypass: t.bypass.clone(),
-            disable_pac: t.disable_pac,
+            disable_pac: effective_disable_pac,
         };
         let primary = &endpoints[0];
         let extra = endpoints[1..]
@@ -1057,11 +1124,25 @@ fn prepare_proxy(t: &ProxyTarget) -> Result<ProxyPlan> {
     } else {
         // 关闭代理：不用"ProxyEnable=0"简单粗暴，而是快照还原（§3.3）
         //
-        // 但还原点必须仍然"是我们的"：应用退出后用户可能已经自己配过代理，
-        // 按一份更早的文件还原等于把那段配置抹掉。过期就丢弃，退回"只关开关"。
-        let usable = read_proxy_snapshot_file().filter(|_| snapshot_still_ours());
+        // 但还原点必须仍然"是我们的"且不得是 SuNet 自己已停止的回环 PAC URL，
+        // 否则「默认 · 直连」会把失效的本地 PAC 又写回系统。
+        let now = system_proxy::read()?;
+        let now_is_sunet_pac = now
+            .autoconfig_url
+            .as_deref()
+            .is_some_and(crate::clash::pac_server::is_sunet_pac_url);
+        let usable = read_proxy_snapshot_file().filter(|snap| {
+            let snap_is_sunet_pac = snap
+                .autoconfig_url
+                .as_deref()
+                .is_some_and(crate::clash::pac_server::is_sunet_pac_url);
+            !snap_is_sunet_pac && snapshot_still_ours()
+        });
         if usable.is_none() {
             discard_stale_snapshot();
+        }
+        if t.disable_pac || now_is_sunet_pac {
+            crate::clash::pac_server::stop();
         }
         match usable {
             Some(snap) => {
@@ -1075,11 +1156,13 @@ fn prepare_proxy(t: &ProxyTarget) -> Result<ProxyPlan> {
                 })
             }
             None => {
-                let now = system_proxy::read()?;
+                let disable_pac = t.disable_pac || now_is_sunet_pac;
+                let mut off = ManualProxy::off(&now.bypass);
+                off.disable_pac = disable_pac;
                 Ok(ProxyPlan {
-                    write: ProxyWrite::Manual(ManualProxy::off(&now.bypass)),
+                    write: ProxyWrite::Manual(off),
                     report: ProxyReport::Disabled {
-                        pac_present: now.pac_present,
+                        pac_present: now.pac_present && !disable_pac,
                     },
                 })
             }
@@ -1721,6 +1804,7 @@ fn global_restore_targets(cfg: &crate::config::Config) -> Result<ApplyTargets> {
             v4: Some(Vec::new()),
             v6: Some(Vec::new()),
         }),
+        clash: None,
         strict_verify: false,
     })
 }
@@ -1877,6 +1961,7 @@ mod tests {
                 v4: Some(vec!["1.1.1.1".into()]),
                 v6: None,
             }),
+            clash: None,
             strict_verify: true,
         }
     }
@@ -1914,6 +1999,7 @@ mod tests {
                 ..Default::default()
             }),
             dns: None,
+            clash: None,
             strict_verify: true,
         };
         let ops = privileged_ops(&targets, Some(&plan)).unwrap();

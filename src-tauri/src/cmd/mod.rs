@@ -5,6 +5,7 @@
 //!   [需提权] = 内部自动走 ShellExecuteW + runas 拉起 --task 子进程
 //! 前端**不需要感知权限差异**，只在返回的 ApplyReport 里看是否弹过 UAC。
 
+pub mod clash;
 pub mod dns;
 pub mod hosts;
 pub mod netopt;

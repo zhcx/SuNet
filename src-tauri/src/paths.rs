@@ -132,6 +132,18 @@ pub fn ipc_dir() -> PathBuf {
     local_appdata_dir().join("ipc")
 }
 
+pub fn clash_dir() -> PathBuf {
+    appdata_dir().join("clash")
+}
+
+pub fn clash_core_dir() -> PathBuf {
+    clash_dir().join("core")
+}
+
+pub fn clash_profiles_dir() -> PathBuf {
+    clash_dir().join("profiles")
+}
+
 pub fn ensure_dirs() -> std::io::Result<()> {
     for d in [
         appdata_dir(),
@@ -139,6 +151,9 @@ pub fn ensure_dirs() -> std::io::Result<()> {
         backup_dir(),
         logs_dir(),
         staging_dir(),
+        clash_dir(),
+        clash_core_dir(),
+        clash_profiles_dir(),
         local_appdata_dir(),
         ipc_dir(),
     ] {

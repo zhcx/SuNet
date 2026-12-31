@@ -5,7 +5,8 @@ use crate::error::{AppError, Result};
 use crate::os::system_proxy::ProxyState;
 use crate::paths;
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// 共享句柄：Tauri 托管 `Arc<AppState>`，命令层 clone 后丢进 blocking 线程池
@@ -20,6 +21,40 @@ pub struct AppState {
     /// 订阅同步/提交的串行锁：并发同步不得交错写暂存或互相覆盖（§10.1）
     pub subscribe_lock: Mutex<()>,
     pub runtime: Mutex<RuntimeStatus>,
+    /// Clash 实时状态缓存与流控制（纯内存，不阻塞 get_app_state）
+    pub clash: Mutex<ClashRuntime>,
+}
+
+/// Clash 探活与实时状态（内存态）
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ClashHealthSnapshot {
+    pub instance_id: Option<String>,
+    pub instance_name: Option<String>,
+    /// unknown | online | offline | auth_error
+    pub status: String,
+    pub mode: Option<String>,
+    pub version: Option<String>,
+    pub fail_count: u32,
+    pub last_checked_at: Option<String>,
+    pub message: Option<String>,
+    pub up_bytes_per_sec: u64,
+    pub down_bytes_per_sec: u64,
+}
+
+#[derive(Default)]
+pub struct ClashRuntime {
+    pub health: ClashHealthSnapshot,
+    /// 当前活跃 `/traffic` 流的取消令牌（切走窗口/实例时置 true 立刻终止）
+    pub traffic_cancel: Option<Arc<AtomicBool>>,
+    /// 流代数：防止旧流退出时误清新流令牌
+    pub traffic_gen: u64,
+    /// 当前活跃 `/logs` 流的取消令牌与代数
+    pub log_cancel: Option<Arc<AtomicBool>>,
+    pub log_gen: u64,
+    /// 用户在本会话手动切换后暂停自动场景切换（避免软件跟用户抢开关）
+    pub auto_scene_paused: bool,
+    /// 延迟缓存：node_name → (delay_ms, checked_at_rfc3339)；0 表示超时
+    pub delay_cache: std::collections::HashMap<String, (u32, String)>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -95,6 +130,13 @@ impl AppState {
             subscribe_lock: Mutex::new(()),
             runtime: Mutex::new(RuntimeStatus {
                 shortcut_binding: binding,
+                ..Default::default()
+            }),
+            clash: Mutex::new(ClashRuntime {
+                health: ClashHealthSnapshot {
+                    status: "unknown".into(),
+                    ..Default::default()
+                },
                 ..Default::default()
             }),
         }

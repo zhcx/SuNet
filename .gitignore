@@ -12,3 +12,6 @@ src-tauri/gen/
 # Python 工具（netopt）的字节码缓存
 __pycache__/
 *.pyc
+
+# 内置 Mihomo sidecar（由 scripts/fetch-mihomo.mjs 自动拉取并校验 SHA-256，不进 Git 仓库）
+src-tauri/binaries/mihomo-*

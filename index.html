@@ -26,6 +26,11 @@
         </div>
 
         <div class="topbar-right">
+          <button id="btn-cmd-palette" class="cmd-trigger" title="全局快捷搜索：切节点、切方案、诊断域名（Ctrl/Cmd+K）">
+            <span class="i" id="cmd-trigger-icon"></span>
+            <span class="cmd-trigger-text">搜索</span>
+            <kbd class="kbd" id="cmd-trigger-kbd">Ctrl K</kbd>
+          </button>
           <span id="priv-badge" class="badge plain"></span>
           <button id="btn-theme" class="icon-btn" title="主题：跟随系统"></button>
           <button id="btn-settings" class="icon-btn" title="设置"></button>
@@ -39,6 +44,7 @@
       <main id="view" class="view"></main>
 
       <footer class="statusbar">
+        <span id="status-clash" class="status-item" title="去 Clash 控制中心" hidden></span>
         <span id="status-hosts" class="status-item" title="去 Hosts 页"></span>
         <span id="status-proxy" class="status-item" title="去代理页"></span>
         <span id="status-dns" class="status-item" title="去 DNS 页"></span>

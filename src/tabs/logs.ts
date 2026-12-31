@@ -17,14 +17,14 @@ export async function renderLogs(root: HTMLElement, ctx: TabCtx): Promise<void> 
           <p class="hint">按天切分，保留最近 ${ctx.state.settings.log_keep_days} 天；默认脱敏（代理主机、内网地址、用户目录）。</p>
         </div>
         <div class="actions">
-          <select id="lg-level">
-            <option value="error">error</option>
-            <option value="warn">warn</option>
-            <option value="info">info</option>
-            <option value="debug">debug</option>
-          </select>
+          <div class="segmented" id="lg-level" role="group" aria-label="日志级别下限">
+            <button type="button" data-v="error" title="只看 error">error</button>
+            <button type="button" data-v="warn" title="含 warn 及更严重">warn</button>
+            <button type="button" data-v="info" title="含 info 及更严重">info</button>
+            <button type="button" data-v="debug" title="全部（含 debug 载荷）">debug</button>
+          </div>
           <input type="text" id="lg-query" placeholder="过滤关键字…" style="width:180px" />
-          <label class="row"><input type="checkbox" id="lg-auto" /> 自动刷新</label>
+          <label class="switch"><input type="checkbox" id="lg-auto" /><span class="track"></span><span>自动刷新</span></label>
           <button id="lg-refresh">刷新</button>
           <button id="lg-open">打开日志目录</button>
           <button id="lg-export">导出诊断包</button>
@@ -55,10 +55,15 @@ export async function renderLogs(root: HTMLElement, ctx: TabCtx): Promise<void> 
 
   const view = root.querySelector("#lg-view") as HTMLElement;
   const stat = root.querySelector("#lg-stat") as HTMLElement;
-  const levelSel = root.querySelector("#lg-level") as HTMLSelectElement;
+  const levelSeg = root.querySelector("#lg-level") as HTMLDivElement;
   const queryInput = root.querySelector("#lg-query") as HTMLInputElement;
   const autoBox = root.querySelector("#lg-auto") as HTMLInputElement;
-  levelSel.value = levelFilter;
+  const paintLevel = (v: string) => {
+    levelSeg.querySelectorAll<HTMLButtonElement>("button").forEach((b) => {
+      b.setAttribute("aria-pressed", String(b.dataset.v === v));
+    });
+  };
+  paintLevel(levelFilter);
   queryInput.value = query;
 
   const order = ["error", "warn", "info", "debug"];
@@ -96,9 +101,12 @@ export async function renderLogs(root: HTMLElement, ctx: TabCtx): Promise<void> 
 
   await refresh();
 
-  levelSel.addEventListener("change", () => {
-    levelFilter = levelSel.value;
-    void refresh();
+  levelSeg.querySelectorAll<HTMLButtonElement>("button").forEach((b) => {
+    b.addEventListener("click", () => {
+      levelFilter = b.dataset.v ?? "info";
+      paintLevel(levelFilter);
+      void refresh();
+    });
   });
   queryInput.addEventListener("input", () => {
     query = queryInput.value;

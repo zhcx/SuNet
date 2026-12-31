@@ -34,6 +34,16 @@ pub const E6002: &str = "E6002";
 pub const E6003: &str = "E6003";
 /// 网络优化组件不可用（内嵌 netopt 需要本机有 Python 3）
 pub const E7001: &str = "E7001";
+/// Clash / Mihomo 远端或本机控制相关错误码（E8xxx）
+pub const E8001: &str = "E8001";
+pub const E8002: &str = "E8002";
+pub const E8003: &str = "E8003";
+pub const E8004: &str = "E8004";
+pub const E8005: &str = "E8005";
+pub const E8006: &str = "E8006";
+pub const E8007: &str = "E8007";
+pub const E8008: &str = "E8008";
+pub const E8009: &str = "E8009";
 pub const E9001: &str = "E9001";
 pub const E9002: &str = "E9002";
 pub const E0000: &str = "E0000";
@@ -67,6 +77,15 @@ pub fn text(code: &str) -> &'static str {
         E6002 => "订阅内容校验失败",
         E6003 => "订阅条目数超上限",
         E7001 => "网络优化组件不可用（需要本机安装 Python 3）",
+        E8001 => "Clash Controller 不可达（请检查 NAS 地址、端口或服务状态）",
+        E8002 => "Clash Controller 鉴权失败（Secret 不匹配）",
+        E8003 => "本机 Mihomo 内核缺失或校验失败",
+        E8004 => "本机 Mihomo 内核启动失败或端口被占用",
+        E8005 => "Clash 配置校验失败",
+        E8006 => "Clash 订阅拉取或解析失败",
+        E8007 => "节点测速超时或不可用",
+        E8008 => "TUN 启动失败或路由回读不一致",
+        E8009 => "当前 Clash 实例不支持此操作",
         E9001 => "配置文件由更新版本创建，已以只读模式启动",
         E9002 => "配置文件损坏或迁移失败，已以只读模式启动",
         E0000 => "内部错误",

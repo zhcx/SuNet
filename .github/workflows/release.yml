@@ -118,6 +118,10 @@ jobs:
       - name: 安装前端依赖（可复现：严格按 package-lock.json）
         run: npm ci
 
+      - name: 拉取并校验内置 Mihomo 内核（sidecar）
+        shell: bash
+        run: node scripts/fetch-mihomo.mjs ${{ matrix.target }}
+
       # ---- 测试：本地能跑的项目在流水线里一个都不许少 ----
       - name: 后端单元测试
         working-directory: src-tauri

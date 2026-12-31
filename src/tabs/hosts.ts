@@ -14,6 +14,7 @@ interface HostsDraft {
 let draft: HostsDraft = { ip: "", host: "", comment: "", resolve: "" };
 /** 上一次渲染时条目集合的签名，用于增量更新判断是否需要重建表格。 */
 let lastSig = "";
+let lastSourcesSig = "";
 /** 表格当前展示上限；超过 ROW_CAP 时先渲染一部分并提供「显示更多」。 */
 const ROW_CAP = 300;
 let visibleRows = ROW_CAP;
@@ -21,6 +22,12 @@ let visibleRows = ROW_CAP;
 function signatureOf(entries: HostsEntry[]): string {
   return entries
     .map((e) => JSON.stringify([e.id, e.ip, e.hostname, e.enabled ? 1 : 0, e.comment]))
+    .join(";");
+}
+
+function sourcesSigOf(sources: Source[]): string {
+  return sources
+    .map((s) => JSON.stringify([s.id, s.name, s.url, s.mirror, s.interval_hours, s.enabled, s.last_status, s.last_sync]))
     .join(";");
 }
 
@@ -318,6 +325,19 @@ export async function renderHosts(root: HTMLElement, ctx: TabCtx): Promise<void>
     }
   });
 
+  (root.querySelector("#src-add") as HTMLButtonElement).addEventListener("click", () =>
+    void sourceEditor(null, ctx),
+  );
+  (root.querySelector("#src-sync-all") as HTMLButtonElement).addEventListener("click", async () => {
+    ui.toast("info", "正在同步全部订阅源…");
+    try {
+      await api.sourcesSyncAll();
+      await ctx.refresh(true);
+    } catch (e) {
+      ui.toast("error", "同步失败", errText(e));
+    }
+  });
+  lastSourcesSig = sourcesSigOf(sources);
   void renderSources(root, sources, ctx);
 }
 
@@ -408,8 +428,9 @@ function drawRows(root: HTMLElement, view: HostsView, ctx: TabCtx): void {
 export async function updateHosts(root: HTMLElement, ctx: TabCtx): Promise<boolean> {
   if (!root.querySelector("#hs-tbody")) return false;
   let view: HostsView;
+  let sources: Source[];
   try {
-    view = await api.hostsList();
+    [view, sources] = await Promise.all([api.hostsList(), api.sourcesList()]);
   } catch {
     return false;
   }
@@ -419,6 +440,11 @@ export async function updateHosts(root: HTMLElement, ctx: TabCtx): Promise<boole
   if (sig !== lastSig) {
     lastSig = sig;
     renderTable(root, view, ctx, true);
+  }
+  const sSig = sourcesSigOf(sources);
+  if (sSig !== lastSourcesSig) {
+    lastSourcesSig = sSig;
+    void renderSources(root, sources, ctx);
   }
   return true;
 }
@@ -524,20 +550,6 @@ async function renderSources(root: HTMLElement, sources: Source[], ctx: TabCtx):
     });
     list.appendChild(box);
   }
-
-  (root.querySelector("#src-add") as HTMLButtonElement).addEventListener("click", () =>
-    void sourceEditor(null, ctx),
-  );
-  (root.querySelector("#src-sync-all") as HTMLButtonElement).addEventListener("click", async () => {
-    ui.toast("info", "正在同步全部订阅源…");
-    try {
-      await api.sourcesSyncAll();
-      // 变更清单由下方统一的"待确认渲染"展示（refresh 后重走 renderSources）
-      await ctx.refresh(true);
-    } catch (e) {
-      ui.toast("error", "同步失败", errText(e));
-    }
-  });
 
   // 无论同步发生在哪里（本页按钮 / 全部同步 / 通知跳转 / 启动时到期自动同步），
   // 只要存在待确认的暂存变更，打开本页就必须能看到确认清单 ——

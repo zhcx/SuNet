@@ -32,6 +32,14 @@ extern "system" {
     pub fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *mut DWORD) -> BOOL;
     pub fn TerminateProcess(hProcess: HANDLE, uExitCode: c_uint) -> BOOL;
     pub fn GetCurrentProcess() -> HANDLE;
+    pub fn CreateJobObjectW(lpJobAttributes: *const c_void, lpName: LPCWSTR) -> HANDLE;
+    pub fn SetInformationJobObject(
+        hJob: HANDLE,
+        JobObjectInformationClass: c_int,
+        lpJobObjectInformation: *const c_void,
+        cbJobObjectInformationLength: DWORD,
+    ) -> BOOL;
+    pub fn AssignProcessToJobObject(hJob: HANDLE, hProcess: HANDLE) -> BOOL;
     pub fn GetFileAttributesW(lpFileName: LPCWSTR) -> DWORD;
     pub fn ReplaceFileW(
         lpReplacedFileName: LPCWSTR,

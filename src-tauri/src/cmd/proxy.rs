@@ -123,30 +123,41 @@ pub async fn proxy_set(
 ) -> Result<apply::ApplyReport> {
     let s = state.inner().clone();
     let report = crate::cmd::blocking(move || {
+        let mut auto_disable_pac = cfg.disable_pac;
         if cfg.enable && !cfg.disable_pac {
             let current = system_proxy::read()?;
             if current.pac_present {
-                let error = AppError::coded(crate::error::E3005).with_detail(
-                    "检测到 PAC/WPAD 自动代理，系统会优先使用它。请确认停用 PAC 后再启用手动代理。",
-                );
-                return Ok(apply::ApplyReport {
-                    ok: false,
-                    steps: vec![crate::ipc::ApplyStep {
-                        kind: "proxy".into(),
-                        applied: false,
-                        verified: false,
-                        message: format!(
-                            "[{E3005}] {}",
-                            error.detail.as_deref().unwrap_or("PAC 冲突")
-                        ),
-                    }],
-                    rolled_back: false,
-                    recovery_required: false,
-                    snapshot_id: None,
-                    message: error.to_string(),
-                    prompted: false,
-                    txn: Default::default(),
-                });
+                let is_sunet_pac = current
+                    .autoconfig_url
+                    .as_deref()
+                    .is_some_and(crate::clash::pac_server::is_sunet_pac_url);
+                if is_sunet_pac {
+                    // SuNet 自身的回环 GFWList PAC：切回手动代理时自动停止并清除，不弹出 E3005 阻塞用户
+                    crate::clash::pac_server::stop();
+                    auto_disable_pac = true;
+                } else {
+                    let error = AppError::coded(crate::error::E3005).with_detail(
+                        "检测到 PAC/WPAD 自动代理，系统会优先使用它。请确认停用 PAC 后再启用手动代理。",
+                    );
+                    return Ok(apply::ApplyReport {
+                        ok: false,
+                        steps: vec![crate::ipc::ApplyStep {
+                            kind: "proxy".into(),
+                            applied: false,
+                            verified: false,
+                            message: format!(
+                                "[{E3005}] {}",
+                                error.detail.as_deref().unwrap_or("PAC 冲突")
+                            ),
+                        }],
+                        rolled_back: false,
+                        recovery_required: false,
+                        snapshot_id: None,
+                        message: error.to_string(),
+                        prompted: false,
+                        txn: Default::default(),
+                    });
+                }
             }
         }
         let bypass = if cfg.bypass.trim().is_empty() {
@@ -167,7 +178,7 @@ pub async fn proxy_set(
                 // 只填一半的要留到校验里报错，所以这里只滤掉"完全为空"的
                 https: cfg.https.clone().filter(|e| !empty_endpoint(e)),
                 socks: cfg.socks.clone().filter(|e| !empty_endpoint(e)),
-                disable_pac: cfg.disable_pac,
+                disable_pac: auto_disable_pac,
             }),
             // force = 用户在"仍要开启"确认框里明确选择跳过探测与复检回滚
             strict_verify: cfg.enable && !cfg.force,

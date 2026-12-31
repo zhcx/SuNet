@@ -37,6 +37,9 @@ pub(crate) const KNOWN_TASKS: &[&str] = &[
     // 静默提权通道的安装 / 卸载（仅 Windows 有效；必须在提权进程里执行）
     "silent_install",
     "silent_uninstall",
+    // 本机 Mihomo TUN 按需提权启停（P3：强制校验 SHA-256 + 固定参数 + 退出 flush DNS）
+    "clash_tun_start",
+    "clash_tun_stop",
 ];
 
 pub struct TaskArgs {
@@ -173,6 +176,9 @@ pub fn execute(task: &str, data: &Value) -> TaskOutput {
         // ── 静默提权通道（Windows 计划任务）的安装 / 卸载 ──
         // 装/删一个 `RL HIGHEST` 的计划任务本身就需要管理员，所以只能在提权进程里做。
         "silent_install" | "silent_uninstall" => silent_channel(task == "silent_install"),
+        // ── 本机 Mihomo TUN 模式按需提权启停（严格白名单校验 SHA-256 + 固定参数）──
+        "clash_tun_start" => clash_tun_start(data),
+        "clash_tun_stop" => clash_tun_stop(data),
         other => {
             TaskOutput::fail(AppError::coded(E1004).with_detail(format!("未知任务名：{other}")))
         }
@@ -207,6 +213,132 @@ fn autostart_set(data: &Value) -> TaskOutput {
 #[cfg(not(target_os = "windows"))]
 fn autostart_set(_data: &Value) -> TaskOutput {
     TaskOutput::fail(AppError::coded(E1004).with_detail("该任务仅 Windows 可用"))
+}
+
+/// 严格校验并启动本机 Mihomo TUN 进程（绝不接受任意命令行或未校验二进制）
+fn clash_tun_start(data: &Value) -> TaskOutput {
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    let Some(bin_s) = data["binary_path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return TaskOutput::fail(AppError::coded(E1004).with_detail("缺少 binary_path"));
+    };
+    let Some(expected_sha) = data["expected_sha256"].as_str().map(str::trim) else {
+        return TaskOutput::fail(
+            AppError::coded(E1004).with_detail("TUN 启动必须提供 expected_sha256"),
+        );
+    };
+    if expected_sha.len() != 64 || !expected_sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return TaskOutput::fail(AppError::coded(E1004).with_detail("expected_sha256 格式非法"));
+    }
+    let Some(cfg_s) = data["config_path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return TaskOutput::fail(AppError::coded(E1004).with_detail("缺少 config_path"));
+    };
+    let Some(dir_s) = data["clash_dir"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return TaskOutput::fail(AppError::coded(E1004).with_detail("缺少 clash_dir"));
+    };
+    let bin = Path::new(bin_s);
+    let cfg = Path::new(cfg_s);
+    let clash_dir = Path::new(dir_s);
+    let fname = bin.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if !matches!(fname, "mihomo" | "mihomo.exe") {
+        return TaskOutput::fail(AppError::coded(E1004).with_detail(format!(
+            "仅允许受控内核文件名（mihomo/mihomo.exe），拒绝：{fname}"
+        )));
+    }
+    if cfg.file_name().and_then(|s| s.to_str()) != Some("runtime-config.yaml") {
+        return TaskOutput::fail(
+            AppError::coded(E1004).with_detail("config_path 必须为 runtime-config.yaml"),
+        );
+    }
+    if !bin.exists() || !cfg.exists() || !clash_dir.is_dir() {
+        return TaskOutput::fail(
+            AppError::coded(crate::error::E8003).with_detail("内核或配置文件不存在"),
+        );
+    }
+    let actual_sha = match crate::util::sha256_file_hex(bin) {
+        Ok(h) => h,
+        Err(e) => {
+            return TaskOutput::fail(
+                AppError::coded(crate::error::E8003).with_detail(format!("校验 SHA-256 失败：{e}")),
+            );
+        }
+    };
+    if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+        return TaskOutput::fail(
+            AppError::coded(crate::error::E8003)
+                .with_detail("内核 SHA-256 校验不匹配，拒绝提权执行"),
+        );
+    }
+
+    let mut cmd = Command::new(bin);
+    cmd.arg("-d")
+        .arg(clash_dir)
+        .arg("-f")
+        .arg(cfg)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    match cmd.spawn() {
+        Ok(child) => {
+            let pid = child.id();
+            let _ = std::fs::write(clash_dir.join("tun.pid"), pid.to_string());
+            TaskOutput::ok().with_step(ok_step(
+                "clash_tun",
+                format!("已启动提权 Mihomo TUN（PID {pid}）"),
+            ))
+        }
+        Err(e) => TaskOutput::fail(
+            AppError::coded(crate::error::E8004).with_detail(format!("启动 TUN 内核失败：{e}")),
+        ),
+    }
+}
+
+/// 停止记录在 `tun.pid` 中的提权 Mihomo TUN 进程并刷新 DNS 缓存（避免残留 Fake-IP）
+fn clash_tun_stop(data: &Value) -> TaskOutput {
+    let Some(dir_s) = data["clash_dir"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return TaskOutput::fail(AppError::coded(E1004).with_detail("缺少 clash_dir"));
+    };
+    let pid_file = std::path::Path::new(dir_s).join("tun.pid");
+    if let Ok(text) = std::fs::read_to_string(&pid_file) {
+        if let Ok(pid) = text.trim().parse::<u32>() {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/F", "/T"])
+                    .creation_flags(0x0800_0000)
+                    .output();
+            }
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+        }
+        let _ = std::fs::remove_file(&pid_file);
+    }
+    let _ = crate::critsec::with_critical_section(dns_client::flush);
+    TaskOutput::ok().with_step(ok_step("clash_tun", "已停止 TUN 内核并刷新 DNS 缓存"))
 }
 
 /// 静默提权通道（Windows 计划任务）的安装 / 卸载。
@@ -715,5 +847,34 @@ mod tests {
 
         let empty = execute("batch", &serde_json::json!({ "ops": [] }));
         assert!(!empty.ok);
+    }
+
+    #[test]
+    fn clash_tun_start_rejects_missing_sha_and_bad_binary_name() {
+        assert!(KNOWN_TASKS.contains(&"clash_tun_start"));
+        assert!(KNOWN_TASKS.contains(&"clash_tun_stop"));
+        let bad_sha = execute(
+            "clash_tun_start",
+            &serde_json::json!({
+                "binary_path": "mihomo.exe",
+                "expected_sha256": "short",
+                "config_path": "runtime-config.yaml",
+                "clash_dir": "."
+            }),
+        );
+        assert!(!bad_sha.ok);
+        assert_eq!(bad_sha.error.unwrap().code, E1004);
+
+        let bad_name = execute(
+            "clash_tun_start",
+            &serde_json::json!({
+                "binary_path": "cmd.exe",
+                "expected_sha256": "a".repeat(64),
+                "config_path": "runtime-config.yaml",
+                "clash_dir": "."
+            }),
+        );
+        assert!(!bad_name.ok);
+        assert_eq!(bad_name.error.unwrap().code, E1004);
     }
 }

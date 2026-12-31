@@ -9,6 +9,7 @@ import {
 } from "./api";
 import * as ui from "./ui";
 import * as os from "./platform";
+import { ACCENT_PRESETS, applyAccent, currentAccent, type AccentPreset } from "./theme";
 
 export async function openSettingsModal(): Promise<void> {
   const { box, close } = ui.openModal("设置");
@@ -29,22 +30,36 @@ export async function openSettingsModal(): Promise<void> {
 
   const form = document.createElement("div");
   form.innerHTML = `
+    <div class="section-title">外观与主题色</div>
+    <div class="field-grid">
+      <span>强调色</span>
+      <div class="accent-swatches" id="set-accent-swatches">
+        ${ACCENT_PRESETS.map(
+          (a) =>
+            `<button type="button" class="accent-swatch" data-accent-id="${a.id}" aria-pressed="${currentAccent() === a.id}" title="${a.name}"><i style="background:${a.swatch}"></i><span>${a.name}</span></button>`,
+        ).join("")}
+      </div>
+    </div>
+
     <div class="section-title">行为</div>
     <div class="field-grid">
       <span>退出时</span>
-      <select id="set-on-exit">
-        <option value="keep">保持当前状态（默认：开了代理就是一直在用）</option>
-        <option value="restore_if_changed">若本次运行改过，则还原</option>
-        <option value="always_restore">总是还原为启动前状态</option>
-      </select>
+      <div class="actions" style="flex-direction:column;align-items:flex-start;gap:4px">
+        <div class="segmented" id="set-on-exit" role="group" aria-label="退出行为">
+          <button type="button" data-v="keep">保持现状</button>
+          <button type="button" data-v="restore_if_changed">改过则还原</button>
+          <button type="button" data-v="always_restore">总是还原</button>
+        </div>
+        <span class="hint" id="set-on-exit-hint"></span>
+      </div>
       <span>启动</span>
-      <div class="actions" style="flex-direction:column;align-items:flex-start">
-        <label class="row"><input type="checkbox" id="set-start-min" /> 启动后直接最小化到托盘（首次运行例外，会先显示主窗口）</label>
-        <label class="row"><input type="checkbox" id="set-restore-launch" /> 启动后自动恢复上次方案（含 hosts/DNS 时${os.AUTH_HINT}）</label>
+      <div class="actions" style="flex-direction:column;align-items:flex-start;gap:6px">
+        <label class="switch"><input type="checkbox" id="set-start-min" /><span class="track"></span><span>启动后直接最小化到托盘（首次运行例外，会先显示主窗口）</span></label>
+        <label class="switch"><input type="checkbox" id="set-restore-launch" /><span class="track"></span><span>启动后自动恢复上次方案（含 hosts/DNS 时${os.AUTH_HINT}）</span></label>
       </div>
       <span>提权</span>
-      <div class="actions" style="flex-direction:column;align-items:flex-start">
-        <label class="row"><input type="checkbox" id="set-elev-notice" /> 修改 hosts/DNS 前先显示说明对话框</label>
+      <div class="actions" style="flex-direction:column;align-items:flex-start;gap:6px">
+        <label class="switch"><input type="checkbox" id="set-elev-notice" /><span class="track"></span><span>修改 hosts/DNS 前先显示说明对话框</span></label>
         <div class="row" id="set-silent-row" hidden>
           <span class="badge plain" id="set-silent-badge">…</span>
           <button class="sm" id="set-silent-reinstall" type="button" hidden>重新安装</button>
@@ -54,7 +69,7 @@ export async function openSettingsModal(): Promise<void> {
       </div>
       <span>开机自启</span>
       <div class="actions">
-        <label class="row"><input type="checkbox" id="set-autostart" /> 通过${os.AUTOSTART_LABEL}在登录后静默启动（${os.AUTOSTART_HINT}）</label>
+        <label class="switch"><input type="checkbox" id="set-autostart" /><span class="track"></span><span>通过${os.AUTOSTART_LABEL}在登录后静默启动（${os.AUTOSTART_HINT}）</span></label>
       </div>
     </div>
 
@@ -73,24 +88,40 @@ export async function openSettingsModal(): Promise<void> {
     </div>
     <p class="hint" id="set-hotkey-tip">点击左侧方框，然后直接按下组合键即可录制（至少包含一个 ${os.MOD_NAMES} 修饰键，按 Esc 取消本次录制）。按一下切到「默认 · 直连」（关代理、清托管 hosts、DNS 还原自动），再按一下切回之前的方案；含 hosts / DNS 的切换${os.AUTH_HINT}，结果以通知提示。托盘菜单与主界面始终可用。</p>
 
-    <div class="section-title">代理</div>
-    <label class="row"><input type="checkbox" id="set-probe" /> 开启代理前做连通性自检（强烈建议保持开启，否则代理软件没启动会造成全局断网）</label>
+    <div class="section-title">代理与 Clash 模块</div>
+    <div class="actions" style="flex-direction:column;align-items:flex-start;gap:6px">
+      <label class="switch"><input type="checkbox" id="set-probe" /><span class="track"></span><span>开启代理前做连通性自检（强烈建议保持开启，否则代理软件没启动会造成全局断网）</span></label>
+      <label class="switch"><input type="checkbox" id="set-clash-enabled" /><span class="track"></span><span>启用 Clash 模块（未启用时快捷窗口与托盘不显示任何 Clash 信息；停用保留所有配置）</span></label>
+    </div>
 
     <div class="section-title">日志与快照</div>
     <div class="field-grid">
       <span>日志级别</span>
-      <select id="set-log-level">
-        <option value="error">error</option>
-        <option value="warn">warn</option>
-        <option value="info">info（默认）</option>
-        <option value="debug">debug（记录完整载荷，调试后建议切回）</option>
-      </select>
+      <div class="actions" style="flex-direction:column;align-items:flex-start;gap:4px">
+        <div class="segmented" id="set-log-level" role="group" aria-label="日志级别">
+          <button type="button" data-v="error">error</button>
+          <button type="button" data-v="warn">warn</button>
+          <button type="button" data-v="info">info</button>
+          <button type="button" data-v="debug">debug</button>
+        </div>
+        <span class="hint" id="set-log-level-hint"></span>
+      </div>
       <span>脱敏</span>
-      <label class="row"><input type="checkbox" id="set-log-redact" /> 日志中隐藏代理主机、内网地址与用户目录</label>
+      <label class="switch"><input type="checkbox" id="set-log-redact" /><span class="track"></span><span>日志中隐藏代理主机、内网地址与用户目录</span></label>
       <span>日志保留</span>
-      <label class="row"><input type="number" id="set-log-days" min="1" max="90" style="width:80px" /> 天</label>
+      <div class="segmented" id="set-log-days" role="group" aria-label="日志保留天数">
+        <button type="button" data-v="7">7 天</button>
+        <button type="button" data-v="14">14 天</button>
+        <button type="button" data-v="30">30 天</button>
+        <button type="button" data-v="90">90 天</button>
+      </div>
       <span>快照保留</span>
-      <label class="row"><input type="number" id="set-snap-keep" min="3" max="100" style="width:80px" /> 份</label>
+      <div class="segmented" id="set-snap-keep" role="group" aria-label="快照保留份数">
+        <button type="button" data-v="10">10 份</button>
+        <button type="button" data-v="20">20 份</button>
+        <button type="button" data-v="50">50 份</button>
+        <button type="button" data-v="100">100 份</button>
+      </div>
     </div>
 
     <div class="section-title">目录与诊断</div>
@@ -106,16 +137,72 @@ export async function openSettingsModal(): Promise<void> {
   box.appendChild(form);
 
   const q = <T extends HTMLElement>(sel: string) => box.querySelector(sel) as T;
-  q<HTMLSelectElement>("#set-on-exit").value = s.on_exit;
   q<HTMLInputElement>("#set-start-min").checked = s.start_minimized;
   q<HTMLInputElement>("#set-restore-launch").checked = s.restore_on_launch;
   q<HTMLInputElement>("#set-elev-notice").checked = s.confirm_elevation_notice;
   q<HTMLInputElement>("#set-autostart").checked = st.autostart_enabled;
   q<HTMLInputElement>("#set-probe").checked = s.proxy_probe_before_enable;
-  q<HTMLSelectElement>("#set-log-level").value = s.log_level;
+  q<HTMLInputElement>("#set-clash-enabled").checked = !!st.clash_module_enabled;
+
+  // 分段按钮：单选一组，aria-pressed 即选中态；state 变量为保存真源，
+  // 当前值不在预设里时不按任何钮（保存仍用原值）。
+  const seg = (sel: string, initial: string, onChange?: (v: string) => void) => {
+    const el = q<HTMLDivElement>(sel);
+    const paint = (v: string) => {
+      el.querySelectorAll<HTMLButtonElement>("button").forEach((b) => {
+        b.setAttribute("aria-pressed", String(b.dataset.v === v));
+      });
+    };
+    el.querySelectorAll<HTMLButtonElement>("button").forEach((b) => {
+      b.addEventListener("click", () => {
+        const v = b.dataset.v ?? "";
+        paint(v);
+        onChange?.(v);
+      });
+    });
+    paint(initial);
+  };
+
+  let onExit = s.on_exit;
+  let logLevel = s.log_level;
+  let logDays = String(s.log_keep_days);
+  let snapKeep = String(s.hosts_backup_keep);
+  const exitHints: Record<string, string> = {
+    keep: "退出时保持当前状态（默认：开了代理就是一直在用）",
+    restore_if_changed: "若本次运行改过系统设置，退出时还原",
+    always_restore: "退出时总是还原为启动前状态",
+  };
+  const levelHints: Record<string, string> = {
+    error: "只记录错误",
+    warn: "记录错误与警告",
+    info: "记录常规运行信息（默认）",
+    debug: "记录完整载荷，调试后建议切回",
+  };
+  const exitHintEl = q<HTMLElement>("#set-on-exit-hint");
+  const levelHintEl = q<HTMLElement>("#set-log-level-hint");
+  seg("#set-on-exit", onExit, (v) => {
+    onExit = v;
+    exitHintEl.textContent = exitHints[v] ?? "";
+  });
+  exitHintEl.textContent = exitHints[onExit] ?? "";
+  seg("#set-log-level", logLevel, (v) => {
+    logLevel = v;
+    levelHintEl.textContent = levelHints[v] ?? "";
+  });
+  levelHintEl.textContent = levelHints[logLevel] ?? "";
+  seg("#set-log-days", logDays, (v) => (logDays = v));
+  seg("#set-snap-keep", snapKeep, (v) => (snapKeep = v));
+
+  box.querySelectorAll<HTMLButtonElement>(".accent-swatch").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.accentId as AccentPreset;
+      applyAccent(id);
+      box.querySelectorAll<HTMLButtonElement>(".accent-swatch").forEach((b) => {
+        b.setAttribute("aria-pressed", String(b === btn));
+      });
+    });
+  });
   q<HTMLInputElement>("#set-log-redact").checked = s.log_redact;
-  q<HTMLInputElement>("#set-log-days").value = String(s.log_keep_days);
-  q<HTMLInputElement>("#set-snap-keep").value = String(s.hosts_backup_keep);
   q("#set-version").textContent = `程序版本 ${st.version} · 配置目录 ${st.read_only ? "（只读模式）" : ""}`;
 
   // 静默提权通道（Windows 计划任务 / macOS 免密助手）：装 / 卸各需要一次提权确认；
@@ -259,8 +346,8 @@ export async function openSettingsModal(): Promise<void> {
       .map((p) => `<kbd class="kbd">${ui.esc(os.MOD_GLYPH[p] ?? GLYPH[p] ?? p)}</kbd>`)
       .join('<span class="hotkey-plus">+</span>');
 
-  const renderKeys = (binding: string): void => {
-    const parts = binding.split("+").map((p) => p.trim()).filter(Boolean);
+  const renderKeys = (binding?: string | null): void => {
+    const parts = (binding ?? "").split("+").map((p) => p.trim()).filter(Boolean);
     keysEl.innerHTML = parts.length
       ? chips(parts)
       : '<span class="muted">未设置</span>';
@@ -487,6 +574,21 @@ export async function openSettingsModal(): Promise<void> {
     }
   });
 
+  q<HTMLInputElement>("#set-clash-enabled").addEventListener("change", async (ev) => {
+    const enable = (ev.target as HTMLInputElement).checked;
+    try {
+      await api.clashSetModuleEnabled(enable);
+      ui.toast(
+        "info",
+        enable ? "Clash 模块已启用" : "Clash 模块已停用",
+        enable ? "快捷窗口与托盘已同步显示 Clash 控制卡片" : "已停止内置内核并从快捷窗口隐藏 Clash 信息",
+      );
+    } catch (e) {
+      ui.toast("error", "切换 Clash 模块失败", errText(e));
+      (ev.target as HTMLInputElement).checked = !enable;
+    }
+  });
+
   box.querySelectorAll<HTMLButtonElement>("[data-dir]").forEach((btn) => {
     btn.addEventListener("click", () => void api.systemOpenDir(btn.dataset.dir ?? "config"));
   });
@@ -521,16 +623,16 @@ export async function openSettingsModal(): Promise<void> {
     void stopRecording();
     const next: Settings = {
       ...s,
-      on_exit: q<HTMLSelectElement>("#set-on-exit").value,
+      on_exit: onExit,
       start_minimized: q<HTMLInputElement>("#set-start-min").checked,
       restore_on_launch: q<HTMLInputElement>("#set-restore-launch").checked,
       confirm_elevation_notice: q<HTMLInputElement>("#set-elev-notice").checked,
       silent_elevation: silentEnabled,
       proxy_probe_before_enable: q<HTMLInputElement>("#set-probe").checked,
-      log_level: q<HTMLSelectElement>("#set-log-level").value,
+      log_level: logLevel,
       log_redact: q<HTMLInputElement>("#set-log-redact").checked,
-      log_keep_days: Number(q<HTMLInputElement>("#set-log-days").value) || 7,
-      hosts_backup_keep: Number(q<HTMLInputElement>("#set-snap-keep").value) || 20,
+      log_keep_days: Number(logDays) || 7,
+      hosts_backup_keep: Number(snapKeep) || 20,
       autostart: { ...s.autostart, enabled: q<HTMLInputElement>("#set-autostart").checked },
       // 热键只能用“真实生效”的 applied。settings_save 是整体替换 settings，
       // 展开弹层打开时的旧快照会把刚用「应用」改好的组合写回旧值（改绑被静默回滚）。

@@ -85,8 +85,8 @@ export async function renderProxy(root: HTMLElement, ctx: TabCtx): Promise<void>
       </div>
 
       <div style="margin:12px 0">
-        <label class="row"><input type="checkbox" id="px-probe" ${view.probe_before_enable ? "checked" : ""} />
-          开启前做协议级连通性自检（并发检查 HTTP / HTTPS CONNECT / SOCKS5，失败会拒绝开启并说明原因）</label>
+        <label class="switch"><input type="checkbox" id="px-probe" ${view.probe_before_enable ? "checked" : ""} /><span class="track"></span>
+          <span>开启前做协议级连通性自检（并发检查 HTTP / HTTPS CONNECT / SOCKS5，失败会拒绝开启并说明原因）</span></label>
       </div>
 
       <div class="actions">

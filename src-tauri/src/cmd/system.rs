@@ -67,6 +67,14 @@ pub struct AppStateView {
     pub crash_recovery: Option<CrashInfo>,
     pub tray: TrayStatus,
     pub can_undo_clear: bool,
+    /// 是否已启用 Clash 模块（主界面与设置开关）
+    pub clash_module_enabled: bool,
+    /// 快捷窗口 / 托盘是否应显示 Clash 信息（模块已启用且已有实例）
+    pub clash_enabled: bool,
+    pub clash_has_instance: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clash_prev_proxy_label: Option<String>,
+    pub clash_health: crate::state::ClashHealthSnapshot,
 }
 
 /// 切到这个方案会不会**弹出**管理员授权框。
@@ -181,6 +189,15 @@ pub async fn get_app_state(app: AppHandle) -> Result<AppStateView> {
             crash_recovery: crash,
             tray,
             can_undo_clear: can_undo,
+            clash_module_enabled: cfg.clash.is_enabled(),
+            clash_enabled: cfg.clash.is_enabled() && !cfg.clash.instances.is_empty(),
+            clash_has_instance: !cfg.clash.instances.is_empty(),
+            clash_prev_proxy_label: crate::clash::manager::pre_clash_proxy_label(&cfg),
+            clash_health: state
+                .clash
+                .lock()
+                .map(|rt| rt.health.clone())
+                .unwrap_or_default(),
         })
     })
     .await
@@ -1007,6 +1024,7 @@ pub async fn logs_export(_app: AppHandle, state: State<'_, SharedState>) -> Resu
                  包含内容：\n\
                  - logs/            最近 3 天日志\n\
                  - state.json       当前三层状态 + 方案列表\n\
+                 - clash.json       脱敏后的 Clash 运行态、订阅统计与防泄漏提示\n\
                  - environment.json 系统与运行环境\n\
                  - config.schema.json\n\n\
                  已脱敏：代理主机名（保留端口）、内网地址、用户目录、订阅 URL 的 query 段。\n",
@@ -1044,6 +1062,50 @@ pub async fn logs_export(_app: AppHandle, state: State<'_, SharedState>) -> Resu
         });
         zip.start_file("state.json", opts)?;
         zip.write_all(serde_json::to_string_pretty(&state_json)?.as_bytes())?;
+
+        // 脱敏导出 Clash 运行态摘要（绝不包含 Secret 或订阅 URL token）
+        let clash_health = s.clash.lock().map(|rt| rt.health.clone()).unwrap_or_default();
+        let clash_json = serde_json::json!({
+            "active_instance_id": cfg.clash.active_instance_id,
+            "instances": cfg.clash.instances.iter().map(|i| serde_json::json!({
+                "id": i.id,
+                "name": i.name,
+                "kind": i.kind,
+                "host": crate::logging::redact_text(&i.host),
+                "mixed_port": i.mixed_port,
+                "controller_url": crate::logging::redact_url(&i.controller_url),
+                "has_secret": crate::clash::secrets::has(&i.secret_ref),
+                "allow_insecure_http_lan": i.allow_insecure_http_lan,
+            })).collect::<Vec<_>>(),
+            "health": clash_health,
+            "subscriptions": cfg.clash.subscriptions.iter().map(|sub| serde_json::json!({
+                "name": sub.name,
+                "url": crate::logging::redact_url(&sub.url),
+                "last_status": sub.last_status,
+                "last_sync": sub.last_sync,
+                "proxy_count": sub.proxy_count,
+                "rule_count": sub.rule_count,
+                "warnings": sub.warnings,
+            })).collect::<Vec<_>>(),
+            "core": {
+                "version": cfg.clash.core.version,
+                "sha256_prefix": cfg.clash.core.expected_sha256.chars().take(12).collect::<String>(),
+                "mixed_port": cfg.clash.core.mixed_port,
+                "controller_port": cfg.clash.core.controller_port,
+                "enable_tun": cfg.clash.core.enable_tun,
+                "tun_stack": cfg.clash.core.tun_stack,
+                "dns_leak_guard": cfg.clash.core.dns_leak_guard,
+            },
+            "overrides": {
+                "direct_count": cfg.clash.overrides.direct_domains.len(),
+                "proxy_rule_count": cfg.clash.overrides.proxy_rules.len(),
+                "bypass_tailscale": cfg.clash.overrides.bypass_tailscale,
+                "bypass_private_ipv6": cfg.clash.overrides.bypass_private_ipv6,
+            },
+            "dns_leak_warnings": crate::clash::supervisor::dns_leak_warnings(&cfg.clash),
+        });
+        zip.start_file("clash.json", opts)?;
+        zip.write_all(serde_json::to_string_pretty(&clash_json)?.as_bytes())?;
 
         let env_json = serde_json::json!({
             "os": os_version(),

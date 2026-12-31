@@ -404,6 +404,35 @@ pub fn notify_changed() -> bool {
     }
 }
 
+/// 设置或清除系统 PAC（AutoConfigURL）。
+/// - `Some(url)`：写入 `AutoConfigURL` 并关闭 `ProxyEnable`，确保由 PAC 接管分流。
+/// - `None`：仅删除 `AutoConfigURL`（保留手动代理与绕过列表）。
+pub fn set_pac_url(url: Option<&str>) -> Result<()> {
+    let key = open(false)?;
+    match url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) => {
+            key.set_value("AutoConfigURL", &u).map_err(|e| {
+                crate::error::AppError::new(E3003, format!("写入 AutoConfigURL 失败：{e}"))
+            })?;
+            key.set_value("ProxyEnable", &0u32).map_err(|e| {
+                crate::error::AppError::new(E3003, format!("关闭 ProxyEnable 失败：{e}"))
+            })?;
+        }
+        None => match key.delete_value("AutoConfigURL") {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(crate::error::AppError::new(
+                    E3003,
+                    format!("删除 AutoConfigURL 失败：{e}"),
+                ))
+            }
+        },
+    }
+    let _ = notify_changed();
+    Ok(())
+}
+
 /// 写代理是否需要管理员权限。
 ///
 /// Windows 走 HKCU，普通用户即可写 → false。

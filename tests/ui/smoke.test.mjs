@@ -61,12 +61,73 @@ async function openApp(t, path = "/") {
     window.__test = {
       proxy, profile, state, calls: [], delayHosts: false, delayNetopt: false, proxyResult: null,
       netoptView, netoptAudits: [], netoptOptimizeResult: null, netoptRollbackResult: null,
+      clashInstances: [],
+      clashGroups: [
+        {
+          name: "Proxy", type: "Selector", now: "HK-01", pinned: true,
+          nodes: [
+            { name: "HK-01", type: "Trojan", udp: true, delay_ms: 42, timed_out: false, pinned: true },
+            { name: "JP-Tokyo", type: "VLESS", udp: true, delay_ms: 68, timed_out: false, pinned: false },
+            { name: "US-Timeout", type: "Shadowsocks", udp: false, delay_ms: null, timed_out: true, pinned: false },
+          ],
+        },
+      ],
+      clashMode: "rule",
+      clashPac: { running: false, url: null, target_endpoint: "", proxy_domain_count: 0, whitelist_domain_count: 0 },
+      clashGfw: {
+        config: {
+          enabled: true,
+          url: "https://cdn.jsdelivr.net/gh/gfwlist/gfwlist@master/gfwlist.txt",
+          mirror: "https://raw.githubusercontent.com/gfwlist/gfwlist/master/gfwlist.txt",
+          allow_insecure_http_lan: false,
+          target_group: "PROXY",
+          inject_to_core: false,
+          last_sync: null,
+          last_status: "never",
+          last_message: null,
+          proxy_count: 0,
+          whitelist_count: 0,
+        },
+        presets: [
+          {
+            id: "gfwlist-official",
+            name: "GFWList 官方规则（jsDelivr 加速）",
+            url: "https://cdn.jsdelivr.net/gh/gfwlist/gfwlist@master/gfwlist.txt",
+            mirror: "https://raw.githubusercontent.com/gfwlist/gfwlist/master/gfwlist.txt",
+            note: "标准 Base64 AutoProxy 格式",
+          },
+        ],
+        cache_exists: false,
+        sample_proxy: [],
+        sample_whitelist: [],
+      },
     };
     let callback = 0;
+    const listeners = {};
+    window.__test.emit = (ev, payload) => {
+      for (const fn of listeners[ev] || []) fn({ event: ev, payload });
+    };
     window.__TAURI_INTERNALS__ = {
-      transformCallback() { return ++callback; }, unregisterCallback() {},
+      transformCallback(fn) {
+        const id = ++callback;
+        window.__test._cb = window.__test._cb || {};
+        window.__test._cb[id] = fn;
+        return id;
+      },
+      unregisterCallback(id) {
+        if (window.__test._cb) delete window.__test._cb[id];
+      },
       async invoke(cmd, args) {
         window.__test.calls.push({ cmd, args });
+        if (cmd === "plugin:event|listen") {
+          const cb = window.__test._cb && window.__test._cb[args.handler];
+          if (cb) {
+            listeners[args.event] = listeners[args.event] || [];
+            listeners[args.event].push(cb);
+          }
+          return args.handler;
+        }
+        if (cmd === "plugin:event|unlisten") return null;
         if (cmd === "get_app_state") {
           if (window.__test.delayState) await new Promise((resolve) => setTimeout(resolve, 120));
           return state;
@@ -80,7 +141,7 @@ async function openApp(t, path = "/") {
           return { entries, stats: stats2, duplicates: [], pending: false, preview: "" };
         }
         if (cmd === "sources_list") return [{ id: "test-sub", name: "测试订阅", url: "https://example.com/hosts", interval_hours: 24 }];
-        if (cmd === "shortcut_status") return {};
+        if (cmd === "shortcut_status") return { binding: "Ctrl+Alt+S", enabled: true, registered: true, reserved_combinations: [] };
         if (cmd === "profile_save") { Object.assign(profile, args.profile); return [profile]; }
         if (cmd === "proxy_set") return window.__test.proxyResult || { ok: true, steps: [], message: "切换完成" };
         if (cmd === "netopt_audit") {
@@ -91,6 +152,195 @@ async function openApp(t, path = "/") {
         if (cmd === "netopt_optimize") return window.__test.netoptOptimizeResult || { ok: true, steps: [], rolled_back: false, recovery_required: false, message: "优化完成", prompted: false };
         if (cmd === "netopt_rollback") return window.__test.netoptRollbackResult || { ok: true, steps: [], rolled_back: true, recovery_required: false, message: "回滚完成", prompted: false };
         if (cmd === "logs_recent") return Array.from({ length: 100 }, (_, i) => ({ ts: `12:00:${i}`, level: "info", target: "test", message: `日志 ${i}` }));
+        if (cmd === "clash_list_instances") return window.__test.clashInstances;
+        if (cmd === "clash_save_instance") {
+          const inp = args.input;
+          const id = inp.id || `clash-${window.__test.clashInstances.length + 1}`;
+          const inst = {
+            id, name: inp.name, kind: inp.kind || "remote", host: inp.host,
+            mixed_port: inp.mixed_port || 7890, http_port: inp.http_port || 0, socks_port: inp.socks_port || 0,
+            rule_port: inp.rule_port || 0, routing_mode: inp.routing_mode || "mixed",
+            controller_url: inp.controller_url, has_secret: !!inp.secret,
+            allow_insecure_http_lan: !!inp.allow_insecure_http_lan,
+            sync_system_proxy: !!inp.sync_system_proxy, bypass: inp.bypass || "",
+            pinned_groups: [], pinned_nodes: [], is_active: true,
+          };
+          const idx = window.__test.clashInstances.findIndex((x) => x.id === id);
+          if (idx >= 0) window.__test.clashInstances[idx] = inst;
+          else window.__test.clashInstances.push(inst);
+          state.clash_has_instance = true;
+          state.clash_module_enabled = true;
+          state.clash_enabled = true;
+          state.clash_health = { instance_id: id, instance_name: inst.name, status: "online", mode: window.__test.clashMode };
+          return inst;
+        }
+        if (cmd === "clash_overview") {
+          const inst = window.__test.clashInstances[0];
+          const ovStatus = window.__test.clashOverviewStatus || "online";
+          return {
+            instance: inst,
+            status: ovStatus,
+            version: ovStatus === "online" ? { version: "v1.19.0", meta: true } : null,
+            mode: window.__test.clashMode,
+            groups: ovStatus === "online" ? window.__test.clashGroups : [],
+            up_bytes_per_sec: ovStatus === "online" ? 1200 : 0,
+            down_bytes_per_sec: ovStatus === "online" ? 54000 : 0,
+            message: ovStatus === "online" ? null : window.__test.clashOverviewMsg || null,
+            prev_proxy_label: window.__test.clashPrevProxyLabel || null,
+          };
+        }
+        if (cmd === "clash_restore_prev_proxy") {
+          window.__test.clashPrevProxyLabel = null;
+          state.clash_prev_proxy_label = null;
+          return { ok: true, steps: [], rolled_back: false, recovery_required: false, message: "已恢复原系统代理 10.0.0.10:20173", prompted: false };
+        }
+        if (cmd === "clash_core_start") {
+          window.__test.clashOverviewStatus = "online";
+          window.__test.clashOverviewMsg = null;
+          const inst = window.__test.clashInstances[0];
+          if (inst) {
+            state.clash_health = { instance_id: inst.id, instance_name: inst.name, status: "online", mode: window.__test.clashMode };
+          }
+          return {
+            installed: true, bundled: true, running: true, pid: 4321, binary_path: "mihomo.exe",
+            sha256: "a".repeat(64), version: "Mihomo Meta v1.19.36",
+            mixed_port: 7897, controller_port: 9097, auto_port_fallback: true, auto_start: true,
+            active_subscription_id: null, enable_tun: false, tun_stack: "mixed", dns_leak_guard: true, warnings: [],
+          };
+        }
+        if (cmd === "clash_select_proxy") {
+          const g = window.__test.clashGroups.find((x) => x.name === args.group);
+          if (g) g.now = args.name;
+          return null;
+        }
+        if (cmd === "clash_set_mode") { window.__test.clashMode = args.mode; return null; }
+        if (cmd === "clash_trace_domain") {
+          return {
+            domain: args.domain, final_delay_ms: 42, available_groups: ["Proxy"],
+            layers: [
+              { layer: "hosts", title: "Hosts", status: "skip", summary: "未命中托管 hosts" },
+              { layer: "dns", title: "系统 DNS", status: "ok", summary: "自动获取" },
+              { layer: "proxy", title: "系统代理", status: "proxy", summary: "走系统代理" },
+              { layer: "clash", title: "Clash 规则", status: "proxy", summary: "MATCH → Proxy → HK-01" },
+            ],
+            suggestions: [],
+          };
+        }
+        if (cmd === "clash_connections") {
+          return {
+            download_total: 10240, upload_total: 2048,
+            connections: [{
+              id: "c1", host: "api.github.com", destination_ip: "140.82.114.6", destination_port: "443",
+              network: "tcp", process: "git.exe", rule: "DOMAIN-SUFFIX", rule_payload: "github.com",
+              chains: ["HK-01", "Proxy"], upload: 512, download: 4096, start: "",
+            }],
+          };
+        }
+        if (cmd === "clash_overrides_get") {
+          return {
+            overrides: {
+              direct_domains: [], proxy_rules: [], rule_packs: [], custom_groups: [],
+              bypass_tailscale: true, bypass_private_ipv6: true, merge_yaml: "",
+            },
+            rule_pack_catalog: [
+              { id: "ai_core", name: "AI 核心服务", default_target: "自动选择", domain_count: 15, sample: ["openai.com"], note: "OpenAI / Claude / Gemini" },
+              { id: "adblock", name: "常见广告拦截", default_target: "REJECT", domain_count: 8, sample: ["doubleclick.net"], note: "广告联盟与追踪" },
+            ],
+            yaml_snippet: "# preview", rule_count: 0,
+          };
+        }
+        if (cmd === "clash_overrides_save") {
+          const ov = args.overrides;
+          const cnt = (ov.direct_domains || []).length + (ov.proxy_rules || []).length + ((ov.rule_packs || []).some((p) => p.enabled) ? 15 : 0);
+          return [{
+            overrides: ov,
+            rule_pack_catalog: [
+              { id: "ai_core", name: "AI 核心服务", default_target: "自动选择", domain_count: 15, sample: ["openai.com"], note: "OpenAI / Claude / Gemini" },
+              { id: "adblock", name: "常见广告拦截", default_target: "REJECT", domain_count: 8, sample: ["doubleclick.net"], note: "广告联盟与追踪" },
+            ],
+            yaml_snippet: `prepend-rules:\n  - 'DOMAIN-SUFFIX,openai.com,AI 专线'\n`,
+            rule_count: cnt,
+          }, !!args.reloadCore];
+        }
+        if (cmd === "clash_providers_list") {
+          return window.__test.clashProviders || { proxy_providers: [], rule_providers: [] };
+        }
+        if (cmd === "clash_provider_update") return null;
+        if (cmd === "clash_set_module_enabled") {
+          state.clash_module_enabled = !!args.enabled;
+          state.clash_enabled = !!args.enabled && window.__test.clashInstances.length > 0;
+          return state.clash_module_enabled;
+        }
+        if (cmd === "clash_subs_list") return [];
+        if (cmd === "clash_core_status") {
+          return {
+            installed: true, bundled: true, running: false, pid: null, binary_path: "mihomo.exe",
+            sha256: "a".repeat(64), version: "Mihomo Meta v1.19.36",
+            mixed_port: 7897, controller_port: 9097, auto_port_fallback: true, auto_start: true,
+            active_subscription_id: null, enable_tun: false, tun_stack: "mixed", dns_leak_guard: true,
+            enable_ipv6: false, allow_lan: false, sniffer_enabled: true, unified_delay: true, warnings: [],
+          };
+        }
+        if (cmd === "clash_scene_list") return [[], false];
+        if (cmd === "clash_get_probe_config") {
+          return (
+            window.__test.clashProbe || {
+              test_url: "http://www.gstatic.com/generate_204",
+              concurrency: 6,
+              timeout_ms: 3000,
+              watch_interval_sec: 20,
+              fail_threshold: 3,
+              auto_fallback: "prompt",
+              auto_select_enabled: false,
+              auto_select_interval_sec: 300,
+              auto_select_tolerance_ms: 50,
+            }
+          );
+        }
+        if (cmd === "clash_save_probe_config") {
+          window.__test.clashProbe = args.probe;
+          return args.probe;
+        }
+        if (cmd === "clash_auto_select_now") {
+          const g = window.__test.clashGroups[0];
+          if (g) g.now = "JP-Tokyo";
+          return { group: g ? g.name : "Proxy", selected: "JP-Tokyo", delay_ms: 38 };
+        }
+        if (cmd === "clash_pac_status") return window.__test.clashPac;
+        if (cmd === "clash_gfwlist_status") return window.__test.clashGfw;
+        if (cmd === "clash_gfwlist_save") {
+          window.__test.clashGfw.config = args.config;
+          return args.config;
+        }
+        if (cmd === "clash_gfwlist_sync") {
+          window.__test.clashGfw.config.last_status = "ok";
+          window.__test.clashGfw.config.proxy_count = 3200;
+          window.__test.clashGfw.config.whitelist_count = 45;
+          window.__test.clashGfw.config.last_message = "同步成功：3200 条代理域名 / 45 条直连白名单";
+          window.__test.clashGfw.cache_exists = true;
+          window.__test.clashGfw.sample_proxy = ["google.com", "github.com"];
+          return {
+            config: window.__test.clashGfw.config, ok: true, used_url: window.__test.clashGfw.config.url,
+            proxy_count: 3200, whitelist_count: 45, message: "同步成功：3200 条代理域名 / 45 条直连白名单",
+          };
+        }
+        if (cmd === "clash_gfwlist_export_yaml") return "rules:\n  - 'DOMAIN-SUFFIX,google.com,PROXY'\n";
+        if (cmd === "clash_set_routing_mode") {
+          const inst = window.__test.clashInstances[0];
+          if (inst) inst.routing_mode = args.mode;
+          if (args.mode === "gfwlist_pac") {
+            const p = (inst && (inst.rule_port || inst.mixed_port)) || 7890;
+            window.__test.clashPac = {
+              running: true, url: "http://127.0.0.1:54321/sunet-gfwlist.pac",
+              target_endpoint: `${inst ? inst.host : "127.0.0.1"}:${p}`,
+              proxy_domain_count: window.__test.clashGfw.config.proxy_count,
+              whitelist_domain_count: window.__test.clashGfw.config.whitelist_count,
+            };
+          } else {
+            window.__test.clashPac = { running: false, url: null, target_endpoint: "", proxy_domain_count: 0, whitelist_domain_count: 0 };
+          }
+          return { ok: true, steps: [], rolled_back: false, recovery_required: false, message: `已切换为 ${args.mode}`, prompted: false };
+        }
         return [];
       },
     };
@@ -425,4 +675,366 @@ test("hosts content is escaped and never executed as HTML", async (t) => {
   assert.equal(await page.evaluate(() => window.__xss), undefined, "恶意 HTML 不应被执行");
   const text = await page.locator("#hs-tbody").innerText();
   assert.ok(text.includes("<img src=x onerror=window.__xss=1>"), "应把尖括号按文本显示");
+});
+
+test("clash empty state buttons open and collapse editor, core, and trace panels", async (t) => {
+  const page = await openApp(t);
+  await page.getByRole("tab", { name: "Clash", exact: true }).click();
+  await page.waitForSelector("#cl-add-first");
+
+  // 打开添加表单并点击「收起」必须关闭表单
+  await page.click("#cl-add-first");
+  await page.waitForSelector(".cl-editor");
+  await page.click("#cl-ed-cancel");
+  await page.waitForFunction(() => !document.querySelector(".cl-editor"));
+
+  // 再次点主按钮展开再点一次切换收起
+  await page.click("#cl-add-first");
+  await page.waitForSelector(".cl-editor");
+  await page.click("#cl-add-first");
+  await page.waitForFunction(() => !document.querySelector(".cl-editor"));
+
+  // 空态打开与收起「订阅/本机内核」
+  await page.click("#cl-open-core-empty");
+  await page.waitForSelector("#cl-tools-card");
+  await page.click("#cl-open-core-empty");
+  await page.waitForFunction(() => !document.querySelector("#cl-tools-card"));
+
+  // 空态打开「四层域名诊断」并执行诊断
+  await page.click("#cl-open-trace-empty");
+  await page.waitForSelector("#cl-trace-input");
+  await page.locator("#cl-trace-input").fill("github.com");
+  await page.click("#cl-trace-run");
+  await page.waitForSelector(".cl-trace-layer");
+  assert.equal(await page.locator(".cl-trace-layer").count(), 4);
+});
+
+test("clash full workflow: save instance, search/clear/select nodes, edit collapse, and switch all subtabs", async (t) => {
+  const page = await openApp(t);
+  await page.getByRole("tab", { name: "Clash", exact: true }).click();
+  await page.waitForSelector("#cl-add-first");
+
+  // 保存 NAS 实例后自动收起编辑器并显示 Hero + 策略组
+  await page.click("#cl-add-first");
+  await page.waitForSelector("#cl-ed-host");
+  await page.locator("#cl-ed-host").fill("192.168.1.50");
+  await page.locator("#cl-ed-ctrl").fill("http://192.168.1.50:9090");
+  await page.click("#cl-ed-save");
+  await page.waitForSelector(".cl-hero");
+  assert.equal(await page.locator(".cl-editor").count(), 0);
+  assert.equal(await page.locator(".cl-node").count(), 3);
+
+  // 搜索节点：清空按钮动态出现，不丢输入焦点，点清空恢复全部节点
+  const search = page.locator("#cl-node-search");
+  const clearBtn = page.locator("#cl-node-search-clear");
+  assert.equal(await clearBtn.isVisible(), false);
+  await search.fill("JP");
+  assert.equal(await clearBtn.isVisible(), true);
+  assert.equal(await page.locator(".cl-node").count(), 1);
+  await clearBtn.click();
+  assert.equal(await clearBtn.isVisible(), false);
+  assert.equal(await page.locator(".cl-node").count(), 3);
+
+  // 乐观切换节点
+  await page.locator('.cl-node[data-node="JP-Tokyo"]').click();
+  await page.waitForFunction(() =>
+    document.querySelector('.cl-node[data-node="JP-Tokyo"]')?.classList.contains("active"),
+  );
+  assert.ok(
+    await page.evaluate(() => window.__test.calls.some((c) => c.cmd === "clash_select_proxy" && c.args.name === "JP-Tokyo")),
+  );
+
+  // 编辑实例 → 点「收起」必须收起编辑器
+  await page.click("#cl-edit-active");
+  await page.waitForSelector(".cl-editor");
+  await page.click("#cl-ed-cancel");
+  await page.waitForFunction(() => !document.querySelector(".cl-editor"));
+
+  // 切换全部 5 个子视图，确认都能正常渲染
+  await page.locator('.cl-subtab-btn[data-subtab="connections"]').click();
+  await page.waitForSelector(".cl-conn-trace");
+  // 点击连接表中的域名直接跳转四层诊断
+  await page.locator(".cl-conn-trace").first().click();
+  await page.waitForSelector(".cl-trace-layer");
+  assert.equal(await page.locator("#cl-trace-input").inputValue(), "api.github.com");
+
+  await page.locator('.cl-subtab-btn[data-subtab="overrides"]').click();
+  await page.waitForSelector("#cl-ov-save");
+  await page.locator('.cl-subtab-btn[data-subtab="core"]').click();
+  await page.waitForSelector("#cl-core-save");
+  await page.locator('.cl-subtab-btn[data-subtab="groups"]').click();
+  await page.waitForSelector("#cl-groups-wrap");
+});
+
+test("command palette trigger opens palette and traces domain on Clash tab", async (t) => {
+  const page = await openApp(t);
+  await page.click("#btn-cmd-palette");
+  await page.waitForSelector(".cmd-input");
+  await page.locator(".cmd-input").fill("example.org");
+  await page.locator(".cmd-input").press("Enter");
+  await page.waitForSelector(".cl-trace-layer");
+  assert.equal(await page.locator("#cl-trace-input").inputValue(), "example.org");
+});
+
+test("clash rule-port routing mode and GFWList subscription workflow", async (t) => {
+  const page = await openApp(t);
+  await page.getByRole("tab", { name: "Clash", exact: true }).click();
+  await page.waitForSelector("#cl-add-first");
+
+  // 添加带专用规则端口的 NAS 实例
+  await page.click("#cl-add-first");
+  await page.waitForSelector("#cl-ed-rule-port");
+  await page.locator("#cl-ed-host").fill("192.168.1.50");
+  await page.locator("#cl-ed-ctrl").fill("http://192.168.1.50:9090");
+  await page.locator("#cl-ed-rule-port").fill("7891");
+  await page.locator("#cl-ed-routing-mode").selectOption("rule_port");
+  await page.click("#cl-ed-save");
+  await page.waitForSelector(".cl-hero");
+
+  // Hero 区应显示规则端口 :7891 且处于选中态
+  assert.equal(await page.locator('.cl-route-btn[data-route="rule_port"]').getAttribute("aria-pressed"), "true");
+  assert.ok((await page.locator('.cl-route-btn[data-route="rule_port"]').innerText()).includes("7891"));
+
+  // 前往「订阅与内核」同步 GFWList
+  await page.locator('.cl-subtab-btn[data-subtab="core"]').click();
+  await page.waitForSelector("#cl-gfw-sync");
+  await page.click("#cl-gfw-sync");
+  await page.waitForFunction(() => document.querySelector("#cl-gfw-card")?.innerText.includes("3200"));
+
+  // 一键启用规则端口 + GFWList 分流（PAC）
+  await page.click("#cl-gfw-apply-pac");
+  await page.waitForFunction(() => document.querySelector("#cl-gfw-card")?.innerText.includes("PAC 运行中"));
+  assert.equal(await page.locator('.cl-route-btn[data-route="gfwlist_pac"]').getAttribute("aria-pressed"), "true");
+  assert.ok((await page.locator(".cl-hero").innerText()).includes("192.168.1.50:7891"));
+});
+
+test("clash auto-select button, periodic toggle, and uniform button heights", async (t) => {
+  const page = await openApp(t);
+  await page.getByRole("tab", { name: "Clash", exact: true }).click();
+  await page.waitForSelector("#cl-add-first");
+  await page.click("#cl-add-first");
+  await page.locator("#cl-ed-host").fill("192.168.1.50");
+  await page.locator("#cl-ed-ctrl").fill("http://192.168.1.50:9090");
+  await page.click("#cl-ed-save");
+  await page.waitForSelector("#cl-auto-select-now");
+
+  // 检查 Clash 页工具栏所有按钮高度统一（28px）
+  const heights = await page.evaluate(() => {
+    const btns = Array.from(
+      document.querySelectorAll(".cl-scope .cl-hero button, .cl-scope .cl-filter-bar button:not(#cl-node-search-clear), .cl-scope .cl-group-head .actions button"),
+    );
+    return btns.map((b) => Math.round(b.getBoundingClientRect().height));
+  });
+  assert.ok(heights.length >= 10);
+  for (const h of heights) {
+    assert.ok(h === 28 || h === 22, `Clash 按钮/分段项高度不统一：${h}px`);
+  }
+
+  // 一键自动选择最快服务器 + 定期优选开关
+  await page.click("#cl-auto-select-now");
+  await page.waitForFunction(() =>
+    document.querySelector('.cl-node[data-node="JP-Tokyo"]')?.classList.contains("active"),
+  );
+  await page.click("#cl-auto-select-toggle");
+  await page.waitForFunction(() =>
+    document.querySelector("#cl-auto-select-toggle")?.getAttribute("aria-pressed") === "true",
+  );
+  assert.ok((await page.locator("#cl-auto-select-toggle").innerText()).includes("开"));
+});
+
+test("clash local built-in offline card, starting transition, and sunet://refresh auto-update", async (t) => {
+  const page = await openApp(t);
+  await page.evaluate(() => {
+    window.__test.clashInstances = [{
+      id: "local-mihomo",
+      name: "内置 Mihomo（本机）",
+      kind: "local",
+      host: "127.0.0.1",
+      mixed_port: 7897,
+      http_port: 0,
+      socks_port: 0,
+      rule_port: 7897,
+      routing_mode: "rule_port",
+      controller_url: "http://127.0.0.1:9097",
+      has_secret: true,
+      allow_insecure_http_lan: true,
+      sync_system_proxy: true,
+      bypass: "",
+      pinned_groups: [],
+      pinned_nodes: [],
+      is_active: true,
+    }];
+    window.__test.clashOverviewStatus = "offline";
+    window.__test.clashOverviewMsg = "自动启动失败：端口被占用";
+    window.__test.state.clash_has_instance = true;
+    window.__test.state.clash_health = {
+      instance_id: "local-mihomo",
+      instance_name: "内置 Mihomo（本机）",
+      status: "offline",
+      mode: "rule",
+      message: "自动启动失败：端口被占用",
+    };
+  });
+
+  await page.getByRole("tab", { name: "Clash", exact: true }).click();
+  await page.waitForSelector("#cl-local-start-offline");
+  const offlineText = await page.locator("#cl-groups-wrap").innerText();
+  assert.match(offlineText, /内置 Mihomo 尚未启动/);
+  assert.match(offlineText, /端口被占用/);
+  assert.doesNotMatch(offlineText, /请确认 NAS/);
+
+  // 后台进入 starting 状态时应显示「启动中…」
+  await page.evaluate(() => {
+    window.__test.state.clash_health.status = "starting";
+    window.__test.emit("sunet://refresh", null);
+  });
+  await page.waitForFunction(() =>
+    document.querySelector("#cl-groups-wrap")?.innerText.includes("正在启动"),
+  );
+  assert.match(await page.locator("#cl-status-slot").innerText(), /启动中/);
+
+  // 后台启动完成发出 sunet://refresh 时，无需手动刷新即可自动切到在线策略组
+  await page.evaluate(() => {
+    window.__test.clashOverviewStatus = "online";
+    window.__test.clashOverviewMsg = null;
+    window.__test.state.clash_health.status = "online";
+    window.__test.emit("sunet://refresh", null);
+  });
+  await page.waitForSelector(".cl-node");
+  assert.equal(await page.locator(".cl-node").count(), 3);
+
+  // 再次进入离线后，点击卡片内「立即启动内置 Mihomo」应调用 clash_core_start 并恢复在线
+  await page.evaluate(() => {
+    window.__test.clashOverviewStatus = "offline";
+    window.__test.clashOverviewMsg = null;
+    window.__test.state.clash_health.status = "offline";
+    window.__test.emit("sunet://refresh", null);
+  });
+  await page.waitForSelector("#cl-local-start-offline");
+  await page.click("#cl-local-start-offline");
+  await page.waitForSelector(".cl-node");
+  assert.ok(await page.evaluate(() => window.__test.calls.some((c) => c.cmd === "clash_core_start")));
+});
+
+test("quick window hides all Clash UI and skips Clash RPCs when Clash module is disabled", async (t) => {
+  const page = await openApp(t, "/quick.html");
+  // 默认 clash_enabled 为 false，即使存在实例也不应显示 Clash 卡片或发起概览/流量流请求
+  await page.waitForTimeout(150);
+  assert.equal(await page.locator(".cl-quick-tile").count(), 0);
+  assert.equal(
+    await page.evaluate(() => window.__test.calls.some((c) => c.cmd === "clash_overview" || (c.cmd === "clash_stream_traffic" && c.args.enabled === true))),
+    false,
+  );
+
+  // 启用 Clash 模块且有实例后，快捷窗口应立刻渲染 Clash 控制卡片
+  await page.evaluate(() => {
+    window.__test.clashInstances = [{
+      id: "nas-1", name: "家里 NAS", kind: "remote", host: "192.168.1.50",
+      mixed_port: 7890, http_port: 0, socks_port: 0, rule_port: 7891, routing_mode: "rule_port",
+      controller_url: "http://192.168.1.50:9090", has_secret: true, allow_insecure_http_lan: true,
+      sync_system_proxy: true, bypass: "", pinned_groups: [], pinned_nodes: [], is_active: true,
+    }];
+    window.__test.state.clash_has_instance = true;
+    window.__test.state.clash_module_enabled = true;
+    window.__test.state.clash_enabled = true;
+    window.__test.state.clash_health = { instance_id: "nas-1", instance_name: "家里 NAS", status: "online", mode: "rule" };
+    window.__test.emit("sunet://quick-shown", null);
+  });
+  await page.waitForSelector(".cl-quick-tile");
+  assert.match(await page.locator(".cl-quick-tile").innerText(), /家里 NAS/);
+
+  // 停用 Clash 模块后，快捷窗口必须立刻移除 Clash 卡片
+  await page.evaluate(() => {
+    window.__test.state.clash_module_enabled = false;
+    window.__test.state.clash_enabled = false;
+    window.__test.emit("sunet://refresh", null);
+  });
+  await page.waitForFunction(() => !document.querySelector(".cl-quick-tile"));
+});
+
+test("clash region pills, providers bar, rule packs, custom groups, and module toggle work", async (t) => {
+  const page = await openApp(t);
+  await page.evaluate(() => {
+    window.__test.clashProviders = {
+      proxy_providers: [{ name: "Airport-Pool", kind: "proxy", vehicle_type: "HTTP", count: 12, updated_at: "" }],
+      rule_providers: [{ name: "openai-rules", kind: "rule", vehicle_type: "HTTP", count: 35, updated_at: "" }],
+    };
+  });
+  await page.getByRole("tab", { name: "Clash", exact: true }).click();
+  await page.waitForSelector("#cl-add-first");
+  await page.click("#cl-add-first");
+  await page.locator("#cl-ed-host").fill("192.168.1.50");
+  await page.locator("#cl-ed-ctrl").fill("http://192.168.1.50:9090");
+  await page.click("#cl-ed-save");
+  await page.waitForSelector("#cl-region-bar");
+
+  // 地区筛选胶囊 + 延迟统计 + Provider 栏
+  assert.match(await page.locator("#cl-region-bar").innerText(), /香港/);
+  assert.match(await page.locator("#cl-region-bar").innerText(), /可用 2/);
+  assert.match(await page.locator("#cl-providers-bar").innerText(), /Airport-Pool/);
+  await page.locator('.cl-region-pill[data-region="jp"]').click();
+  assert.equal(await page.locator(".cl-node").count(), 1);
+  await page.locator('.cl-region-pill[data-region="all"]').click();
+  assert.equal(await page.locator(".cl-node").count(), 3);
+
+  // 覆写与日志：一键启用 AI 规则包 + 添加自定义策略组 + 保存并热重载
+  await page.locator('.cl-subtab-btn[data-subtab="overrides"]').click();
+  await page.waitForSelector(".cl-pack-chk");
+  await page.locator('.cl-pack-chk[data-pack-id="ai_core"]').check();
+  await page.locator('.cl-cg-preset[data-name="AI 专线"]').click();
+  await page.waitForSelector(".cl-cg-row");
+  await page.click("#cl-ov-save-reload");
+  await page.waitForFunction(() =>
+    document.querySelector("#cl-ov-yaml")?.textContent.includes("openai.com"),
+  );
+  const saveCall = await page.evaluate(() => window.__test.calls.find((c) => c.cmd === "clash_overrides_save"));
+  assert.equal(saveCall.args.reloadCore, true);
+  assert.equal(saveCall.args.overrides.custom_groups[0].name, "AI 专线");
+
+  // 模块总开关可一键停用
+  await page.locator("#cl-module-toggle").uncheck();
+  await page.waitForFunction(() =>
+    window.__test.calls.some((c) => c.cmd === "clash_set_module_enabled" && c.args.enabled === false),
+  );
+});
+
+test("accent palette picker and proxy Tools command preview work", async (t) => {
+  const page = await openApp(t);
+  // 打开设置切换强调色板
+  await page.click("#btn-settings");
+  await page.waitForSelector(".accent-swatch");
+  await page.locator('.accent-swatch[data-accent-id="emerald"]').click();
+  assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-accent")), "emerald");
+  assert.equal(await page.evaluate(() => localStorage.getItem("sunet.accent")), "emerald");
+  await page.keyboard.press("Escape");
+
+  // 打开 Clash 空态工具箱，点击 Git 卡片生成预览命令
+  await page.getByRole("tab", { name: "Clash", exact: true }).click();
+  await page.waitForSelector("#cl-open-core-empty");
+  await page.click("#cl-open-core-empty");
+  await page.waitForSelector('.cl-tool-btn[data-tool="git"]');
+  await page.locator('.cl-tool-btn[data-tool="git"]').click();
+  await page.waitForFunction(() =>
+    document.querySelector("#cl-tool-preview")?.textContent.includes("git config --global http.proxy"),
+  );
+});
+
+test("clash restore previous system proxy button works in main tab and quick panel", async (t) => {
+  const page = await openApp(t);
+  await page.evaluate(() => {
+    window.__test.clashPrevProxyLabel = "原代理 10.0.0.10:20173";
+    window.__test.state.clash_prev_proxy_label = "原代理 10.0.0.10:20173";
+  });
+  await page.getByRole("tab", { name: "Clash", exact: true }).click();
+  await page.waitForSelector("#cl-add-first");
+  await page.click("#cl-add-first");
+  await page.locator("#cl-ed-host").fill("127.0.0.1");
+  await page.locator("#cl-ed-ctrl").fill("http://127.0.0.1:9097");
+  await page.click("#cl-ed-save");
+  await page.waitForSelector("#cl-restore-prev");
+  assert.match(await page.locator("#cl-restore-prev").getAttribute("title"), /10\.0\.0\.10:20173/);
+  await page.click("#cl-restore-prev");
+  await page.waitForFunction(() =>
+    window.__test.calls.some((c) => c.cmd === "clash_restore_prev_proxy"),
+  );
 });

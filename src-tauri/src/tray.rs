@@ -37,6 +37,9 @@ pub struct TrayStatus {
     pub autostart_enabled: bool,
     /// 手动代理是否真的在生效（PAC 存在时为 false）
     pub proxy_on: bool,
+    /// Clash 简短摘要（仅配置了实例时有值，例如 "Clash 规则" / "Clash 离线"）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clash: Option<String>,
 }
 
 pub struct TrayHandles {
@@ -88,6 +91,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
     let status = MenuItem::with_id(app, "status", "当前：未启用任何方案", false, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let panel = MenuItem::with_id(app, "panel", "快捷面板", true, None::<&str>)?;
+    let clash = MenuItem::with_id(app, "clash", "Clash 控制中心…", true, None::<&str>)?;
     let profile = MenuItem::with_id(app, "profile", "切换方案…", true, None::<&str>)?;
     let proxy = CheckMenuItem::with_id(app, "proxy", "系统代理", true, false, None::<&str>)?;
     let clearp = MenuItem::with_id(app, "clear_proxy", "清除代理设置", true, None::<&str>)?;
@@ -102,8 +106,8 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
     let menu = Menu::with_items(
         app,
         &[
-            &status, &sep1, &panel, &profile, &proxy, &clearp, &dns, &hosts, &sep2, &autostart,
-            &open, &quit,
+            &status, &sep1, &panel, &clash, &profile, &proxy, &clearp, &dns, &hosts, &sep2,
+            &autostart, &open, &quit,
         ],
     )?;
 
@@ -158,8 +162,9 @@ fn on_menu(app: &AppHandle, id: &str) -> Result<(), AppError> {
         "status" => {}
         // 从右键菜单打开时没有点击事件 → 现查托盘图标外框，查不到才退回光标位置
         "panel" => toggle_quick(app, None),
-        "profile" | "dns" | "hosts" => {
+        "clash" | "profile" | "dns" | "hosts" => {
             let tab = match id {
+                "clash" => "clash",
                 "profile" => "profiles",
                 "dns" => "dns",
                 _ => "hosts",
@@ -362,6 +367,7 @@ pub fn hide_quick(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("quick") {
         let _ = win.hide();
     }
+    crate::cmd::clash::release_owner(app, "quick");
     set_quick_pinned(app, false);
 }
 
@@ -806,6 +812,23 @@ pub fn status_with(
         if let Ok(cfg) = state.cfg_clone() {
             out.profile_name = cfg.active_profile().map(|p| p.name.clone());
             out.autostart_enabled = cfg.settings.autostart.enabled;
+            if cfg.clash.is_enabled() && !cfg.clash.instances.is_empty() {
+                if let Ok(cl) = state.clash.lock() {
+                    out.clash = Some(match cl.health.status.as_str() {
+                        "online" => {
+                            let mode = match cl.health.mode.as_deref() {
+                                Some("global") => "全局",
+                                Some("direct") => "直连",
+                                _ => "规则",
+                            };
+                            format!("Clash {mode}")
+                        }
+                        "auth_error" => "Clash 密钥错".into(),
+                        "offline" => "Clash 离线".into(),
+                        _ => "Clash 就绪".into(),
+                    });
+                }
+            }
         }
         if let Ok(rt) = state.runtime.lock() {
             out.dirty = rt.dirty;
@@ -977,19 +1000,22 @@ fn effective_headline(s: &TrayStatus) -> String {
 /// Tooltip 文案（§5.4.2）：单行、`·` 分隔、固定字段顺序、≤127 字符，
 /// 超长时截断 DNS 部分而不截断代理 —— 代理是唯一会"全局断网"的层
 pub fn tooltip_text(s: &TrayStatus) -> String {
-    let mut parts = vec![
-        effective_headline(s),
-        s.proxy.clone(),
-        s.dns_v4.clone(),
-        s.dns_v6.clone(),
-    ];
+    let mut parts = vec![effective_headline(s), s.proxy.clone()];
+    if let Some(ref cl) = s.clash {
+        parts.push(cl.clone());
+    }
+    parts.push(s.dns_v4.clone());
+    parts.push(s.dns_v6.clone());
     if s.hosts_count > 0 {
         parts.push(format!("hosts {} 条", s.hosts_count));
     }
     let mut text = format!("SuNet · {}", parts.join(" · "));
     if text.chars().count() > 120 {
-        // 截断 DNS 之后的部分，保留代理状态
-        text = format!("SuNet · {} · {}", parts[0].clone(), s.proxy.clone());
+        // 截断 DNS 之后的部分，保留代理与 Clash 状态
+        text = match s.clash.as_ref() {
+            Some(cl) => format!("SuNet · {} · {} · {}", parts[0], s.proxy, cl),
+            None => format!("SuNet · {} · {}", parts[0], s.proxy),
+        };
     }
     if s.warn_unread {
         text = format!("⚠ {text}");
@@ -1155,5 +1181,19 @@ mod tests {
         assert_eq!(pick_screen(&[screen], 2400, 1420), Some(0)); // 任务栏里
         assert_eq!(pick_screen(&[screen], 2400, 700), Some(0)); // 工作区里
         assert_eq!(pick_screen(&[screen], 2570, 700), None); // 屏外
+    }
+
+    #[test]
+    fn tooltip_includes_clash_summary_when_present() {
+        let s = TrayStatus {
+            proxy: "代理 已开启(***:7890)".into(),
+            dns_v4: "DNS 自动(v4)".into(),
+            dns_v6: "自动(v6)".into(),
+            clash: Some("Clash 规则".into()),
+            proxy_on: true,
+            ..Default::default()
+        };
+        let tip = tooltip_text(&s);
+        assert!(tip.contains("Clash 规则"), "got: {tip}");
     }
 }

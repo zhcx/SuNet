@@ -79,3 +79,47 @@ export function initTheme(): void {
 export function onThemeChange(fn: (mode: ThemeMode) => void): void {
   listener = fn;
 }
+
+// ---------------- 动态强调色板 ----------------
+
+export type AccentPreset = "blue" | "amber" | "emerald" | "violet" | "rose";
+
+export const ACCENT_PRESETS: readonly { id: AccentPreset; name: string; swatch: string }[] = [
+  { id: "blue", name: "晴空蓝", swatch: "#316bf5" },
+  { id: "amber", name: "琥珀金", swatch: "#eb981c" },
+  { id: "emerald", name: "翡翠绿", swatch: "#149d68" },
+  { id: "violet", name: "星云紫", swatch: "#7357f2" },
+  { id: "rose", name: "珊瑚粉", swatch: "#e0466c" },
+];
+
+const ACCENT_KEY = "sunet.accent";
+let currentAccentId: AccentPreset = "blue";
+
+export function loadAccent(): AccentPreset {
+  const v = localStorage.getItem(ACCENT_KEY);
+  if (v === "blue" || v === "amber" || v === "emerald" || v === "violet" || v === "rose") {
+    return v;
+  }
+  return "blue";
+}
+
+export function applyAccent(accent: AccentPreset): void {
+  currentAccentId = accent;
+  localStorage.setItem(ACCENT_KEY, accent);
+  document.documentElement.setAttribute("data-accent", accent);
+}
+
+export function currentAccent(): AccentPreset {
+  return currentAccentId;
+}
+
+export function initAccent(): void {
+  applyAccent(loadAccent());
+  window.addEventListener("storage", (ev) => {
+    if (ev.key === ACCENT_KEY) {
+      applyAccent(loadAccent());
+    } else if (ev.key === KEY) {
+      applyTheme(loadMode());
+    }
+  });
+}

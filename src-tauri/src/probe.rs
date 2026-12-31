@@ -59,7 +59,7 @@ fn host_shape_ok(host: &str) -> bool {
 /// 把解析丢到一个短命线程里等结果：超时就按"探测失败"返回，让闸门在
 /// 预定的 800ms 附近结束，而不是被解析器拖走。线程本身无法被强杀，
 /// 但它只是阻塞在系统调用上，不持有任何锁，也不会影响后续操作。
-fn resolve_within(host: &str, port: u16, timeout: Duration) -> Option<Vec<SocketAddr>> {
+pub(crate) fn resolve_within(host: &str, port: u16, timeout: Duration) -> Option<Vec<SocketAddr>> {
     // Fast path: IP literal (including bracketed IPv6) needs no DNS lookup or OS thread.
     let trimmed = host.trim();
     let unbracketed = trimmed
@@ -292,7 +292,6 @@ fn probe_protocol_at(
     addr: SocketAddr,
     timeout: Duration,
 ) -> ProtocolProbeOutcome {
-    let deadline = Instant::now() + timeout;
     let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
         Ok(s) => s,
         Err(_) => {
@@ -302,8 +301,12 @@ fn probe_protocol_at(
             }
         }
     };
-    if stream.set_read_timeout(Some(timeout)).is_err()
-        || stream.set_write_timeout(Some(timeout)).is_err()
+    // 一旦 TCP 已连通，给 HTTP/HTTPS/SOCKS 上游握手至少 REMOTE_PROXY_PROBE_TIMEOUT（2.5s），
+    // 避免本机 Mihomo / Clash 首次冷连接海外节点或加载 geoip.metadb 时被 800ms 误杀为 E3001。
+    let handshake_timeout = timeout.max(REMOTE_PROXY_PROBE_TIMEOUT);
+    let deadline = Instant::now() + handshake_timeout;
+    if stream.set_read_timeout(Some(handshake_timeout)).is_err()
+        || stream.set_write_timeout(Some(handshake_timeout)).is_err()
     {
         return ProtocolProbeOutcome {
             ok: false,

@@ -1,59 +1,67 @@
-/* 设计令牌（设计方案 §9.1）
+/* 设计令牌（Material You 风格）
    硬性规则：所有颜色只能引用变量。任何一处硬编码十六进制色，
-   都会在深色模式里变成「白底白字」或「黑底黑字」。 */
+   都会在深色模式或动态主题色切换时失配。 */
 
 :root {
   color-scheme: light dark;
 
-  /* ---- 表面 ---- */
-  --bg: #f6f7f9;
+  /* ---- 表面（Material You 色调层次：柔和冷灰蓝底 + 纯净容器卡） ---- */
+  --bg: #f2f5fb;
   --bg-elev: #ffffff;
-  --bg-sunken: #eef1f5;
-  --bg-hover: #f2f4f7;
-  --bg-active: #e8ecf1;
-  --fg: #0f172a;
-  --fg-muted: #5b6b7f;
-  --fg-faint: #93a1b1;
+  --bg-sunken: #e9eef7;
+  --bg-hover: #e5ebf6;
+  --bg-active: #dce4f2;
+  --fg: #121826;
+  --fg-muted: #506078;
+  --fg-faint: #7f8ea3;
 
   /* ---- 线 ---- */
-  --border: #e3e8ee;
-  --border-strong: #ccd5df;
+  --border: #dfe6f2;
+  --border-strong: #c5d1e3;
 
-  /* ---- 语义色 ---- */
-  --accent: #ef9f27;
-  --accent-hover: #e08f12;
-  --accent-fg: #1c1917;
-  --accent-soft: color-mix(in srgb, var(--accent) 14%, transparent);
-  --accent-line: color-mix(in srgb, var(--accent) 45%, transparent);
+  /* ---- 默认动态色板：晴空蓝 ---- */
+  --accent: #316bf5;
+  --accent-hover: #255ce0;
+  --accent-fg: #ffffff;
+  --accent-text: #1d4ed8;
+  --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
+  --accent-line: color-mix(in srgb, var(--accent) 40%, transparent);
 
-  --danger: #d64545;
-  --danger-soft: color-mix(in srgb, var(--danger) 12%, transparent);
-  --danger-line: color-mix(in srgb, var(--danger) 45%, transparent);
+  --danger: #dc424c;
+  --danger-soft: color-mix(in srgb, var(--danger) 11%, transparent);
+  --danger-line: color-mix(in srgb, var(--danger) 38%, transparent);
 
-  --warning: #c98118;
-  --warning-soft: color-mix(in srgb, var(--warning) 14%, transparent);
-  --warning-line: color-mix(in srgb, var(--warning) 45%, transparent);
+  --warning: #c98014;
+  --warning-soft: color-mix(in srgb, var(--warning) 13%, transparent);
+  --warning-line: color-mix(in srgb, var(--warning) 40%, transparent);
 
-  --success: #2f9e63;
-  --success-soft: color-mix(in srgb, var(--success) 13%, transparent);
-  --success-line: color-mix(in srgb, var(--success) 42%, transparent);
+  --success: #169a60;
+  --success-soft: color-mix(in srgb, var(--success) 12%, transparent);
+  --success-line: color-mix(in srgb, var(--success) 38%, transparent);
 
-  --info: #2f6fd0;
-  --info-soft: color-mix(in srgb, var(--info) 12%, transparent);
-  --info-line: color-mix(in srgb, var(--info) 42%, transparent);
+  --info: #2a6cd4;
+  --info-soft: color-mix(in srgb, var(--info) 11%, transparent);
+  --info-line: color-mix(in srgb, var(--info) 38%, transparent);
 
-  /* ---- 阴影 ---- */
-  --shadow-sm: 0 1px 2px rgb(15 23 42 / 0.06);
-  --shadow-md: 0 2px 6px rgb(15 23 42 / 0.08), 0 1px 2px rgb(15 23 42 / 0.06);
-  --shadow-lg: 0 12px 32px rgb(15 23 42 / 0.16), 0 2px 8px rgb(15 23 42 / 0.08);
-  --ring: 0 0 0 3px color-mix(in srgb, var(--accent) 32%, transparent);
+  /* ---- 仪表盘英雄区与实时图表 ---- */
+  --hero-grad: linear-gradient(
+    145deg,
+    color-mix(in srgb, var(--accent) 8%, var(--bg-elev)),
+    var(--bg-elev) 62%
+  );
+  --chart-down: var(--success);
+  --chart-down-fill: color-mix(in srgb, var(--success) 16%, transparent);
+  --chart-up: var(--accent);
+
+  /* ---- 阴影（Material You 轻盈漫反射） ---- */
+  --shadow-sm: 0 1px 2px rgb(15 23 42 / 0.04), 0 1px 3px rgb(15 23 42 / 0.03);
+  --shadow-md: 0 6px 18px rgb(15 23 42 / 0.06), 0 1px 3px rgb(15 23 42 / 0.04);
+  --shadow-lg: 0 18px 44px rgb(15 23 42 / 0.14), 0 6px 16px rgb(15 23 42 / 0.06);
+  --ring: 0 0 0 3px color-mix(in srgb, var(--accent) 28%, transparent);
 
   /* ---- 字体 ---- */
-  /* 全软件统一微软雅黑：优先 Microsoft YaHei UI（UI 字重在小字号下更清晰），
-     再退到 Microsoft YaHei / 中文名，最后才是系统默认 */
   --font: "Microsoft YaHei UI", "Microsoft YaHei", "微软雅黑", "Segoe UI",
     system-ui, sans-serif;
-  /* 等宽字体同样带上雅黑兜底：地址/IP 用等宽，中文注释不会掉进衬线或方块 */
   --mono: "Cascadia Mono", Consolas, "Microsoft YaHei UI", "Microsoft YaHei",
     monospace;
   --fs-xs: 11.5px;
@@ -61,9 +69,9 @@
   --fs-base: 13.5px;
   --fs-title: 15px;
   --fs-page: 19px;
-  --lh: 1.6;
+  --lh: 1.58;
 
-  /* ---- 间距（8px 网格）---- */
+  /* ---- 间距 ---- */
   --sp-1: 4px;
   --sp-2: 8px;
   --sp-3: 12px;
@@ -71,11 +79,11 @@
   --sp-5: 24px;
   --sp-6: 32px;
 
-  /* ---- 圆角 ---- */
-  --r-sm: 5px;
-  --r-md: 7px;
-  --r-lg: 10px;
-  --r-xl: 14px;
+  /* ---- 圆角（柔润连续圆角） ---- */
+  --r-sm: 8px;
+  --r-md: 11px;
+  --r-lg: 16px;
+  --r-xl: 20px;
   --r-full: 999px;
 
   /* ---- 控件 ---- */
@@ -83,9 +91,9 @@
   --h-ctl-sm: 26px;
 
   /* ---- 动效 ---- */
-  --dur: 140ms;
-  --dur-slow: 220ms;
-  --ease: cubic-bezier(0.2, 0.8, 0.3, 1);
+  --dur: 160ms;
+  --dur-slow: 260ms;
+  --ease: cubic-bezier(0.2, 0, 0, 1);
 
   /* ---- 层级 ---- */
   --z-sticky: 10;
@@ -94,28 +102,91 @@
 }
 
 [data-theme="dark"] {
-  --bg: #101725;
-  --bg-elev: #1a2233;
-  --bg-sunken: #141c2b;
-  --bg-hover: #212b3e;
-  --bg-active: #27334a;
-  --fg: #e4eaf2;
-  --fg-muted: #97a5b8;
-  --fg-faint: #64748b;
-  --border: #2b3548;
-  --border-strong: #3c4962;
+  --bg: #0e1118;
+  --bg-elev: #161b26;
+  --bg-sunken: #111620;
+  --bg-hover: #1f2636;
+  --bg-active: #273145;
+  --fg: #eef2fa;
+  --fg-muted: #9aa7bd;
+  --fg-faint: #67748b;
+  --border: #252e40;
+  --border-strong: #374560;
 
-  --accent: #f2ab3d;
-  --accent-hover: #ffbb55;
+  --accent: #6698ff;
+  --accent-hover: #80abff;
+  --accent-fg: #0c1428;
+  --accent-text: #8bb4ff;
+  --danger: #f4767d;
+  --warning: #efc25a;
+  --success: #46cb90;
+  --info: #70adff;
+
+  --hero-grad: linear-gradient(
+    145deg,
+    color-mix(in srgb, var(--accent) 11%, var(--bg-elev)),
+    var(--bg-elev) 68%
+  );
+  --chart-down: var(--success);
+  --chart-down-fill: color-mix(in srgb, var(--success) 20%, transparent);
+  --chart-up: var(--accent);
+
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.38);
+  --shadow-md: 0 6px 18px rgb(0 0 0 / 0.42);
+  --shadow-lg: 0 20px 50px rgb(0 0 0 / 0.58);
+}
+
+/* ---- 动态强调色板（data-accent） ---- */
+[data-accent="amber"] {
+  --accent: #eb981c;
+  --accent-hover: #dc890d;
   --accent-fg: #1c1917;
-  --danger: #f07575;
-  --warning: #e9b949;
-  --success: #4cc38a;
-  --info: #6aa6f5;
+  --accent-text: #b46909;
+}
+[data-theme="dark"][data-accent="amber"] {
+  --accent: #f4b144;
+  --accent-hover: #ffc05c;
+  --accent-fg: #1a1612;
+  --accent-text: #f7c56e;
+}
 
-  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.4);
-  --shadow-md: 0 2px 8px rgb(0 0 0 / 0.45);
-  --shadow-lg: 0 16px 40px rgb(0 0 0 / 0.55);
+[data-accent="emerald"] {
+  --accent: #149d68;
+  --accent-hover: #0f8758;
+  --accent-fg: #ffffff;
+  --accent-text: #0f7f54;
+}
+[data-theme="dark"][data-accent="emerald"] {
+  --accent: #42cc94;
+  --accent-hover: #5cd8a5;
+  --accent-fg: #082318;
+  --accent-text: #6de0b0;
+}
+
+[data-accent="violet"] {
+  --accent: #7357f2;
+  --accent-hover: #6042e6;
+  --accent-fg: #ffffff;
+  --accent-text: #5b3fd6;
+}
+[data-theme="dark"][data-accent="violet"] {
+  --accent: #9b87ff;
+  --accent-hover: #b0a0ff;
+  --accent-fg: #19123b;
+  --accent-text: #b7a8ff;
+}
+
+[data-accent="rose"] {
+  --accent: #e0466c;
+  --accent-hover: #cb355b;
+  --accent-fg: #ffffff;
+  --accent-text: #bc2f53;
+}
+[data-theme="dark"][data-accent="rose"] {
+  --accent: #f47494;
+  --accent-hover: #f78ea8;
+  --accent-fg: #2c0d16;
+  --accent-text: #fa9cb3;
 }
 
 @media (prefers-reduced-motion: reduce) {

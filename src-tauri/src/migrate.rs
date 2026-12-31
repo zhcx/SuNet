@@ -10,12 +10,16 @@
 use crate::error::{AppError, Result, E9001, E9002};
 use serde_json::{json, Value};
 
-pub const CURRENT_SCHEMA: u32 = 2;
+pub const CURRENT_SCHEMA: u32 = 3;
 
 type Migration = fn(Value) -> Result<Value>;
 
 /// 逐级迁移表：v(n) → v(n+1)
-const MIGRATIONS: &[(u32, Migration)] = &[(0, migrate_v0_to_v1), (1, migrate_v1_to_v2)];
+const MIGRATIONS: &[(u32, Migration)] = &[
+    (0, migrate_v0_to_v1),
+    (1, migrate_v1_to_v2),
+    (2, migrate_v2_to_v3),
+];
 
 /// v0 → v1：早期版本没有 schema_version，也缺少 settings / hosts_entries 等顶层字段。
 /// 这里只补齐结构，不动已有数据。
@@ -73,6 +77,18 @@ fn migrate_v1_to_v2(mut v: Value) -> Result<Value> {
     Ok(v)
 }
 
+/// v2 → v3：新增 `clash` 双引擎配置节（仅增不减，绝不改动既有方案/hosts/DNS）。
+fn migrate_v2_to_v3(mut v: Value) -> Result<Value> {
+    let obj = v
+        .as_object_mut()
+        .ok_or_else(|| AppError::coded(E9002).with_detail("配置根节点不是 JSON 对象"))?;
+    if !obj.contains_key("clash") {
+        obj.insert("clash".into(), json!({}));
+    }
+    obj.insert("schema_version".into(), json!(3));
+    Ok(v)
+}
+
 /// 对配置 JSON 执行迁移（纯函数，可单测）
 pub fn migrate_value(value: Value) -> Result<(u32, Value)> {
     let mut version = value
@@ -115,9 +131,10 @@ mod tests {
         });
         let (v, out) = migrate_value(old).unwrap();
         assert_eq!(v, CURRENT_SCHEMA);
-        assert_eq!(out["schema_version"], json!(2));
+        assert_eq!(out["schema_version"], json!(CURRENT_SCHEMA));
         assert!(out["settings"].is_object());
         assert!(out["hosts_entries"].is_array());
+        assert!(out["clash"].is_object());
         // 只增不减：原有数据必须保留
         assert_eq!(out["profiles"][0]["name"], json!("旧方案"));
         assert_eq!(out["active_profile_id"], json!("x"));
@@ -143,7 +160,7 @@ mod tests {
             ]
         });
         let (v, out) = migrate_value(old).unwrap();
-        assert_eq!(v, 2);
+        assert_eq!(v, CURRENT_SCHEMA);
         let arr = out["sources"].as_array().unwrap();
         // 用户已有源原样保留（不覆盖名字/间隔/启用状态）
         let gh = arr.iter().find(|s| s["id"] == json!("src-github")).unwrap();
@@ -154,6 +171,22 @@ mod tests {
         // 补齐缺失的内置源
         assert!(arr.iter().any(|s| s["id"] == json!("src-github520")));
         assert!(arr.iter().any(|s| s["id"] == json!("src-ineo6")));
+        assert!(out["clash"].is_object());
+    }
+
+    #[test]
+    fn v2_to_v3_adds_default_clash_section_and_preserves_existing() {
+        let old = json!({
+            "schema_version": 2,
+            "active_profile_id": "work",
+            "hosts_entries": [{ "ip": "127.0.0.1", "hostname": "dev.local" }]
+        });
+        let (v, out) = migrate_value(old).unwrap();
+        assert_eq!(v, 3);
+        assert_eq!(out["schema_version"], json!(3));
+        assert_eq!(out["active_profile_id"], json!("work"));
+        assert_eq!(out["hosts_entries"][0]["hostname"], json!("dev.local"));
+        assert!(out["clash"].is_object());
     }
 
     #[test]

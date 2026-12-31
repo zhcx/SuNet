@@ -87,9 +87,9 @@ export async function renderDns(root: HTMLElement, ctx: TabCtx): Promise<void> {
         </div>
         <div>
           <div class="section-title">地址族与预览</div>
-          <label class="row"><input type="checkbox" id="dn-v4-en" /> IPv4（默认勾选）</label>
+          <label class="switch"><input type="checkbox" id="dn-v4-en" /><span class="track"></span><span>IPv4（默认勾选）</span></label>
           <input type="text" id="dn-v4" class="mono" style="width:100%;margin:4px 0 10px" />
-          <label class="row"><input type="checkbox" id="dn-v6-en" /> IPv6（默认不勾选）</label>
+          <label class="switch"><input type="checkbox" id="dn-v6-en" /><span class="track"></span><span>IPv6（默认不勾选）</span></label>
           <input type="text" id="dn-v6" class="mono" style="width:100%;margin:4px 0 10px" />
           <div id="dn-v6-warn"></div>
           <div class="muted" style="font-size:13px">预览：将在 <b id="dn-preview-alias"></b> 上设置</div>

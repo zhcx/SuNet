@@ -31,7 +31,9 @@ npm run tauri -- build -- --target x86_64-apple-darwin --bundles dmg    # Intel
 git tag v0.0.1 && git push origin v0.0.1
 ```
 
-当前状态：**功能完整、可运行，自动化回归通过**（范围见 §5.1），未做代码签名与自动更新。版本为 **0.0.7**，`package.json` / `package-lock.json` / Tauri / Cargo 版本一致。
+当前状态：**功能完整、可运行，自动化回归通过**（范围见 §5.1 与 **§9**），未做代码签名与自动更新。已提交基线为 **v0.0.9**（`fd30b78`），**当前工作区有大量未提交的 Clash / 内置 Mihomo / GFWList / Material You UI 改动**（详见文末 **§9. 2026-12-30 ~ 2026-12-31 接力快照**，接手前请先读 §9）。
+
+> **2026-12-31 接力速读**：已完成内置 Mihomo `v1.19.36` 托管、订阅/规则包/自定义策略组、GFWList 规则端口 PAC 分流、快捷窗口按模块开关显隐、Material You 5 色板 UI、覆盖安装文件锁修复、4 空格缩进与 DNS/假节点/探测超时修复，以及 Clash ↔ 原系统代理一键「恢复原代理」。实测 `cargo test` **177 passed**、`npm test` **12 passed**、`npm run test:ui` **29 passed**，并已产出最新 `SuNet_0.0.9_x64-setup.exe` / `.msi`。**所有改动仍在本地工作区未提交/推送**，完整清单、踩坑与待办见 **§9**。
 
 > **2026-11-25 网络可靠性与安全专项**：netopt 改为 Rust 内嵌源码 + stdin 内存加载，提权载荷不再接受解释器或脚本路径；代理增加 HTTP / HTTPS CONNECT / SOCKS5 协议探测、PAC 冲突确认与写后复检；DNS 部分成功、空 alias、崩溃标记和全局还原均已修复；netopt 增加计划指纹、免提权执行、失败即停 / 逆序回滚及 Windows / macOS 适配。完整设计与验收口径见 `docs/superpowers/specs/2026-11-24-network-reliability-design.md`，关键约束见 §4.22。
 > 2026-10-07 大修：快捷面板按钮全死的根因是 `bind()` 用 `getElementById("#…")`（永远 null），已改为 `querySelector`；DNS 网卡枚举从 PowerShell 换成 `GetAdaptersAddresses` FFI（3s → ~8ms）；全局热键语义改为「默认直连 ↔ 上一个方案」。细节见 §4.10–§4.12。
@@ -676,3 +678,97 @@ WinHTTP 代理、PAC 编辑器 / 自动代理模式配置、TUN/虚拟网卡、h
 **接入真机提权测试**
 把 `SuNet.exe` 复制到 `C:\Program Files\SuNet\`（避免从 `\\?\` 或用户目录启动），
 用**标准用户**账户登录，点主窗口「三层总览 → hosts → 写入」，观察：UAC 出现 → 授权 → 日志 `提权任务 hosts_apply：退出码 0` → hosts 文件回读一致。
+
+---
+
+## 9. 2026-12-30 ~ 2026-12-31 接力快照（Clash / 内置 Mihomo / GFWList / UI 升级）
+
+> 本节记录 `fd30b78`（`v0.0.9`）之后尚未提交到 Git 的全部改动、已验证基线、踩坑根因与下一步待办，供新会话 / 其他 agent 直接接力。
+
+### 9.1 仓库与产物状态
+
+- **分支与基线提交**：`main` @ `fd30b78`（`chore(release): v0.0.9（NAS 远端代理优化 + 修复 Release 复用标签 404）`）。
+- **未提交状态**：`32` 个已跟踪文件修改（`+4079 / -283`），外加下列新增未跟踪文件/目录；**未执行 `git commit` / `git push`（未经用户明确要求不要提交或推送）**。
+  - 新增后端：`src-tauri/src/clash/{mod,controller,gfwlist,manager,overrides,pac_server,secrets,subscription,supervisor,trace,watcher}.rs`、`src-tauri/src/cmd/clash.rs`
+  - 新增打包/脚本：`src-tauri/nsis/hooks.nsh`、`scripts/fetch-mihomo.mjs`
+  - 新增前端/测试：`src/tabs/clash.ts`、`src/components/cmd-palette.ts`、`src/proxy-env.ts`、`tests/proxy-env.test.mjs`
+  - 修改核心文件：`.github/workflows/release.yml`、`.gitignore`、`index.html`、`src-tauri/tauri.conf.json`、`src-tauri/src/{apply,config,error,main,migrate,netopt,paths,probe,state,task_runner,tray,util}.rs`、`src-tauri/src/cmd/{mod,proxy,system}.rs`、`src-tauri/src/os/{macos/system_proxy,windows/system_proxy,windows/winapi}.rs`、`src/{api,icons,main,quick,settings,theme}.ts`、`src/{app,tokens}.css`、`src/tabs/hosts.ts`、`tests/ui/smoke.test.mjs`
+- **内置 Mihomo sidecar**（已加入 `.gitignore`，CI 由 `node scripts/fetch-mihomo.mjs ${{ matrix.target }}` 拉取）：
+  - `src-tauri/binaries/mihomo-x86_64-pc-windows-msvc.exe`（`67,561,984` B，`v1.19.36`）
+  - 对应 `mihomo-x86_64-pc-windows-msvc.exe.meta.json`：`archiveSha256 = db4f54de11ebc2e8dcfeb1fe5bee722a4cdcafe66c5f79fc652a55ad98911609`，`binarySha256 = b52a72e207ada0074425e75e7bdf8c0cfdf30d5db507a6d9bc52acd7efa1a74b`
+  - `scripts/fetch-mihomo.mjs` 下载回退链：`fetch → curl（支持 HTTPS_PROXY/HTTP_PROXY）→ gh release download`，严格校验压缩包 SHA-256。
+- **最新本地安装包**（`2026-12-30 22:26` 构建完成，`makensis` 与 WiX 零错误）：
+  - NSIS：`src-tauri/target/release/bundle/nsis/SuNet_0.0.9_x64-setup.exe`（`20,372,945` B / `19.43 MiB`）
+  - MSI：`src-tauri/target/release/bundle/msi/SuNet_0.0.9_x64_en-US.msi`（`28,471,296` B / `27.15 MiB`）
+  - （目录内另有历史 `0.0.7`、`0.0.8` 产物，非本次构建）
+
+### 9.2 本轮已落地能力地图
+
+1. **Clash / Mihomo 控制中心（NAS 远端 + 本机内置双引擎）**
+   - `controller.rs`：并发 `/version`、`/configs`、`/proxies`（`std::thread::scope`）；`AllNodes` 虚拟汇总组「全部服务器」；Proxy/Rule Providers 查询与一键更新（`PUT /providers/{proxies|rules}/{name}`）；`secrets.rs` 仅存系统凭据库（Credential Manager / Keychain），绝不落盘明文。
+   - `supervisor.rs`：自动发现主程序同级内置 `mihomo[.exe]`（缓存 `path / sha256 / version`）；启动前执行 `-t` 预校验；支持端口冲突自动避让、`enable_ipv6` / `allow_lan` / `sniffer_enabled` / `unified_delay` / `TUN`（按需提权 + SHA-256 校验）/ `dns_leak_guard`；Windows 下通过 `job_guard` 绑定 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`。
+   - `subscription.rs`：去除 UTF-8 BOM、Base64 YAML 解码、同时解析 flow 与 block 写法节点、自动合成「自动选择」（`url-test`）/「全部服务器」（`select`）/「节点选择」、自动改写附加规则中不存在的目标组名、**自动保留订阅自带 `dns:`（含 `proxy-server-nameserver`）**、**自动对齐 0/2/4 空格列表缩进**、**过滤机场状态提示假节点**。
+   - `overrides.rs`：置顶直连域名、自定义分流规则、6 组一键分类规则包（AI 核心服务 / 国际流媒体 / 开发者加速 / 通讯与社交 / 常见广告拦截 / 国内常用直连）、自定义策略组（支持 `|` 关键词筛选与 `dialer_proxy` 二级中转参考）、保存并热重载内核。
+   - `gfwlist.rs` + `pac_server.rs`：零依赖 Base64/AutoProxy 解析器与 O(标签深度) 哈希表 PAC 生成器，仅监听 `127.0.0.1:0/sunet-gfwlist.pac`；支持「混合端口 / 规则端口 / GFWList 分流（PAC）」三模式切换与一键导出 YAML。
+   - `trace.rs` + `watcher.rs`：四层域名透视（hosts → 系统 DNS → 系统代理/绕过 → Clash 规则与出口节点）+ 一键纠偏；后台轻量 TCP 探活防抖告警（本机 `Local` 实例离线不弹「NAS 离线」误报）+ 定期自动优选。
+   - 前端 `src/tabs/clash.ts`：极简一键粘贴导入订阅、7 张代理快捷工具箱卡片（PowerShell / Bash / CMD / Git / npm / pip / curl）、双线 SVG 流量波形图、乐观切换、地区筛选胶囊与延迟分布统计、2 秒连接自动刷新并点击直达四层诊断；`src/components/cmd-palette.ts` 全局 `Ctrl/Cmd+K` 命令面板支持直达节点与域名诊断。
+2. **Clash 模块总开关与跨表面门控**
+   - `ClashConfig.enabled: Option<bool>`：新装默认 `Some(false)`，旧配置缺失该字段时反序列化为 `None` 并按 `!instances.is_empty()` 推断。
+   - `cmd/system.rs` 暴露 `clash_module_enabled` 与 `clash_enabled`（模块启用且存在实例）。
+   - **未启用时**：`src/quick.ts`（快捷小窗）不渲染 Clash 卡片、不拉 `clashOverview`、不订阅 `/traffic`；`tray.rs` 不显示 Clash 摘要；`main.ts` 底栏 `#status-clash` 与命令面板 Clash 项均隐藏；`auto_start_builtin_core` 与 `watcher.rs` 不启动/不探活。
+   - 停用（`clash_set_module_enabled(false)`）保留全部实例、订阅与覆写配置，并停止内置内核与 SuNet 回环 PAC。
+3. **整体 UI 升级与文案清理**
+   - `src/tokens.css` / `src/app.css` / `src/theme.ts` / `src/settings.ts`：Material You 色调表面层次、连续圆角、胶囊导航标签页与分段控制器；默认强调色 **晴空蓝**，支持 5 套动态强调色板（晴空蓝 / 琥珀金 / 翡翠绿 / 星云紫 / 珊瑚粉），`localStorage` 持久化并经 `storage` 事件跨窗口同步。
+   - `.cl-scope` 统一 Clash 工具栏按钮高度 `28px` / 分段子项 `22px`（Playwright 断言锁定）。
+   - **已彻底清理** `src/`、`src-tauri/src/`、`tests/` 内所有 `FlClash` / `flclash.is/tools` / `ClashMate` 字样。
+4. **Clash ↔ 原系统代理一键切换**
+   - Clash 接管系统代理前自动保存非 Clash 的原有系统代理至 `ClashConfig.pre_clash_proxy`（切换 Clash 内部分流模式不覆盖原快照）。
+   - `cmd/clash.rs` 新增 `clash_restore_prev_proxy`；Clash 顶栏新增 **「恢复原代理」**、快捷小窗新增 **「原代理」**（无快照时回退重放已启用代理的当前方案）。
+
+### 9.3 已修复的关键 Bug 与根因（后续改动切勿回退）
+
+| 症状 | 根因 | 修复位置与机制 |
+|---|---|---|
+| 覆盖安装提示 `mihomo.exe` 正在使用 | 子进程未绑定回收机制，且 NSIS 安装前未结束旧进程 | `supervisor.rs::job_guard`（Windows `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）+ `nsis/hooks.nsh`（`PREINSTALL`/`PREUNINSTALL` 仅按 `$INSTDIR` 绝对路径前缀结束 `SuNet.exe`/`mihomo.exe`，绝不误杀其他代理软件内核，并等待最多 3s 句柄释放）+ `main.rs` 退出调 `stop_if_child()` |
+| 重装后 UI 一直显示「mihomo 未启动」 | `src/main.ts` 缺失 `sunet://refresh` 监听；`auto_start_builtin_core` 未发 `sunet://clash-health`；离线卡片误显示 NAS 文案 | `main.ts` 补齐 `sunet://refresh` 监听；`cmd/clash.rs` 统一 `emit_clash_health`（`starting → online/offline`）；`clash.ts` 的 `updateClash` 在任意状态跃迁时重绘，本机离线显示专属启动卡片 |
+| 内置 Mihomo 启动报 `yaml: line 213: did not find expected '-' indicator` 且无法查看节点 | 真实订阅（如 `XSUS`，76 节点 / 9550 规则）`rules:` 用 **4 空格缩进**，运行时合成固定注入 **2 空格** | `subscription.rs::scan_rules_indent()` 自动对齐 0/2/4 空格缩进；已用内置 `mihomo -t` 实测该真实订阅 **20ms 通过** |
+| 旧版升级后 `启用模块` 未自动勾选 | `ClashConfig` struct 级 `#[serde(default)]` 在缺失 `enabled` 时调用 `ClashConfig::default()` 的 `Some(false)` | 字段级 `#[serde(default = "option_none")]`；新装 `Some(false)`，旧配置缺失为 `None` → 推断 `true` |
+| 全部节点 503/504 且联动代理报 `E3001` | `dns_leak_guard` 抹掉订阅自带 `dns:`（含 `proxy-server-nameserver`），并注入国内易被阻断的 `1.1.1.1` / `dns.google` DoH `fallback`；机场提示假节点排在首位；本机回环握手超时 800ms 过短 | `subscription.rs` 优先保留订阅自带 `dns:`（仅同步 `ipv6`），缺失时才合成国内 DoH + `proxy-server-nameserver`（无海外 fallback）；`is_info_banner_node()` 过滤「剩余流量/距离下次重置/套餐到期」等假节点；`probe.rs` 在 TCP 连通后给予上游握手至少 `2.5s`（dead port 仍 800ms 快速失败）。实测 `🇭🇰 香港 01` = 239ms、`🇯🇵 日本 01` = 299ms、`curl example.com` = 200 OK |
+| 取消 Clash 联动报错 `[E3002]`/`[E3004]`，随后切回 `Speed` 失败 | `apply.rs::prepare_proxy()` 在关闭代理时调用 `ManualProxy::off()` 丢弃了 `disable_pac`，导致 SuNet 本地回环 `AutoConfigURL` 残留；`Speed` 切换与 `proxy_set` 未自动清理自身 PAC 且 `proxy_snapshot` 被回环 PAC 污染 | `apply.rs`（开/关双分支）与 `cmd/proxy.rs`、`clash_core_stop` 自动停止并清除 SuNet 自身回环 PAC（严格限定 `pac_server::is_sunet_pac_url`，绝不动第三方 VPN PAC）；`ensure_proxy_snapshot` 与关闭分支跳过 SuNet 回环 PAC |
+| 其他小缺陷 | `updateClash` 吞掉折叠/切子视图点击；错误弹窗 `[E8005] [E8005]` 重复前缀；`settings.ts` 热键为空时 `.split` 抛异常 | `clash.ts` 渲染指纹 + `needsFullRender`；`api.ts::errText` 去重；`settings.ts::renderKeys` 空值保护 |
+
+### 9.4 硬性约束与安全边界（接力必读）
+
+- **CSP 严格不变**：`connect-src ipc: http://ipc.localhost`，所有外部 HTTP/流请求必须在 Rust 端（Controller 客户端显式 `.no_proxy()`）执行。
+- **零新增 Cargo 依赖**：目前所有新增模块（Base64/AutoProxy/YAML 轻量扫描/PAC HTTP 服务/Job Object）均为零依赖实现。
+- **Secret 隔离**：绝不把 Clash Secret 写入 `config.json`、前端回传或日志；订阅 URL 查询参数必须经 `logging::redact_url` 脱敏。
+- **不误伤用户环境**：
+  - 安装/卸载绝不结束 `$INSTDIR` 之外的 `mihomo.exe`。
+  - 清除 PAC 仅在 `pac_server::is_sunet_pac_url(url)` 为真时执行，第三方 VPN PAC 仍走 `E3005` 明确确认。
+  - 用户本机环境目前使用 LAN NAS 代理（`Speed` 方案：`10.0.0.10:20173` / SOCKS `20172`）；另用户本机 `%AppData%\SuNet\config.json` 中 `clash.core.auto_start` 保存为 `false`（如需开机自启内置内核需由用户在 UI 勾选或显式改配置）。
+- **样式与安全**：`src/app.css` 只引用 `src/tokens.css` 变量；动态 HTML 一律 `ui.esc(...)`；`npm run test:ui` 强制校验 900×640 与 760×540 无溢出、以及 `.cl-scope` 按钮高度 `28px` / `22px`。
+- **Git 纪律**：未经用户明确要求，不要执行 `git commit`、`git tag` 或 `git push`。
+
+### 9.5 最新已验证基线
+
+- `cargo test --manifest-path src-tauri/Cargo.toml -- --test-threads=4`：**177 passed, 0 failed**（5 个既有 `dead_code` 警告：`netopt.rs` 2 个、`probe.rs` 3 个；无新增警告）
+- `npm run check`（`tsc --noEmit`）：**0 错误**
+- `npm test`：**12 passed, 0 failed**
+- `npm run build`：`vite build` **638ms 通过**
+- `npm run test:ui`（Playwright Edge headless）：**29 passed, 0 failed**
+- `npm run tauri build -- --bundles nsis,msi`：**成功（5m 08s）**，`release` 构建 7 个既有 `dead_code` 警告，无错误
+- 真实订阅实测：`mihomo-x86_64-pc-windows-msvc.exe -t` 对 `XSUS`（76 节点 / 9550 规则）**20ms 通过**
+- `hooks.nsh` PowerShell 路径筛选命令实测：`EXIT=0`，无报错，仅命中 `C:\Program Files\SuNet\SuNet.exe`
+
+### 9.6 建议的下一步 / 未验证项
+
+1. **真机全链路回归（Windows）**：覆盖安装最新 `SuNet_0.0.9_x64-setup.exe` 后，实测：
+   - 升级时无 `mihomo.exe` 文件锁报错；
+   - 启动内置 Mihomo → 策略组看到真实延迟（默认不再是「剩余流量」假节点）→ 联动系统代理（混合端口 / 规则端口 / GFWList 分流）→ 点 **「恢复原代理」** 回到 `10.0.0.10:20173` → 再切 `Speed` / `默认 · 直连` 均无 `E3002`/`E3004`/`E3005`；
+   - 停用「启用 Clash 模块」后验证快捷小窗、托盘 tooltip、底栏均完全隐藏 Clash 信息。
+2. **可选优化（待用户提出再做）**：
+   - 在已有订阅自带的 `proxy-groups:`（非 SuNet 合成组）里，是否需要提供「隐藏机场提示假节点（剩余流量/到期）」的展示过滤开关（当前仅在合成组中过滤，原订阅组内仍保留以免破坏原始配置）。
+   - `config.json` 若用户期望打开软件即启动内置 Mihomo，提示其在「订阅与内核」勾选 **「打开软件自动启动」** 并保存。
+   - **macOS 交叉/CI 验证**：本地为 Windows，`.github/workflows/release.yml` 已加入 `node scripts/fetch-mihomo.mjs ${{ matrix.target }}` 步骤，尚未在 `macos-latest` 实跑带 sidecar 的打包与 `pac_server` / `set_pac_url` 真机验证；发版前建议先确认 macOS `mihomo` 权限（`chmod +x`）与 `scripts/fetch-mihomo.mjs` 校验。
+   - **发版收尾**（仅在用户明确要求提交/发版时执行）：先跑 `cargo fmt --check` + `npm run test:py`，决定是否 bump 版本号（如 `v0.0.10` 或 `v0.1.0`）并同步 `package.json` / `package-lock.json` / `src-tauri/tauri.conf.json` / `src-tauri/Cargo.toml`、`CHANGELOG.md`、`README.md`，再提交打 tag 触发 Release Workflow。
+   - 另：`src-tauri/src/netopt.rs` 与 `src-tauri/src/probe.rs` 存在既有 `dead_code` 警告（非本轮引入），可按需清理但勿混入无关功能提交。

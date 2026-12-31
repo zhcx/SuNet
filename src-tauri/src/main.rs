@@ -11,6 +11,7 @@
 
 mod apply;
 mod backup;
+mod clash;
 mod cmd;
 mod config;
 mod critsec;
@@ -107,10 +108,26 @@ pub fn quit_app(app: &AppHandle) {
         _ => false, // keep（默认）：开了代理就是想一直在用，退出应用不等于关代理
     };
     if need_restore {
+        clash::pac_server::stop();
+        clash::supervisor::stop();
         let s = state.inner().clone();
         match apply::restore_from_snapshot(&s, None) {
             Ok(r) => log::info!(target: "exit", "退出时还原：{}", r.message),
             Err(e) => log::warn!(target: "exit", "退出时还原失败：{e}"),
+        }
+    } else {
+        clash::supervisor::stop_if_child();
+        if clash::pac_server::status().running {
+            clash::pac_server::stop();
+            if let Ok(cur) = os::system_proxy::read() {
+                if cur
+                    .autoconfig_url
+                    .as_deref()
+                    .is_some_and(clash::pac_server::is_sunet_pac_url)
+                {
+                    let _ = os::system_proxy::set_pac_url(None);
+                }
+            }
         }
     }
     state::clear_session_marker();
@@ -340,12 +357,23 @@ fn run_gui() {
                 });
             }
 
+            // 后台轻量 NAS / 远端 Clash TCP 探活（仅在配置了实例且间隔 > 0 时探测）
+            clash::watcher::spawn(handle.clone());
+
             // 开机自动恢复上次方案（需要提权，所以放在登录后按需弹一次 UAC，§5.2）
             if restore_flag || cfg.settings.restore_on_launch {
                 let h = handle.clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(5));
                     let _ = cmd::profile::do_restore_on_launch(&h);
+                });
+            }
+
+            // 后台自动启动内置 Mihomo（开箱即用；不阻塞窗口首帧；不影响已在用 NAS 远端实例的用户）
+            {
+                let h = handle.clone();
+                std::thread::spawn(move || {
+                    cmd::clash::auto_start_builtin_core(&h);
                 });
             }
 
@@ -356,6 +384,7 @@ fn run_gui() {
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
                 let _ = window.hide();
+                cmd::clash::release_owner(window.app_handle(), window.label());
                 if window.label() == "quick" {
                     tray::set_quick_pinned(window.app_handle(), false);
                     return;
@@ -413,6 +442,60 @@ fn run_gui() {
             cmd::proxy::proxy_set,
             cmd::proxy::proxy_clear,
             cmd::proxy::proxy_undo_clear,
+            // clash / mihomo（P0：NAS / 远端控制中心）
+            cmd::clash::clash_list_instances,
+            cmd::clash::clash_save_instance,
+            cmd::clash::clash_delete_instance,
+            cmd::clash::clash_activate_instance,
+            cmd::clash::clash_discover,
+            cmd::clash::clash_overview,
+            cmd::clash::clash_set_mode,
+            cmd::clash::clash_select_proxy,
+            cmd::clash::clash_test_delay,
+            cmd::clash::clash_test_group,
+            cmd::clash::clash_select_best,
+            cmd::clash::clash_close_connections,
+            cmd::clash::clash_close_connection,
+            cmd::clash::clash_connections,
+            cmd::clash::clash_rules,
+            cmd::clash::clash_trace_domain,
+            cmd::clash::clash_overrides_get,
+            cmd::clash::clash_overrides_save,
+            cmd::clash::clash_override_quick_add,
+            cmd::clash::clash_providers_list,
+            cmd::clash::clash_provider_update,
+            cmd::clash::clash_set_module_enabled,
+            cmd::clash::clash_bypass_add,
+            cmd::clash::clash_stream_logs,
+            cmd::clash::clash_subs_list,
+            cmd::clash::clash_subs_save,
+            cmd::clash::clash_subs_delete,
+            cmd::clash::clash_subs_sync,
+            cmd::clash::clash_subs_snapshots,
+            cmd::clash::clash_subs_restore,
+            cmd::clash::clash_core_status,
+            cmd::clash::clash_core_import,
+            cmd::clash::clash_core_save_config,
+            cmd::clash::clash_core_start,
+            cmd::clash::clash_core_stop,
+            cmd::clash::clash_scene_list,
+            cmd::clash::clash_scene_save,
+            cmd::clash::clash_scene_delete,
+            cmd::clash::clash_scene_set_paused,
+            cmd::clash::clash_pin_group,
+            cmd::clash::clash_pin_node,
+            cmd::clash::clash_get_probe_config,
+            cmd::clash::clash_save_probe_config,
+            cmd::clash::clash_auto_select_now,
+            cmd::clash::clash_sync_system_proxy,
+            cmd::clash::clash_restore_prev_proxy,
+            cmd::clash::clash_set_routing_mode,
+            cmd::clash::clash_gfwlist_status,
+            cmd::clash::clash_gfwlist_save,
+            cmd::clash::clash_gfwlist_sync,
+            cmd::clash::clash_gfwlist_export_yaml,
+            cmd::clash::clash_pac_status,
+            cmd::clash::clash_stream_traffic,
             // dns
             cmd::dns::dns_interfaces,
             cmd::dns::dns_get,

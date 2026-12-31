@@ -722,6 +722,22 @@ fn state_to_manual(st: &ProxyState) -> crate::os::ManualProxy {
     }
 }
 
+/// 设置或清除所有活动网络服务的 PAC（AutoConfigURL）。
+pub fn set_pac_url(url: Option<&str>) -> Result<()> {
+    let services = active_services()?;
+    let present = url.map(str::trim).is_some_and(|s| !s.is_empty());
+    for svc in &services {
+        write_pac(svc, url, present)?;
+        if present {
+            for p in Proto::ALL {
+                let _ = set_proxy_state(svc, p, false);
+            }
+        }
+    }
+    invalidate_cache();
+    Ok(())
+}
+
 /// 彻底清零：三个代理全关 + PAC 关（保留例外列表 —— 它是绕过名单，清掉反而更糟）
 pub fn hard_clear() -> Result<()> {
     let services = active_services()?;
