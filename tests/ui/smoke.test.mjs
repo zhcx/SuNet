@@ -37,6 +37,9 @@ async function openApp(t, path = "/") {
     const stats = { path: "C:\\Windows\\System32\\drivers\\etc\\hosts", exists: true, block_present: false, total_entries: 0, enabled_entries: 0 };
     const settings = { hosts_backup_keep: 20, log_keep_days: 7, shortcuts: { clear_proxy: { binding: "Ctrl+Alt+S" } }, proxy_probe_before_enable: true };
     const state = { initialized: true, version: "test", proxy, hosts: stats, settings, profiles: [profile], prand: { is_elevated: false }, runtime: { lock_contended: false }, tray: { dns_v4: "IPv4 自动获取", dns_v6: "IPv6 自动获取" } };
+    if (location.search.includes("crash=1")) {
+      state.crash_recovery = { marker: "pid=20840 启动于 2027-01-01T08:52:43", snapshot_id: "snap-1" };
+    }
     if (location.pathname.endsWith("/quick.html")) {
       Object.assign(profile.proxy, { enabled: true, host: "127.0.0.1", port: 7890 });
       state.active_profile_id = profile.id;
@@ -128,6 +131,14 @@ async function openApp(t, path = "/") {
           return args.handler;
         }
         if (cmd === "plugin:event|unlisten") return null;
+        // 对首屏关键只读命令在进入分发前统一施加 60ms 延迟并记录区间，验证并发拉取
+        const timedReadCmds = ["clash_list_instances", "clash_overview", "clash_pac_status", "clash_get_probe_config", "clash_providers_list"];
+        if (timedReadCmds.includes(cmd)) {
+          const t0 = performance.now();
+          await new Promise((r) => setTimeout(r, 60));
+          const t1 = performance.now();
+          (window.__test.ipcTimeline = window.__test.ipcTimeline || []).push({ cmd, start: t0, end: t1 });
+        }
         if (cmd === "get_app_state") {
           if (window.__test.delayState) await new Promise((resolve) => setTimeout(resolve, 120));
           return state;
@@ -227,12 +238,14 @@ async function openApp(t, path = "/") {
           };
         }
         if (cmd === "clash_connections") {
+          window.__test.connPollCount = (window.__test.connPollCount || 0) + 1;
+          const n = window.__test.connPollCount;
           return {
-            download_total: 10240, upload_total: 2048,
+            download_total: 10240 + n * 3072, upload_total: 2048 + n * 1024,
             connections: [{
               id: "c1", host: "api.github.com", destination_ip: "140.82.114.6", destination_port: "443",
               network: "tcp", process: "git.exe", rule: "DOMAIN-SUFFIX", rule_payload: "github.com",
-              chains: ["HK-01", "Proxy"], upload: 512, download: 4096, start: "",
+              chains: ["HK-01", "Proxy"], upload: 512 + n * 1024, download: 4096 + n * 3072, start: "",
             }],
           };
         }
@@ -282,6 +295,29 @@ async function openApp(t, path = "/") {
           };
         }
         if (cmd === "clash_scene_list") return [[], false];
+        if (cmd === "clash_geo_assets_status") {
+          return [
+            { id: "geoip_metadb", file_name: "geoip.metadb", label: "GeoIP MetaDB（IP 分流库）", exists: true, size_bytes: 8595934, updated_at: "2027-01-01 10:00" },
+            { id: "geosite_dat", file_name: "geosite.dat", label: "GeoSite（域名规则库）", exists: false, size_bytes: 0, updated_at: null },
+          ];
+        }
+        if (cmd === "clash_core_check_update") {
+          return {
+            current_version: "Mihomo Meta v1.19.36", latest_version: "v1.19.37", has_update: true,
+            asset_name: "mihomo-windows-amd64-compatible-v1.19.37.zip",
+            download_url: "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.37/mihomo-windows-amd64-compatible-v1.19.37.zip",
+            asset_size: 20 * 1024 * 1024, expected_sha256: null, message: "发现新版本 v1.19.37（当前 Mihomo Meta v1.19.36）",
+          };
+        }
+        if (cmd === "clash_geo_update") {
+          return {
+            ok: true, method: "direct", updated: ["geoip.metadb"], failed: [],
+            message: "已更新 1 个 Geo 数据库：geoip.metadb",
+            assets: [
+              { id: "geoip_metadb", file_name: "geoip.metadb", label: "GeoIP MetaDB（IP 分流库）", exists: true, size_bytes: 8600000, updated_at: "2027-01-01 11:15" },
+            ],
+          };
+        }
         if (cmd === "clash_get_probe_config") {
           return (
             window.__test.clashProbe || {
@@ -341,6 +377,60 @@ async function openApp(t, path = "/") {
           }
           return { ok: true, steps: [], rolled_back: false, recovery_required: false, message: `已切换为 ${args.mode}`, prompted: false };
         }
+        if (cmd === "clash_test_nodes") {
+          const names = args.names || [];
+          const results = names.map((n, i) => {
+            const custom = window.__test.customNodeDelays && window.__test.customNodeDelays[n];
+            const ms = custom !== undefined ? custom : (n.includes("Timeout") ? null : 32 + (i % 5) * 19);
+            return { name: n, delay_ms: ms, ok: ms != null, message: ms != null ? "" : "timeout" };
+          });
+          const delayMs = window.__test.speedTestDelay ?? 40;
+          if (results.length > 1) {
+            const mid = Math.max(1, Math.floor(results.length / 2));
+            window.__test.emit("sunet://clash-delay-batch", results.slice(0, mid));
+            await new Promise((r) => setTimeout(r, delayMs));
+            window.__test.emit("sunet://clash-delay-batch", results.slice(mid));
+            await new Promise((r) => setTimeout(r, 15));
+          } else {
+            await new Promise((r) => setTimeout(r, delayMs));
+          }
+          return results;
+        }
+        if (cmd === "clash_test_delay") {
+          const ms = window.__test.customNodeDelays?.[args.name] ?? 51;
+          return { name: args.name, delay_ms: ms, ok: true, message: "" };
+        }
+        if (cmd === "clash_pin_group") {
+          const g = window.__test.clashGroups.find((x) => x.name === args.group);
+          if (g) g.pinned = !g.pinned;
+          return window.__test.clashGroups.filter((x) => x.pinned).map((x) => x.name);
+        }
+        if (cmd === "clash_pin_node") {
+          for (const g of window.__test.clashGroups) {
+            for (const n of g.nodes) if (n.name === args.node || n.name === args.name) n.pinned = !n.pinned;
+          }
+          const set = new Set();
+          for (const g of window.__test.clashGroups) for (const n of g.nodes) if (n.pinned) set.add(n.name);
+          return Array.from(set);
+        }
+        if (cmd === "clash_select_best") {
+          const g = window.__test.clashGroups.find((x) => x.name === args.group);
+          if (g) g.now = "JP-Tokyo";
+          return { group: args.group, selected: "JP-Tokyo", delay_ms: 45 };
+        }
+        if (cmd === "clash_match_rule") {
+          const raw = args.query || "";
+          const host = raw.replace(/^https?:\/\//, "").split("/")[0].split(":")[0].toLowerCase();
+          const isBaidu = host.includes("baidu");
+          return {
+            query: raw, normalized_host: host, is_ip: /^\d+\.\d+\.\d+\.\d+$/.test(host), port: null,
+            process: args.process || "", matched: true, matched_index: isBaidu ? 2 : 5,
+            type: "DomainSuffix", payload: isBaidu ? "baidu.com" : "google.com",
+            target: isBaidu ? "DIRECT" : "Proxy",
+            uncertain: isBaidu ? [] : [{ index: 2, type: "GEOSITE", payload: "geolocation-!cn", proxy: "Proxy", reason: "GEOSITE 离线无法精确展开" }],
+            rule_total: 42, elapsed_us: 210,
+          };
+        }
         return [];
       },
     };
@@ -375,6 +465,40 @@ test("window stays within viewport with long proxy status and minimum size", asy
     assert.equal(size.viewSw, size.viewCw);
     assert.ok(size.footerBottom <= height);
   }
+});
+
+test("crash recovery banner spans full width without squeezing sidebar or view", async (t) => {
+  const page = await openApp(t, "/?crash=1");
+  await page.waitForSelector(".banner.warn .grow");
+  for (const [width, height] of [[900, 640], [760, 540], [1200, 760]]) {
+    await page.setViewportSize({ width, height });
+    await page.waitForTimeout(80);
+    const m = await page.evaluate(() => {
+      const banner = document.querySelector(".banner.warn").getBoundingClientRect();
+      const grow = document.querySelector(".banner.warn .grow").getBoundingClientRect();
+      const view = document.querySelector("#view").getBoundingClientRect();
+      const tabs = Array.from(document.querySelectorAll("#tabs button[data-tab]")).map((b) => b.getBoundingClientRect());
+      const foot = document.querySelector(".statusbar").getBoundingClientRect();
+      return {
+        bannerLeft: banner.left, bannerWidth: banner.width, growHeight: grow.height,
+        viewWidth: view.width, viewHeight: view.height,
+        minTabHeight: Math.min(...tabs.map((r) => r.height)),
+        lastTabBottom: Math.max(...tabs.map((r) => r.bottom)),
+        footTop: foot.top, innerWidth: window.innerWidth,
+      };
+    });
+    assert.ok(Math.abs(m.bannerLeft) < 1, `banner starts at window left (${width}): ${m.bannerLeft}`);
+    assert.ok(m.bannerWidth >= m.innerWidth - 2, `banner spans full window width (${width}): ${m.bannerWidth}`);
+    assert.ok(m.growHeight < 64, `banner text not squeezed into vertical single-char column: growHeight=${m.growHeight}`);
+    assert.ok(m.viewHeight > 200 && m.viewWidth > 400, `main view keeps usable size (${width}): ${m.viewWidth}x${m.viewHeight}`);
+    assert.ok(m.minTabHeight >= 28, `sidebar tab buttons visible (${width}): ${m.minTabHeight}`);
+    assert.ok(m.lastTabBottom < m.footTop, `last sidebar tab above statusbar (${width}): ${m.lastTabBottom} vs ${m.footTop}`);
+  }
+  // 关闭横幅后恢复完整工作区
+  await page.click(".banner.warn button.ghost");
+  await page.waitForTimeout(80);
+  const afterClose = await page.evaluate(() => document.querySelector("#view").getBoundingClientRect().height);
+  assert.ok(afterClose > 450, `view expands after banner dismissed: ${afterClose}`);
 });
 
 test("legacy SOCKS switches to HTTP without scheme text or stale SOCKS payload", async (t) => {
@@ -730,10 +854,10 @@ test("clash full workflow: save instance, search/clear/select nodes, edit collap
   assert.equal(await clearBtn.isVisible(), false);
   await search.fill("JP");
   assert.equal(await clearBtn.isVisible(), true);
-  assert.equal(await page.locator(".cl-node").count(), 1);
+  assert.equal(await page.locator(".cl-node:visible").count(), 1);
   await clearBtn.click();
   assert.equal(await clearBtn.isVisible(), false);
-  assert.equal(await page.locator(".cl-node").count(), 3);
+  assert.equal(await page.locator(".cl-node:visible").count(), 3);
 
   // 乐观切换节点
   await page.locator('.cl-node[data-node="JP-Tokyo"]').click();
@@ -973,9 +1097,9 @@ test("clash region pills, providers bar, rule packs, custom groups, and module t
   assert.match(await page.locator("#cl-region-bar").innerText(), /可用 2/);
   assert.match(await page.locator("#cl-providers-bar").innerText(), /Airport-Pool/);
   await page.locator('.cl-region-pill[data-region="jp"]').click();
-  assert.equal(await page.locator(".cl-node").count(), 1);
+  assert.equal(await page.locator(".cl-node:visible").count(), 1);
   await page.locator('.cl-region-pill[data-region="all"]').click();
-  assert.equal(await page.locator(".cl-node").count(), 3);
+  assert.equal(await page.locator(".cl-node:visible").count(), 3);
 
   // 覆写与日志：一键启用 AI 规则包 + 添加自定义策略组 + 保存并热重载
   await page.locator('.cl-subtab-btn[data-subtab="overrides"]').click();
@@ -991,11 +1115,12 @@ test("clash region pills, providers bar, rule packs, custom groups, and module t
   assert.equal(saveCall.args.reloadCore, true);
   assert.equal(saveCall.args.overrides.custom_groups[0].name, "AI 专线");
 
-  // 模块总开关可一键停用
-  await page.locator("#cl-module-toggle").uncheck();
+  // 模块总开关可一键停用（停用后自动离开 Clash 页并隐藏侧栏入口）
+  await page.locator("#cl-module-toggle").click();
   await page.waitForFunction(() =>
     window.__test.calls.some((c) => c.cmd === "clash_set_module_enabled" && c.args.enabled === false),
   );
+  await page.waitForFunction(() => document.querySelector('#tabs button[data-tab="clash"]')?.hidden === true);
 });
 
 test("accent palette picker and proxy Tools command preview work", async (t) => {
@@ -1037,4 +1162,283 @@ test("clash restore previous system proxy button works in main tab and quick pan
   await page.waitForFunction(() =>
     window.__test.calls.some((c) => c.cmd === "clash_restore_prev_proxy"),
   );
+});
+
+async function openClashWithSavedInstance(page) {
+  await page.evaluate(() => {
+    const inst = {
+      id: "nas-1", name: "NAS 测试机", kind: "remote", host: "192.168.1.50",
+      mixed_port: 7890, http_port: 0, socks_port: 0, rule_port: 0, routing_mode: "mixed",
+      controller_url: "http://192.168.1.50:9090", has_secret: false,
+      allow_insecure_http_lan: true, sync_system_proxy: false, bypass: "",
+      pinned_groups: ["Proxy"], pinned_nodes: ["HK-01"], is_active: true,
+    };
+    window.__test.clashInstances = [inst];
+    window.__test.clashGroups = [
+      {
+        name: "Proxy", type: "Selector", now: "HK-01", pinned: true,
+        nodes: [
+          { name: "HK-01", type: "Trojan", udp: true, delay_ms: 42, timed_out: false, pinned: true },
+          { name: "JP-Tokyo", type: "VLESS", udp: true, delay_ms: 68, timed_out: false, pinned: false },
+          { name: "US-Timeout", type: "Shadowsocks", udp: false, delay_ms: null, timed_out: true, pinned: false },
+        ],
+      },
+    ];
+  });
+  await page.getByRole("tab", { name: "Clash", exact: true }).click();
+  await page.waitForSelector(".cl-hero");
+  await page.waitForSelector('.cl-node[data-node="JP-Tokyo"]');
+}
+
+test("clash first paint fetches independent endpoints concurrently and calls overview once", async (t) => {
+  const page = await openApp(t);
+  await openClashWithSavedInstance(page);
+  await page.waitForTimeout(250);
+
+  const stats = await page.evaluate(() => {
+    const timeline = window.__test.ipcTimeline || [];
+    const overviewCalls = window.__test.calls.filter((c) => c.cmd === "clash_overview").length;
+    const listCalls = window.__test.calls.filter((c) => c.cmd === "clash_list_instances").length;
+    return { timeline, overviewCalls, listCalls };
+  });
+  assert.ok(stats.overviewCalls === 1, `expected 1 overview call on first paint, got ${stats.overviewCalls}`);
+  assert.ok(stats.listCalls === 1, `expected 1 list_instances call on first paint, got ${stats.listCalls}`);
+  assert.ok(stats.timeline.length >= 5, `expected >=5 timed requests, got ${stats.timeline.length}`);
+
+  // 若并发执行，这些各耗时 60ms 的请求时间区间必然大量重叠；串行执行则总跨度 >= 5*60=300ms
+  const minStart = Math.min(...stats.timeline.map((x) => x.start));
+  const maxEnd = Math.max(...stats.timeline.map((x) => x.end));
+  const span = maxEnd - minStart;
+  assert.ok(span < 200, `expected overlapping concurrent requests (span < 200ms), got span=${Math.round(span)}ms`);
+});
+
+test("clash search/fold/group speedtest keep node DOM identity and input focus without rebuilding", async (t) => {
+  const page = await openApp(t);
+  await openClashWithSavedInstance(page);
+
+  // 保存原 DOM 节点引用到 window，验证过滤/测速后引用完全不变
+  await page.evaluate(() => {
+    window.__nodeRefs = Array.from(document.querySelectorAll(".cl-node[data-node]"));
+    window.__cardRef = document.querySelector('.cl-group[data-group="Proxy"]');
+  });
+
+  // 搜索时输入框焦点保持、节点 DOM 引用保留，仅可见性变化
+  const search = page.locator("#cl-node-search");
+  await search.click();
+  await search.fill("JP");
+  const focusKept = await page.evaluate(() => document.activeElement && document.activeElement.id === "cl-node-search");
+  assert.equal(focusKept, true);
+  const refsSameAfterFilter = await page.evaluate(() => {
+    const now = Array.from(document.querySelectorAll(".cl-node[data-node]"));
+    return window.__nodeRefs.length === now.length && window.__nodeRefs.every((el) => now.includes(el));
+  });
+  assert.equal(refsSameAfterFilter, true);
+  assert.equal(await page.locator(".cl-node:visible").count(), 1);
+  await search.fill("");
+  assert.equal(await page.locator(".cl-node:visible").count(), 3);
+
+  // 折叠只切换 class，组卡片与内部节点引用不变，且节点容器真正隐藏
+  await page.locator('.cl-fold-group[data-group="Proxy"]').click();
+  assert.equal(await page.locator(".cl-nodes").first().isVisible(), false);
+  await page.locator('.cl-fold-group[data-group="Proxy"]').click();
+  assert.equal(await page.locator(".cl-nodes").first().isVisible(), true);
+  const cardSame = await page.evaluate(() => window.__cardRef === document.querySelector('.cl-group[data-group="Proxy"]'));
+  assert.equal(cardSame, true);
+
+  // 点组内测速走 clash_test_nodes 流式推送，进度可见，结束后按钮复原且节点 DOM 引用不变
+  await page.evaluate(() => { window.__test.speedTestDelay = 180; });
+  await page.locator('.cl-test-group[data-group="Proxy"]').click();
+  await page.waitForFunction(() => {
+    const btn = document.querySelector('.cl-test-group[data-group="Proxy"]');
+    return btn && btn.disabled && /\d+\/\d+/.test(btn.textContent || "");
+  });
+  // 流式中途 JP-Tokyo 延迟已被批次推送原地刷新
+  await page.waitForFunction(() => {
+    const b = document.querySelector('.cl-delay-btn[data-test-node="JP-Tokyo"]');
+    return b && b.textContent.includes("ms");
+  }, null, { timeout: 2000 });
+  await page.waitForFunction(() => {
+    const btn = document.querySelector('.cl-test-group[data-group="Proxy"]');
+    return btn && !btn.disabled && btn.textContent.trim() === "测速";
+  });
+
+  const afterTest = await page.evaluate(() => {
+    const nodeCalls = window.__test.calls.filter((c) => c.cmd === "clash_test_nodes").length;
+    const groupCalls = window.__test.calls.filter((c) => c.cmd === "clash_test_group").length;
+    const now = Array.from(document.querySelectorAll(".cl-node[data-node]"));
+    const sameNodes = window.__nodeRefs.length === now.length && window.__nodeRefs.every((el) => now.includes(el));
+    return { nodeCalls, groupCalls, sameNodes };
+  });
+  assert.equal(afterTest.nodeCalls, 1);
+  assert.equal(afterTest.groupCalls, 0);
+  assert.equal(afterTest.sameNodes, true);
+
+  // 切换「稳定优选」排序按钮：节点 DOM 元素仍复用，只重排顺序
+  await page.evaluate(() => {
+    for (const n of window.__nodeRefs) n.history_ms = [30, 32, 28];
+  });
+  await page.locator('.cl-sort-btn[data-sort="stable"]').click();
+  const stableOrder = await page.locator(".cl-node:visible").evaluateAll((els) => els.map((e) => e.dataset.node));
+  assert.equal(stableOrder.length, 3);
+  const refsKeptAfterSort = await page.evaluate(() => {
+    const now = Array.from(document.querySelectorAll(".cl-node[data-node]"));
+    return window.__nodeRefs.every((el) => now.includes(el));
+  });
+  assert.equal(refsKeptAfterSort, true);
+});
+
+test("clash rule preview offline check jumps to trace and connections refresh updates rows in place", async (t) => {
+  const page = await openApp(t);
+  await openClashWithSavedInstance(page);
+
+  // 规则速查：命中目标 + 前置不确定规则提示 + 一键四层对照
+  await page.locator('.cl-subtab-btn[data-subtab="rules"]').click();
+  await page.waitForSelector("#cl-rule-run");
+  await page.locator("#cl-rule-query").fill("https://www.google.com:443/search");
+  await page.click("#cl-rule-run");
+  await page.waitForSelector(".cl-rule-result-box");
+  assert.match(await page.locator(".cl-rule-result-box").innerText(), /Proxy/);
+  assert.equal(await page.locator(".cl-rule-uncertain").isVisible(), true);
+  await page.locator('.cl-rule-verify[data-host]').first().click();
+  await page.waitForSelector(".cl-trace-layer");
+  assert.equal(await page.locator("#cl-trace-input").inputValue(), "www.google.com");
+
+  // 连接页：开启自动刷新后每 1.5s 轮询，行级原地更新保留 <tr> DOM 引用且速率差分生效
+  await page.locator('.cl-subtab-btn[data-subtab="connections"]').click();
+  await page.waitForSelector("tr.cl-conn-row[data-rk], .cl-conn-table tbody tr[data-rk]");
+  const pollBefore = await page.evaluate(() => window.__test.connPollCount || 0);
+  await page.evaluate(() => { window.__connTr = document.querySelector(".cl-conn-table tbody tr[data-rk]"); });
+  await page.waitForTimeout(1800);
+  const connResult = await page.evaluate(() => ({
+    polls: window.__test.connPollCount || 0,
+    sameTr: window.__connTr === document.querySelector(".cl-conn-table tbody tr[data-rk]"),
+    summary: document.querySelector("#cl-conn-summary")?.textContent || "",
+    hasRateCell: !!document.querySelector(".cl-conn-table tbody tr[data-rk]"),
+  }));
+  assert.ok(connResult.polls > pollBefore, `expected auto poll (${pollBefore} -> ${connResult.polls})`);
+  assert.equal(connResult.sameTr, true, "connection <tr> element must be reused across polls");
+  assert.match(connResult.summary, /实时/);
+});
+
+test("clash underline subnav reuses SWR cache, reorders core cards, and skips banner pseudo-nodes", async (t) => {
+  const page = await openApp(t);
+  await page.evaluate(() => {
+    window.__test.clashInstances = [{
+      id: "nas-1", name: "测试节点机", kind: "remote", host: "192.168.1.50",
+      mixed_port: 7890, http_port: 0, socks_port: 0, rule_port: 0, routing_mode: "mixed",
+      controller_url: "http://192.168.1.50:9090", has_secret: false,
+      allow_insecure_http_lan: true, sync_system_proxy: false, bypass: "",
+      pinned_groups: ["Proxy"], pinned_nodes: ["HK-01"], is_active: true,
+    }];
+    window.__test.clashGroups = [{
+      name: "Proxy", type: "Selector", now: "HK-01", pinned: true,
+      nodes: [
+        { name: "剩余流量：88 GB", type: "Shadowsocks", udp: false, delay_ms: null, timed_out: true, pinned: false },
+        { name: "HK-01", type: "Trojan", udp: true, delay_ms: 42, timed_out: false, pinned: true },
+        { name: "JP-Tokyo", type: "VLESS", udp: true, delay_ms: 68, timed_out: false, pinned: false },
+      ],
+    }];
+  });
+  await page.getByRole("tab", { name: "Clash", exact: true }).click();
+  await page.waitForSelector("#cl-exit-strip");
+
+  // 子导航必须独立位于 .cl-hero 外，呈现下划线标签栏
+  const subnavLayout = await page.evaluate(() => ({
+    inHero: !!document.querySelector(".cl-hero .cl-subnav"),
+    outsideHero: !!document.querySelector(".cl-subnav .cl-subtab-btn"),
+    navNodeCount: document.querySelector("#cl-nav-node-count")?.textContent?.trim(),
+    regionAllText: document.querySelector('.cl-region-pill[data-region="all"]')?.textContent?.trim(),
+    visibleNodes: Array.from(document.querySelectorAll(".cl-node")).filter((el) => !el.hidden).map((el) => el.dataset.node),
+  }));
+  assert.equal(subnavLayout.inHero, false, ".cl-subnav must sit outside .cl-hero");
+  assert.equal(subnavLayout.outsideHero, true);
+  assert.equal(subnavLayout.navNodeCount, "2", "banner pseudo-node excluded from badge");
+  assert.equal(subnavLayout.regionAllText, "全部 (2)", "region count matches filtered real nodes");
+  assert.deepEqual(subnavLayout.visibleNodes, ["HK-01", "JP-Tokyo"]);
+
+  // 全部测速自动跳过「剩余流量」假节点
+  await page.click("#cl-test-all");
+  await page.waitForFunction(() => window.__test.calls.some((c) => c.cmd === "clash_test_nodes"));
+  const tested = await page.evaluate(() => window.__test.calls.find((c) => c.cmd === "clash_test_nodes").args.names);
+  assert.deepEqual(tested.sort(), ["HK-01", "JP-Tokyo"]);
+
+  // 切换到「订阅与内核」必须复用 SWR 缓存（不再额外发 clash_overview），且内置内核卡片排在订阅与工具箱之前
+  const ovBefore = await page.evaluate(() => window.__test.calls.filter((c) => c.cmd === "clash_overview").length);
+  await page.locator('.cl-subtab-btn[data-subtab="core"]').click();
+  await page.waitForSelector("#cl-core-save");
+  const coreCheck = await page.evaluate(() => ({
+    ovAfter: window.__test.calls.filter((c) => c.cmd === "clash_overview").length,
+    headings: Array.from(document.querySelectorAll("#view .card h2")).map((el) => el.textContent?.trim() || ""),
+  }));
+  assert.equal(coreCheck.ovAfter, ovBefore, "switching to core subtab must reuse SWR overview cache");
+  assert.match(coreCheck.headings[0] ?? "", /内置 Mihomo 内核/, "core card must come first");
+  assert.match(coreCheck.headings[1] ?? "", /Clash 订阅管理/, "subscription card must come second");
+  assert.match(coreCheck.headings[2] ?? "", /GeoIP \/ GeoSite 规则库在线更新/, "geo updater card must follow subscriptions");
+  assert.match(coreCheck.headings[coreCheck.headings.length - 1] ?? "", /代理快捷工具箱/, "toolbox card must come last");
+  assert.equal(await page.locator("#cl-geo-card").isVisible(), true);
+  await page.click("#cl-core-check-update");
+  await page.waitForSelector("#cl-core-online-update");
+  assert.match(await page.locator("#cl-core-online-update").innerText(), /v1\.19\.37/);
+  await page.click("#cl-geo-update-all");
+  await page.waitForFunction(() => window.__test.calls.some((c) => c.cmd === "clash_geo_update"));
+  await page.getByRole("tab", { name: "方案", exact: true }).click();
+  await page.waitForSelector("#pf-refresh");
+  assert.equal(await page.locator("#pf-panel").count(), 0, "快捷面板 button must be removed from profiles page");
+});
+
+test("settings Clash switch completely hides sidebar tab, footer pill, command palette entries, and leaves Clash view", async (t) => {
+  const page = await openApp(t);
+  await page.evaluate(() => {
+    window.__test.clashInstances = [{
+      id: "nas-1", name: "测试节点机", kind: "remote", host: "192.168.1.50",
+      mixed_port: 7890, http_port: 0, socks_port: 0, rule_port: 0, routing_mode: "mixed",
+      controller_url: "http://192.168.1.50:9090", has_secret: false,
+      allow_insecure_http_lan: true, sync_system_proxy: false, bypass: "",
+      pinned_groups: [], pinned_nodes: [], is_active: true,
+    }];
+    window.__test.state.clash_module_enabled = true;
+    window.__test.state.clash_enabled = true;
+    window.__test.state.clash_has_instance = true;
+    window.__test.state.clash_health = { instance_id: "nas-1", instance_name: "测试节点机", status: "online", mode: "rule" };
+  });
+  await page.evaluate(() => window.__sunetRefresh(false));
+  await page.waitForSelector('#tabs button[data-tab="clash"]:not([hidden])');
+  await page.waitForSelector("#status-clash:not([hidden])");
+
+  // 进入 Clash 标签页后再去设置里关闭 Clash 模块
+  await page.getByRole("tab", { name: "Clash", exact: true }).click();
+  await page.waitForSelector(".cl-hero");
+  await page.click("#btn-settings");
+  await page.waitForSelector("#set-clash-enabled");
+  assert.equal(await page.locator("#set-clash-enabled").isChecked(), true);
+
+  await page.locator("#set-clash-enabled").evaluate((box) => {
+    box.checked = false;
+    box.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await page.waitForFunction(() => document.querySelector('#tabs button[data-tab="clash"]')?.hidden === true);
+  assert.equal(await page.locator('#tabs button[data-tab="clash"]').isVisible(), false);
+  assert.equal(await page.locator("#status-clash").isVisible(), false);
+  assert.equal(await page.locator("#view").getAttribute("data-tab"), "profiles", "active view must leave disabled Clash tab");
+
+  // 关闭设置弹层后打开命令面板，应完全不含 Clash 入口与域名诊断
+  await page.keyboard.press("Escape");
+  await page.click("#btn-cmd-palette");
+  await page.waitForSelector(".cmd-input");
+  const listText = await page.locator(".cmd-list").innerText();
+  assert.doesNotMatch(listText, /Clash/);
+  await page.locator(".cmd-input").fill("example.org");
+  const domainText = await page.locator(".cmd-list").innerText();
+  assert.doesNotMatch(domainText, /诊断域名/);
+  await page.keyboard.press("Escape");
+
+  // 重新开启 Clash 模块，侧栏入口立即恢复
+  await page.click("#btn-settings");
+  await page.waitForSelector("#set-clash-enabled");
+  await page.locator("#set-clash-enabled").evaluate((box) => {
+    box.checked = true;
+    box.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await page.waitForFunction(() => document.querySelector('#tabs button[data-tab="clash"]')?.hidden === false);
+  assert.equal(await page.locator('#tabs button[data-tab="clash"]').isVisible(), true);
 });

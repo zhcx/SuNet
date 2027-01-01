@@ -95,19 +95,51 @@ fn best_interface_index() -> Option<u32> {
     }
 }
 
-/// 从枚举结果里挑"当前正在使用"的网卡：
-/// ① 路由表权威判定（默认流量走哪块就是哪块，天然排除虚拟网卡的干扰）；
-/// ② 路由查不到（离线）时退回启发式：物理+已连接+有网关 > 物理+已连接 > 已连接 > 第一个。
+/// 识别虚拟 TUN / VPN 隧道网卡（如 Mihomo 的 `Meta Tunnel`、Wintun、Tailscale、WireGuard 等）。
+/// 这些网卡不该被当作「当前在用物理网卡」去写入系统 DNS，否则会覆盖内核 Fake-IP DNS（如 198.18.0.2）
+/// 并造成解析异常或死循环。
+pub fn is_virtual_tunnel(alias: &str, description: &str) -> bool {
+    let a = alias.trim().to_ascii_lowercase();
+    let d = description.trim().to_ascii_lowercase();
+    if a == "meta" || a == "clash" || a == "mihomo" || a == "tun" {
+        return true;
+    }
+    const PATTERNS: &[&str] = &[
+        "meta tunnel",
+        "wintun",
+        "sing-tun",
+        "sing-box",
+        "mihomo",
+        "clash",
+        "tailscale",
+        "wireguard",
+        "tap-windows",
+        "openvpn",
+        "zerotier",
+        "npcap",
+        "vmware",
+        "virtualbox",
+        "hyper-v",
+        "vethernet",
+    ];
+    PATTERNS.iter().any(|p| a.contains(p) || d.contains(p))
+}
+
+/// 从枚举结果里挑"当前正在使用"的物理网卡：
+/// ① 路由表权威判定（但跳过被 TUN `auto-route` 劫持的虚拟隧道网卡）；
+/// ② 退回启发式：物理+已连接+有网关 > 物理+已连接 > 非虚拟已连接 > 已连接 > 第一个。
 pub fn pick_in_use(list: &[NetInterface]) -> Option<NetInterface> {
     let up = |i: &NetInterface| i.status.eq_ignore_ascii_case("Up");
+    let non_virt = |i: &NetInterface| !is_virtual_tunnel(&i.alias, &i.description);
     if let Some(idx) = best_interface_index() {
-        if let Some(i) = list.iter().find(|i| i.if_index == idx) {
+        if let Some(i) = list.iter().find(|i| i.if_index == idx && non_virt(i)) {
             return Some(i.clone());
         }
     }
     list.iter()
-        .find(|i| i.is_physical && up(i) && i.has_default_gateway)
-        .or_else(|| list.iter().find(|i| i.is_physical && up(i)))
+        .find(|i| i.is_physical && non_virt(i) && up(i) && i.has_default_gateway)
+        .or_else(|| list.iter().find(|i| i.is_physical && non_virt(i) && up(i)))
+        .or_else(|| list.iter().find(|i| non_virt(i) && up(i)))
         .or_else(|| list.iter().find(|i| up(i)))
         .or_else(|| list.first())
         .cloned()
@@ -398,15 +430,17 @@ fn enumerate_interfaces() -> Result<Vec<NetInterface>> {
             let v4 = build_family_state(read_manual_dns(&guid, AddressFamily::V4), d4);
             let v6 = build_family_state(read_manual_dns(&guid, AddressFamily::V6), d6);
 
+            let is_virt = is_virtual_tunnel(&alias, &description);
             out.push(NetInterface {
                 status: oper_status_text(ad.oper_status),
                 if_index: ad.if_index,
                 // 近似 Get-NetAdapter -Physical：真实判定依赖 NDIS 物理介质信息，
-                // GAA 拿不到；以太网 / Wi-Fi 两类足够覆盖 UI 的"虚拟"标注与偏好排序
-                is_physical: matches!(
-                    ad.if_type,
-                    winapi::IF_TYPE_ETHERNET_CSMACD | winapi::IF_TYPE_IEEE80211
-                ),
+                // GAA 拿不到；以太网 / Wi-Fi 且非 TUN/VPN 虚拟隧道才是真实物理网卡
+                is_physical: !is_virt
+                    && matches!(
+                        ad.if_type,
+                        winapi::IF_TYPE_ETHERNET_CSMACD | winapi::IF_TYPE_IEEE80211
+                    ),
                 has_default_gateway: !ad.first_gateway_address.is_null(),
                 has_v6_global,
                 alias,
@@ -833,5 +867,31 @@ mod tests {
         let v6 = build_family_state(Ok(Some(vec!["2400:3200::1".to_string()])), vec![]);
         assert_eq!(v4.servers, vec!["1.1.1.1".to_string()]);
         assert_eq!(v6.servers, vec!["2400:3200::1".to_string()]);
+    }
+
+    #[test]
+    fn pick_in_use_skips_virtual_tun_and_disconnected_adapters() {
+        assert!(is_virtual_tunnel("Meta", "Meta Tunnel"));
+        assert!(is_virtual_tunnel("Tailscale", "Tailscale Tunnel"));
+        assert!(!is_virtual_tunnel("以太网 2", "Realtek Gaming 2.5GbE Family Controller"));
+
+        let mk = |alias: &str, desc: &str, status: &str, is_physical: bool, gw: bool, idx: u32| NetInterface {
+            alias: alias.into(),
+            description: desc.into(),
+            guid: format!("{{{idx}}}"),
+            status: status.into(),
+            is_physical,
+            if_index: idx,
+            has_default_gateway: gw,
+            has_v6_global: false,
+            v4: DnsFamilyState::default(),
+            v6: DnsFamilyState::default(),
+        };
+        let list = vec![
+            mk("Meta", "Meta Tunnel", "Up", false, true, 3),
+            mk("以太网", "Realtek PCIe GbE", "Disconnected", true, false, 4),
+            mk("以太网 2", "Realtek Gaming 2.5GbE", "Up", true, true, 13),
+        ];
+        assert_eq!(pick_in_use(&list).unwrap().alias, "以太网 2");
     }
 }

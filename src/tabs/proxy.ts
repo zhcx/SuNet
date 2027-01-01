@@ -65,20 +65,20 @@ export async function renderProxy(root: HTMLElement, ctx: TabCtx): Promise<void>
 
       <div class="field-grid">
         <span>HTTP 代理</span>
-        <div style="display:flex;gap:8px">
+        <div class="proxy-addr-row">
           <input type="text" id="px-host" value="${ui.esc(host)}" placeholder="留空 = 不启用；IPv6 写 ::1 或 [::1]" />
-          <input type="number" id="px-port" min="1" max="65535" value="${ui.esc(port)}" placeholder="7890" style="width:120px" />
-          <button type="button" class="ghost" id="px-sync-http" title="适合 NAS 混合端口：把 HTTP 的地址和端口同步到 HTTPS 与 SOCKS">同 HTTP</button>
+          <input type="number" id="px-port" min="1" max="65535" value="${ui.esc(port)}" placeholder="7890" />
+          <button type="button" class="sm" id="px-sync-http" title="适合 NAS 混合端口：把 HTTP 的地址和端口同步到 HTTPS 与 SOCKS">同步到 HTTPS/SOCKS</button>
         </div>
         <span>HTTPS 代理</span>
-        <div style="display:flex;gap:8px">
+        <div class="proxy-addr-row">
           <input type="text" id="px-https-host" value="${ui.esc(httpsHost)}" placeholder="留空 = 不启用" />
-          <input type="number" id="px-https-port" min="1" max="65535" value="${ui.esc(httpsPort)}" placeholder="7891" style="width:120px" />
+          <input type="number" id="px-https-port" min="1" max="65535" value="${ui.esc(httpsPort)}" placeholder="7891" />
         </div>
         <span>SOCKS 代理</span>
-        <div style="display:flex;gap:8px">
+        <div class="proxy-addr-row">
           <input type="text" id="px-socks-host" value="${ui.esc(socksHost)}" placeholder="留空 = 不启用" />
-          <input type="number" id="px-socks-port" min="1" max="65535" value="${ui.esc(socksPort)}" placeholder="1080" style="width:120px" />
+          <input type="number" id="px-socks-port" min="1" max="65535" value="${ui.esc(socksPort)}" placeholder="1080" />
         </div>
         <span>绕过列表</span>
         <input type="text" id="px-bypass" value="${ui.esc(bypass)}" />

@@ -8,10 +8,12 @@ import { icon } from "./icons";
 import { renderHosts, updateHosts } from "./tabs/hosts";
 import { renderProxy } from "./tabs/proxy";
 import {
+  applyClashDelayBatch,
   appendClashLogDom,
   copyClashTerminalEnv,
   getCachedClashOverview,
   invalidateClashView,
+  primeClashView,
   renderClash,
   setPendingTraceDomain,
   stopClashTimers,
@@ -45,11 +47,31 @@ export type TabRender = (root: HTMLElement, ctx: TabCtx) => Promise<void> | void
  */
 export type TabUpdate = (root: HTMLElement, ctx: TabCtx) => Promise<boolean> | boolean;
 
+/**
+ * 可选的首帧同步占位/缓存渲染钩子：切到该标签页且尚未完成异步拉取时，
+ * 立即同步画出真实工作台骨架或缓存视图，彻底消除「加载中…」空白停顿。
+ */
+export type TabPrime = (ctx: TabCtx) => string | null;
+
 type TabIcon = keyof typeof icon;
 
-const TABS: { id: string; label: string; icon: TabIcon; render: TabRender; update?: TabUpdate }[] = [
+const TABS: {
+  id: string;
+  label: string;
+  icon: TabIcon;
+  render: TabRender;
+  update?: TabUpdate;
+  prime?: TabPrime;
+}[] = [
   { id: "profiles", label: "方案", icon: "profile", render: renderProfiles },
-  { id: "clash", label: "Clash", icon: "zap", render: renderClash, update: updateClash },
+  {
+    id: "clash",
+    label: "Clash",
+    icon: "zap",
+    render: renderClash,
+    update: updateClash,
+    prime: primeClashView,
+  },
   { id: "hosts", label: "Hosts", icon: "hosts", render: renderHosts, update: updateHosts },
   { id: "proxy", label: "代理", icon: "proxy", render: renderProxy },
   { id: "dns", label: "DNS", icon: "dns", render: renderDns },
@@ -73,18 +95,43 @@ function h(id: string): HTMLElement {
 let refreshing: Promise<void> | null = null;
 let refreshQueuedDeep = false;
 
+function isClashVisible(): boolean {
+  // 真实后端始终返回 boolean；仅当显式为 false 时完全隐藏 Clash 模块（兼容旧极简 mock）
+  return state?.clash_module_enabled !== false;
+}
+
+const openSettings = () =>
+  void openSettingsModal(async (enabled) => {
+    if (!enabled && activeTab === "clash") {
+      stopClashTimers();
+      void api.clashStreamTraffic(false).catch(() => undefined);
+      void api.clashStreamLogs(false).catch(() => undefined);
+      activeTab = "profiles";
+    }
+    await refreshState(true);
+  });
+
 async function refreshState(deep = false): Promise<void> {
   if (refreshing) {
     refreshQueuedDeep = refreshQueuedDeep || deep;
     return refreshing;
   }
   refreshing = (async () => {
+    let forcedLeaveClash = false;
     try {
       state = await api.getAppState();
+      if (state.clash_module_enabled === false && activeTab === "clash") {
+        stopClashTimers();
+        void api.clashStreamTraffic(false).catch(() => undefined);
+        void api.clashStreamLogs(false).catch(() => undefined);
+        activeTab = "profiles";
+        forcedLeaveClash = true;
+      }
       ui.setElevated(state.prand.is_elevated);
       renderHeader();
+      renderTabs();
       renderFooter();
-      if (deep) await renderActiveTab();
+      if (deep || forcedLeaveClash) await renderActiveTab();
     } catch (e) {
       ui.toast("error", "无法读取程序状态", errText(e));
     }
@@ -283,7 +330,7 @@ async function renderActiveTab(): Promise<void> {
   const ctx: TabCtx = {
     state,
     refresh: refreshState,
-    openSettings: openSettingsModal,
+    openSettings,
     navigate: (t) => navigate(t),
   };
   // 同标签页的后台刷新：若该页支持增量更新，就在既有 DOM 上打补丁并直接返回。
@@ -304,11 +351,13 @@ async function renderActiveTab(): Promise<void> {
       }
     }
   }
-  // 只有「真的换页」才显示占位符：deep 刷新同一页时保留现有内容，
-  // 否则每次后台刷新都会闪一下"加载中…"（观感上的卡顿）
+  // 只有「真的换页」才显示占位符：支持 prime 的页面（如 Clash）立即画出工作台骨架/缓存，
+  // 避免用户面对空白「加载中…」；deep 刷新同一页时保留现有内容防止闪屏。
   if (!sameTab) {
     view.dataset.tab = activeTab;
-    view.innerHTML = `<div class="empty">加载中…</div>`;
+    const primed = tab.prime ? tab.prime(ctx) : null;
+    // pi-lens-ignore: no-inner-html-js -- prime 内部所有动态字段均经 ui.esc 转义
+    view.innerHTML = primed ?? `<div class="empty">加载中…</div>`;
   }
   // 同页刷新要保住滚动位置：后台刷新不该把用户正在看的地方弹回顶部
   const keepScroll = sameTab ? view.scrollTop : 0;
@@ -338,23 +387,55 @@ async function renderActiveTab(): Promise<void> {
 
 let tabsBuilt = false;
 
+// 侧栏分组（纯展示，不改变 TABS 的渲染顺序与 id）
+const TAB_GROUPS: { label: string; ids: string[] }[] = [
+  { label: "工作台", ids: ["profiles", "clash"] },
+  { label: "系统", ids: ["hosts", "proxy", "dns"] },
+  { label: "观测", ids: ["logs"] },
+];
+
 function renderTabs(): void {
   const nav = h("tabs");
   // 标签栏内容是静态的：只构建一次，之后仅切换 active 状态。
   // 之前每次 deep 刷新都 ui.clear + 重建 5 个按钮并重新绑定事件，纯浪费。
   if (!tabsBuilt) {
     ui.clear(nav);
-    for (const t of TABS) {
+    const grouped = new Set(TAB_GROUPS.flatMap((g) => g.ids));
+    const buildBtn = (id: string): HTMLButtonElement | null => {
+      const t = TABS.find((x) => x.id === id);
+      if (!t) return null;
       const btn = document.createElement("button");
       btn.dataset.tab = t.id;
       btn.innerHTML = `${ic(t.icon)}<span>${t.label}</span>`;
       btn.setAttribute("role", "tab");
       btn.addEventListener("click", () => navigate(t.id));
-      nav.appendChild(btn);
+      return btn;
+    };
+    for (const g of TAB_GROUPS) {
+      const group = document.createElement("div");
+      group.className = "nav-group";
+      const title = document.createElement("div");
+      title.className = "nav-group-title";
+      title.textContent = g.label;
+      group.appendChild(title);
+      for (const id of g.ids) {
+        const btn = buildBtn(id);
+        if (btn) group.appendChild(btn);
+      }
+      nav.appendChild(group);
+    }
+    // 兜底：未归类的标签直接追加，避免以后新增标签页时从侧栏消失
+    for (const t of TABS) {
+      if (grouped.has(t.id)) continue;
+      const btn = buildBtn(t.id);
+      if (btn) nav.appendChild(btn);
     }
     tabsBuilt = true;
   }
-  for (const btn of Array.from(nav.children) as HTMLElement[]) {
+  const clashVisible = isClashVisible();
+  for (const btn of Array.from(nav.querySelectorAll<HTMLButtonElement>("button[data-tab]"))) {
+    const isClashBtn = btn.dataset.tab === "clash";
+    btn.hidden = isClashBtn && !clashVisible;
     const on = btn.dataset.tab === activeTab;
     btn.className = on ? "active" : "";
     btn.setAttribute("aria-selected", String(on));
@@ -363,13 +444,24 @@ function renderTabs(): void {
 
 async function navigate(tab: string): Promise<void> {
   if (!TABS.some((t) => t.id === tab)) return;
+  if (tab === "clash" && !isClashVisible()) {
+    ui.toast("info", "Clash 模块已关闭", "如需使用，请在「设置 → 代理与 Clash 模块」中重新开启", [
+      { label: "去设置", run: openSettings },
+    ]);
+    return;
+  }
   const prev = activeTab;
   activeTab = tab;
   if (prev === "clash" && tab !== "clash") {
     stopClashTimers();
     void api.clashStreamTraffic(false).catch(() => undefined);
     void api.clashStreamLogs(false).catch(() => undefined);
-  } else if (prev !== "clash" && tab === "clash" && state?.clash_has_instance) {
+  } else if (
+    prev !== "clash" &&
+    tab === "clash" &&
+    state?.clash_has_instance &&
+    state?.clash_health?.status === "online"
+  ) {
     void api.clashStreamTraffic(true).catch(() => undefined);
   }
   renderTabs();
@@ -462,7 +554,7 @@ async function boot(): Promise<void> {
   });
   h("btn-min").addEventListener("click", () => void api.windowMinimize());
   h("btn-hide").addEventListener("click", () => void api.windowHide());
-  h("btn-settings").addEventListener("click", () => openSettingsModal());
+  h("btn-settings").addEventListener("click", openSettings);
   h("btn-global-restore").addEventListener("click", () => void globalRestore());
   // 一键优化网络：弹层里先巡检，再由用户确认执行（见 src/netopt.ts）
   h("btn-netopt").addEventListener("click", () =>
@@ -503,7 +595,15 @@ async function boot(): Promise<void> {
       appendClashLogDom(h("view"), ev.payload);
     }
   });
-  await listen("sunet://clash-health", () => {
+  await listen<import("./api").DelayResult[]>("sunet://clash-delay-batch", (ev) => {
+    if (activeTab === "clash") {
+      applyClashDelayBatch(h("view"), ev.payload);
+    }
+  });
+  await listen<{ status?: string }>("sunet://clash-health", (ev) => {
+    if (activeTab === "clash") {
+      void api.clashStreamTraffic(ev.payload?.status === "online").catch(() => undefined);
+    }
     void refreshState(activeTab === "clash");
   });
 
@@ -534,7 +634,7 @@ async function boot(): Promise<void> {
       }
     }
     const actions: PaletteAction[] = [
-      ...TABS.map((t) => ({
+      ...TABS.filter((t) => t.id !== "clash" || isClashVisible()).map((t) => ({
         id: `tab:${t.id}`,
         label: `打开「${t.label}」`,
         hint: "标签页",
@@ -546,7 +646,7 @@ async function boot(): Promise<void> {
         label: "打开设置",
         hint: "偏好与权限",
         keywords: "settings",
-        run: () => openSettingsModal(),
+        run: openSettings,
       },
       ...(state?.profiles ?? []).map((p) => ({
         id: `profile:${p.id}`,
@@ -620,10 +720,15 @@ async function boot(): Promise<void> {
         : []),
       ...nodeActions,
     ];
-    openCommandPalette(actions, async (domain) => {
-      setPendingTraceDomain(domain);
-      await navigate("clash");
-    });
+    openCommandPalette(
+      actions,
+      isClashVisible()
+        ? async (domain) => {
+            setPendingTraceDomain(domain);
+            await navigate("clash");
+          }
+        : undefined,
+    );
   };
 
   document.getElementById("btn-cmd-palette")?.addEventListener("click", openPalette);
@@ -638,7 +743,7 @@ async function boot(): Promise<void> {
   // 快捷面板用 sunet://navigate 把用户带到对应位置；settings 是唯一的非标签页目标
   await listen<string>("sunet://navigate", (ev) => {
     if (ev.payload === "settings") {
-      openSettingsModal();
+      openSettings();
       return;
     }
     void navigate(ev.payload);
@@ -658,7 +763,7 @@ async function boot(): Promise<void> {
         ui.banner(
           "error",
           `全局热键 ${sc.binding} 未生效：${sc.error ? `${sc.error.code} ${sc.error.message}` : "注册失败"}。功能仍可通过托盘菜单与主界面使用。`,
-          [{ label: "去设置", run: () => openSettingsModal() }],
+          [{ label: "去设置", run: openSettings }],
         );
       }
     } catch {
@@ -712,7 +817,7 @@ function runNotifyAction(action: string, args?: unknown): void {
   const [cmd, arg] = action.split(":");
   switch (cmd) {
     case "open":
-      if (arg === "settings") openSettingsModal();
+      if (arg === "settings") openSettings();
       else void navigate(arg);
       break;
     case "silent":

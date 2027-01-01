@@ -128,22 +128,120 @@ export function buildSparklinePaths(
   return { downLine, downArea, upLine, maxBps };
 }
 
-export type NodeSortMode = "default" | "delay" | "name";
+export interface HistoryStats {
+  samples: number;
+  okCount: number;
+  timeoutCount: number;
+  avgMs: number | null;
+  /** 有效延迟样本的总体标准差（ms），样本不足 2 条时为 null */
+  jitterMs: number | null;
+  /** 超时样本占比百分比（0–100），无历史时为 null */
+  lossPct: number | null;
+}
+
+/** 从 mihomo history（含 0 表示超时）与当前延迟计算抖动/丢包/均值 */
+export function computeHistoryStats(
+  history: readonly number[] | undefined | null,
+  currentMs?: number | null,
+  currentTimedOut?: boolean,
+): HistoryStats {
+  const raw: number[] = [];
+  if (history && history.length) {
+    for (const v of history.slice(-8)) {
+      if (Number.isFinite(v) && v >= 0) raw.push(v);
+    }
+  }
+  if (currentMs != null && currentMs > 0) {
+    if (!raw.length || raw[raw.length - 1] !== currentMs) raw.push(currentMs);
+  } else if (currentTimedOut && (!raw.length || raw[raw.length - 1] !== 0)) {
+    raw.push(0);
+  }
+  const capped = raw.slice(-8);
+  const oks = capped.filter((v) => v > 0);
+  const timeouts = capped.length - oks.length;
+  if (!capped.length) {
+    return { samples: 0, okCount: 0, timeoutCount: 0, avgMs: null, jitterMs: null, lossPct: null };
+  }
+  const exactMean = oks.length ? oks.reduce((a, b) => a + b, 0) / oks.length : 0;
+  const avgMs = oks.length ? Math.round(exactMean) : null;
+  let jitterMs: number | null = null;
+  if (oks.length >= 2) {
+    const variance = oks.reduce((acc, v) => acc + (v - exactMean) ** 2, 0) / oks.length;
+    jitterMs = Math.round(Math.sqrt(variance));
+  }
+  return {
+    samples: capped.length,
+    okCount: oks.length,
+    timeoutCount: timeouts,
+    avgMs,
+    jitterMs,
+    lossPct: Math.round((timeouts / capped.length) * 100),
+  };
+}
+
+export interface StabilityNodeLike {
+  delay_ms?: number | null;
+  timed_out?: boolean;
+  history_ms?: number[];
+}
+
+/** 稳定优选综合分（越低越优）：平均延迟 + 抖动惩罚 + 丢包惩罚 */
+export function stableNodeScore(n: StabilityNodeLike): number {
+  const st = computeHistoryStats(n.history_ms, n.delay_ms, n.timed_out);
+  if (n.timed_out && st.okCount === 0) return 1_000_000;
+  if (st.okCount === 0 && (n.delay_ms == null || n.delay_ms <= 0)) return 500_000;
+  const base = st.avgMs ?? n.delay_ms ?? 0;
+  const jitterPenalty = (st.jitterMs ?? 0) * 1.5;
+  const lossPenalty = (st.lossPct ?? 0) * 6;
+  return Math.round(base + jitterPenalty + lossPenalty);
+}
+
+const BANNER_NODE_PATTERNS: readonly string[] = [
+  "剩余流量",
+  "距离下次重置",
+  "套餐到期",
+  "到期时间",
+  "过期时间",
+  "流量重置",
+  "官网",
+  "最新地址",
+  "电报群",
+  "tg群",
+  "traffic left",
+  "expire",
+];
+
+/** 识别机场状态提示假节点（剩余流量 / 套餐到期 / 官网等），测速时自动跳过、策略组可一键隐藏 */
+export function isBannerNode(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  if (!lower) return false;
+  return BANNER_NODE_PATTERNS.some((p) => lower.includes(p));
+}
+
+export type NodeSortMode = "default" | "delay" | "stable" | "name";
 
 export interface SortableNode {
   name: string;
   pinned?: boolean;
   delay_ms?: number | null;
   timed_out?: boolean;
+  history_ms?: number[];
 }
 
-/** 对策略组节点按筛选词、隐藏超时和排序模式返回新数组（保持收藏置顶优先） */
+/** 对策略组节点按筛选词、隐藏超时、隐藏提示假节点和排序模式返回新数组（保持收藏置顶优先） */
 export function filterAndSortNodes<T extends SortableNode>(
   nodes: readonly T[],
-  opts: { query: string; hideTimeout: boolean; sort: NodeSortMode; activeName?: string },
+  opts: {
+    query: string;
+    hideTimeout: boolean;
+    hideBanner?: boolean;
+    sort: NodeSortMode;
+    activeName?: string;
+  },
 ): T[] {
   const q = opts.query.trim().toLowerCase();
   const filtered = nodes.filter((n) => {
+    if (opts.hideBanner && !q && n.name !== opts.activeName && isBannerNode(n.name)) return false;
     if (opts.hideTimeout && n.timed_out && n.name !== opts.activeName) return false;
     if (q && !n.name.toLowerCase().includes(q)) return false;
     return true;
@@ -154,6 +252,10 @@ export function filterAndSortNodes<T extends SortableNode>(
     if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
     if (opts.sort === "name") {
       return a.name.localeCompare(b.name, "zh-CN");
+    }
+    if (opts.sort === "stable") {
+      const d = stableNodeScore(a) - stableNodeScore(b);
+      return d !== 0 ? d : a.name.localeCompare(b.name, "zh-CN");
     }
     // delay 升序：有效延迟优先，未测速次之，超时垫底
     const rank = (x: SortableNode) => {

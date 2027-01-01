@@ -31,9 +31,11 @@ npm run tauri -- build -- --target x86_64-apple-darwin --bundles dmg    # Intel
 git tag v0.0.1 && git push origin v0.0.1
 ```
 
-当前状态：**功能完整、可运行，自动化回归通过**（范围见 §5.1 与 **§9**），未做代码签名与自动更新。已提交基线为 **v0.0.9**（`fd30b78`），**当前工作区有大量未提交的 Clash / 内置 Mihomo / GFWList / Material You UI 改动**（详见文末 **§9. 2026-12-30 ~ 2026-12-31 接力快照**，接手前请先读 §9）。
+当前状态：**功能完整、可运行，自动化回归通过**（范围见 §5.1、§9 与 **§10**），未做代码签名与自动更新。已提交基线为 **v0.1.0**（`373e2b4`，2026-12-31），**当前工作区有未提交的 Clash 策略组体验 / 并发测速 / 规则速查 / 连接页实时速率改动，并已产出 `SuNet_0.1.0` 安装包**（详见文末 **§10. 2027-01-01 接力快照**，接手前请先读 §10；§9 保留 v0.0.9 时期的历史记录）。
 
 > **2026-12-31 接力速读**：已完成内置 Mihomo `v1.19.36` 托管、订阅/规则包/自定义策略组、GFWList 规则端口 PAC 分流、快捷窗口按模块开关显隐、Material You 5 色板 UI、覆盖安装文件锁修复、4 空格缩进与 DNS/假节点/探测超时修复，以及 Clash ↔ 原系统代理一键「恢复原代理」。实测 `cargo test` **177 passed**、`npm test` **12 passed**、`npm run test:ui` **29 passed**，并已产出最新 `SuNet_0.0.9_x64-setup.exe` / `.msi`。**所有改动仍在本地工作区未提交/推送**，完整清单、踩坑与待办见 **§9**。
+
+> **2027-01-01 接力速读**：在 v0.1.0 基线上完成 Clash 体验专项 —— 策略组置顶/折叠/组测速、逐节点并发测速 + `sunet://clash-delay-batch` 实时推送 + 搜索/折叠/测速全程 DOM 原地更新、延迟历史抖动 ±ms 与「稳定优选」排序、离线规则速查（如实标注无法展开的前置规则并提供四层实测对照）、连接页 1.5s 轮询与实时速率。实测 `cargo test` **184 passed**、`npm test` **15 passed**、`npm run test:ui` **33 passed**、`npm run tauri build` 成功产出 `SuNet_0.1.0_x64-setup.exe` / `.msi`。**改动仍未提交/推送**，详见 **§10**。
 
 > **2026-11-25 网络可靠性与安全专项**：netopt 改为 Rust 内嵌源码 + stdin 内存加载，提权载荷不再接受解释器或脚本路径；代理增加 HTTP / HTTPS CONNECT / SOCKS5 协议探测、PAC 冲突确认与写后复检；DNS 部分成功、空 alias、崩溃标记和全局还原均已修复；netopt 增加计划指纹、免提权执行、失败即停 / 逆序回滚及 Windows / macOS 适配。完整设计与验收口径见 `docs/superpowers/specs/2026-11-24-network-reliability-design.md`，关键约束见 §4.22。
 > 2026-10-07 大修：快捷面板按钮全死的根因是 `bind()` 用 `getElementById("#…")`（永远 null），已改为 `querySelector`；DNS 网卡枚举从 PowerShell 换成 `GetAdaptersAddresses` FFI（3s → ~8ms）；全局热键语义改为「默认直连 ↔ 上一个方案」。细节见 §4.10–§4.12。
@@ -153,6 +155,8 @@ git tag v0.0.1 && git push origin v0.0.1
 | 图标 | `src/icons.ts`（内联 SVG，`svg(name,size)`） |
 | 弹层/提示/忙碌态 | `src/ui.ts` |
 | **平台判定与文案/键名差异（前端）** | 首帧脚本 `public/os-mark.js`（在 `<head>` 里给 `<html>` 打 `data-os`）＋ `src/platform.ts`（`IS_MACOS` / `AUTH_*` / `MOD_GLYPH` / `markPlatform()` 兜底）＋ `src/app.css` 末尾的 `[data-os="macos"]` 段 |
+| **Clash 离线规则速查** | `src-tauri/src/clash/rule_match.rs`（`RuleMatchPreview` / `UncertainRule`）＋ `src-tauri/src/cmd/clash.rs::clash_match_rule`；不发网络请求，前置不可展开规则如实列 `uncertain` |
+| **Clash 连接速率与历史/稳定分纯函数** | `src/clash-live.ts`（`ConnectionRateTracker`，零外部 import）与 `src/proxy-env.ts`（`computeHistoryStats` / `stableNodeScore`）；两者均可被 `node --experimental-strip-types` 直接单测 |
 
 ---
 
@@ -779,3 +783,68 @@ WinHTTP 代理、PAC 编辑器 / 自动代理模式配置、TUN/虚拟网卡、h
 - 验证：`cargo test --locked` **190 passed / 0 failed**（原 189 + 新增 `proxy_pac_set_rejects_arbitrary_url`）；`npm run check` 0 错误；`npm test` 12 passed；`npm run test:ui` 29 passed；`npm run tauri -- build --target aarch64-apple-darwin --bundles dmg` 成功（2m25s）→ `src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/SuNet_0.0.9_aarch64.dmg`（24.65 MiB，ad-hoc 签名），挂载确认包内 `Contents/MacOS/SuNet`（7.37 MB）与 `Contents/MacOS/mihomo`（62.3 MB）齐全。
 - 坑：`npm run tauri -- build -- --target ...` 会把 `--` 传给 cargo 报 `unexpected argument '--bundles'`；正确写法是 `npm run tauri -- build --target aarch64-apple-darwin --bundles dmg`。
 - 仍未做：macOS 上提权弹窗（osascript / helper）与 PAC 生效的真机交互实测（需人工点击）。
+
+---
+
+## 10. 2027-01-01 接力快照（Clash 策略组体验 / 并发测速 / 规则速查 / 连接页实时速率）
+
+> 本节记录 `373e2b4`（`v0.1.0`，2026-12-31）之后尚未提交到 Git 的全部改动、验证基线与待办，供新会话 / 其他 agent 直接接力。§9 保留 2026-12-30 ~ 12-31 的历史快照。
+
+### 10.1 仓库与产物状态
+
+- **分支与基线提交**：`main` @ `373e2b4`（`fix(ci): macOS Intel job 迁移到 macos-15-intel 专用池`）；`package.json` / `src-tauri/tauri.conf.json` / `Cargo.toml` 版本均为 `0.1.0`。
+- **未提交状态**：`19` 个已跟踪文件修改 + `4` 个未跟踪文件；**未执行 `git commit` / `git tag` / `git push`（未经用户明确要求不要提交或推送）**。
+  - 新增：`src-tauri/src/clash/rule_match.rs`、`src/clash-live.ts`、`tests/clash-live.test.mjs`；工作区另有未跟踪的 `src/workbench.css`（本轮未改动）。
+  - 修改后端：`src-tauri/src/clash/{controller,manager,mod,trace}.rs`、`src-tauri/src/cmd/clash.rs`、`src-tauri/src/{config,main}.rs`。
+  - 修改前端：`src/tabs/clash.ts`、`src/tabs/proxy.ts`、`src/main.ts`、`src/api.ts`、`src/proxy-env.ts`、`src/settings.ts`、`src/theme.ts`、`src/app.css`、`src/tokens.css`、`index.html`、`quick.html`。
+  - 修改测试：`tests/ui/smoke.test.mjs`。
+- **最新本地安装包**（`2027-01-01 10:38` 构建完成，WiX 与 `makensis` 零错误）：
+  - NSIS：`src-tauri/target/release/bundle/nsis/SuNet_0.1.0_x64-setup.exe`（`20,394,145` B / `19.45 MiB`）
+  - MSI：`src-tauri/target/release/bundle/msi/SuNet_0.1.0_x64_en-US.msi`（`28,504,064` B / `27.18 MiB`）
+  - 主程序：`src-tauri/target/release/SuNet.exe`（`8,054,784` B）。目录内尚有当日 09:58 的旧 `0.1.0` 产物，已被本次覆盖。
+  - 内置 sidecar：`src-tauri/binaries/mihomo-x86_64-pc-windows-msvc.exe`（`67,561,984` B，`v1.19.36`，见 §9.1）。
+
+### 10.2 本轮落地能力地图
+
+1. **策略组置顶、折叠与分组测速**
+   - 组头「☆ 置顶 / ★ 已置顶」与节点星标，复用既有命令 `clash_pin_group` / `clash_pin_node` 持久化到实例配置；置顶组排在前面。
+   - 点击组标题或折叠箭头收起/展开组内节点；顺手修掉原 CSS 只有箭头旋转、没有真正隐藏 `.cl-nodes` 的问题（新增 `.cl-group.collapsed .cl-nodes { display:none; }`）。
+   - 组测速与「全部测速」统一走新增 `clash_test_nodes`，按 `clash_get_probe_config.concurrency`（默认 16，`clamp(1,32)`）逐节点并发测延迟，不再按整组串行等待、不阻塞 UI。
+2. **测速实时推送与局部 DOM 更新**
+   - 后端测速结果经节流器以 `sunet://clash-delay-batch` 分批推给前端（约 `120ms` 一批 + 结束尾批）；`src/main.ts` 监听并按 `activeTab === "clash"` 调 `applyClashDelayBatch`，界面边测边刷新延迟、徽标与汇总，并弹出完成摘要（如「2/3 个节点可用」）。
+   - `src/tabs/clash.ts` 用一次性事件委托（`#cl-groups-wrap` / `#cl-region-wrap` / `#cl-providers-wrap`）＋ `filterGroupsDomInPlace` 原地更新节点：搜索、清空、折叠、置顶、隐藏超时、地区胶囊、排序、组测速全程不重建节点 DOM，输入框焦点、光标位置与已有节点元素引用保持不变。
+3. **延迟历史、抖动与「稳定优选」**
+   - `controller.rs` 解析 mihomo `/proxies` 的 `history` 数组为 `ProxyNodeView.history_ms`，**保留超时 `0` 值**（供丢包率与稳定分使用）；新增单测 `parses_history_ms_for_groups_and_virtual_all_group`。前端测速时也把新样本追加到本地历史。
+   - `src/proxy-env.ts` 的 `computeHistoryStats` / `stableNodeScore` 计算均值、标准差抖动（`±ms`）、样本数与超时丢包率；节点徽标与组头显示抖动（悬停查看均值/抖动/样本数/丢包率）；排序新增「稳定优选」，综合均值、抖动与超时惩罚，偶发抖动可容忍、高丢包受罚。
+4. **规则速查（离线）**
+   - `src-tauri/src/clash/rule_match.rs` + `clash_match_rule` 命令：按当前配置规则列表自上而下在本地模拟匹配，**不代发任何网络请求**；支持域名 / URL（解析端口）/ IP，可选进程名，毫秒级返回 `RuleMatchPreview`。
+   - 对命中位置之前无法离线精确展开的规则（GEOSITE / 未展开规则集 / 需 DNS 解析的 IP 规则），逐条列入 `uncertain`，UI 明确提示「内核实际结果可能受这些前置规则影响」，不做虚假保证；结果卡片附「四层实测对照」入口，点击带域名跳「四层诊断」自动实测。
+5. **连接页实时速率**
+   - 挂载期间每 `1.5s` 轮询 `clash_connections`，`src/clash-live.ts::ConnectionRateTracker` 按连接 id 差分相邻两次字节快照得到上下行速率（B/s → KB/s → MB/s），并按 host / process 聚合。
+   - `applyConnDomInPlace` 按连接 id 复用已有 `<tr>` 原地更新数值，不整表重建、不闪屏；关闭连接按钮事件委托只绑一次；切子标签或离开 Clash 页清轮询定时器。
+
+### 10.3 关键实现细节与不能回退的修复
+
+| 点 | 位置与机制 |
+|---|---|
+| 新增命令 | `clash_test_nodes`、`clash_match_rule` 在 `src-tauri/src/cmd/clash.rs` 标注 `#[tauri::command]`，并注册到 `src-tauri/src/main.rs::generate_handler![]`；前端只经 `src/api.ts` 调用（§3 第 12 条、§8） |
+| `sunet://clash-delay-batch` | 仅由 `clash_test_nodes` 的节流器发出；`src/main.ts` 监听后调用 `applyClashDelayBatch`，注意 `activeTab === "clash"` 门控 |
+| 超时样本追加 | `computeHistoryStats` 中「上次成功、当前超时」必须追加 `0`；判重用 `raw[raw.length - 1] !== 0`，**不能写 `!raw.includes(0)`**，否则历史里曾出现 0 就永远丢掉新超时 |
+| 纯函数拆分 | Node `node --experimental-strip-types` 不能解析 extensionless TS import，且 `tsconfig.json` 未开 `allowImportingTsExtensions` ⇒ 把 `computeHistoryStats` / `stableNodeScore` 放 `src/proxy-env.ts`，`ConnectionRateTracker` 放零外部 import 的 `src/clash-live.ts`，`tests/clash-live.test.mjs` 直接 import `.ts` |
+| UI 测试 mock 延迟 | `tests/ui/smoke.test.mjs` 中首屏 60ms 延迟与 `ipcTimeline` 记录必须放在 `invoke` 分发入口最前，不能放在具体命令分支之后（否则早期 `clash_*` mock 提前 return 导致 timeline 为 0）；DOM 引用断言用集合包含而非同下标（搜索会重排顺序但元素引用不变） |
+| 样式红线 | 新增 CSS 全部引用 `src/tokens.css` 变量，`git diff` 新增行零硬编码颜色；动态 HTML 继续 `ui.esc(...)`；CSP 与窗口权限（§3 第 9 条）未变 |
+
+### 10.4 最新已验证基线（2027-01-01）
+
+- `npx tsc --noEmit`：**0 错误**
+- `npm test`：**15 passed, 0 failed**（新增 `tests/clash-live.test.mjs` 覆盖历史统计、抖动/丢包、稳定分排序与速率差分）
+- `npm run test:ui`：**33 passed, 0 failed**（新增 3 项：首屏各接口并发且 `clash_overview` 只调 1 次；搜索/折叠/测速全程 DOM 元素引用不变；规则速查不确定性提示 + 跳四层诊断 + 连接页 1.5s 轮询复用 `<tr>`）
+- `cd src-tauri && cargo test`：**184 passed, 0 failed**（5 条既有 `dead_code` 警告，无新增）
+- `npm run build`：598ms 通过；`npm run tauri build`：**成功（release 4m29s，8 条既有 `dead_code` 警告：netopt.rs 2 + probe.rs 6）**
+- 截图目视核对：`%TEMP%\sunet-clash-groups.png`（置顶/折叠/抖动徽标/完成摘要）与 `%TEMP%\sunet-clash-rules.png`（规则速查命中与黄色不确定性提示）
+
+### 10.5 未验证项与下一步
+
+1. **真机内核联调（Windows）**：安装 `SuNet_0.1.0_x64-setup.exe`，在真实 mihomo 内核上核对 `clash_test_nodes` 并发/节流推送、延迟历史 `history_ms` 解析、规则速查 `uncertain` 提示与内核实际分流是否一致、连接页速率与内核 `/traffic` 是否吻合。当前所有新后端命令与事件仅经过单测与 UI 边界 mock，未做真机端到端实测。
+2. **提交前自检**：`cargo fmt --check` + `npm run test:py` 本轮未跑（如需提交或发版补跑）；同时核对 `src/workbench.css` 这一未跟踪文件的归属与用途。
+3. **Git 纪律**：未经用户明确要求，不要执行 `git commit`、`git tag` 或 `git push`。

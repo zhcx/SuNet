@@ -11,7 +11,9 @@ import * as ui from "./ui";
 import * as os from "./platform";
 import { ACCENT_PRESETS, applyAccent, currentAccent, type AccentPreset } from "./theme";
 
-export async function openSettingsModal(): Promise<void> {
+export async function openSettingsModal(
+  onClashModuleChanged?: (enabled: boolean) => void | Promise<void>,
+): Promise<void> {
   const { box, close } = ui.openModal("设置");
   const loading = document.createElement("div");
   loading.className = "muted";
@@ -69,7 +71,7 @@ export async function openSettingsModal(): Promise<void> {
       </div>
       <span>开机自启</span>
       <div class="actions">
-        <label class="switch"><input type="checkbox" id="set-autostart" /><span class="track"></span><span>通过${os.AUTOSTART_LABEL}在登录后静默启动（${os.AUTOSTART_HINT}）</span></label>
+        <label class="switch"><input type="checkbox" id="set-autostart" /><span class="track"></span><span>${os.AUTOSTART_HINT}</span></label>
       </div>
     </div>
 
@@ -91,7 +93,7 @@ export async function openSettingsModal(): Promise<void> {
     <div class="section-title">代理与 Clash 模块</div>
     <div class="actions" style="flex-direction:column;align-items:flex-start;gap:6px">
       <label class="switch"><input type="checkbox" id="set-probe" /><span class="track"></span><span>开启代理前做连通性自检（强烈建议保持开启，否则代理软件没启动会造成全局断网）</span></label>
-      <label class="switch"><input type="checkbox" id="set-clash-enabled" /><span class="track"></span><span>启用 Clash 模块（未启用时快捷窗口与托盘不显示任何 Clash 信息；停用保留所有配置）</span></label>
+      <label class="switch"><input type="checkbox" id="set-clash-enabled" /><span class="track"></span><span>启用 Clash 模块（关闭后侧栏、底栏、快捷窗口、托盘与命令面板均完全隐藏 Clash；停用保留全部配置）</span></label>
     </div>
 
     <div class="section-title">日志与快照</div>
@@ -580,9 +582,12 @@ export async function openSettingsModal(): Promise<void> {
       await api.clashSetModuleEnabled(enable);
       ui.toast(
         "info",
-        enable ? "Clash 模块已启用" : "Clash 模块已停用",
-        enable ? "快捷窗口与托盘已同步显示 Clash 控制卡片" : "已停止内置内核并从快捷窗口隐藏 Clash 信息",
+        enable ? "Clash 模块已启用" : "Clash 模块已关闭",
+        enable
+          ? "侧栏、底栏与快捷窗口已重新显示 Clash 模块"
+          : "已停止内置内核，并完全隐藏 Clash 模块（配置已保留）",
       );
+      await onClashModuleChanged?.(enable);
     } catch (e) {
       ui.toast("error", "切换 Clash 模块失败", errText(e));
       (ev.target as HTMLInputElement).checked = !enable;

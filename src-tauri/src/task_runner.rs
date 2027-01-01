@@ -290,6 +290,7 @@ fn clash_tun_start(data: &Value) -> TaskOutput {
         .arg(clash_dir)
         .arg("-f")
         .arg(cfg)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(target_os = "windows")]

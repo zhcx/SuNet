@@ -569,7 +569,8 @@ function sunetMatch(map, host) {{
 function FindProxyForURL(url, host) {{
   if (!host) return "DIRECT";
   host = host.toLowerCase();
-  if (isPlainHostName(host) || host === "localhost" || host === SUNET_PROXY_HOST.toLowerCase() ||
+  if (isPlainHostName(host) || host === "localhost" || host === "tauri.localhost" ||
+      shExpMatch(host, "*.localhost") || host === "127.0.0.1" || host === SUNET_PROXY_HOST.toLowerCase() ||
       shExpMatch(host, "*.local") || shExpMatch(host, "*.lan") || shExpMatch(host, "*.home.arpa")) {{
     return "DIRECT";
   }}

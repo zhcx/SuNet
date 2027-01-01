@@ -300,6 +300,7 @@ fn verify_config_with_core(bin: &Path, cfg_path: &Path) -> Result<()> {
         .arg(paths::clash_dir())
         .arg("-f")
         .arg(cfg_path)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(target_os = "windows")]
@@ -321,13 +322,23 @@ fn verify_config_with_core(bin: &Path, cfg_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 进程内缓存内置内核的 (path, sha256, version)，避免每次打开「订阅与内核」页重复算哈希与起进程
+/// 进程内缓存内置内核的 (path, size, mtime, sha256, version)，避免重复哈希 67MB sidecar 与起进程。
+/// 文件大小或修改时间一旦变化会自动重算。
+fn file_stamp(bin: &Path) -> (u64, Option<std::time::SystemTime>) {
+    match std::fs::metadata(bin) {
+        Ok(m) => (m.len(), m.modified().ok()),
+        Err(_) => (0, None),
+    }
+}
+
 fn cached_meta(bin: &Path) -> (String, String) {
-    static META: OnceLock<Mutex<Option<(PathBuf, String, String)>>> = OnceLock::new();
+    type Entry = (PathBuf, u64, Option<std::time::SystemTime>, String, String);
+    static META: OnceLock<Mutex<Option<Entry>>> = OnceLock::new();
+    let (len, mtime) = file_stamp(bin);
     let lock = META.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = lock.lock() {
-        if let Some((p, h, v)) = guard.as_ref() {
-            if p == bin {
+        if let Some((p, l, mt, h, v)) = guard.as_ref() {
+            if p == bin && *l == len && *mt == mtime && !h.is_empty() {
                 return (h.clone(), v.clone());
             }
         }
@@ -335,7 +346,7 @@ fn cached_meta(bin: &Path) -> (String, String) {
     let hash = crate::util::sha256_file_hex(bin).unwrap_or_default();
     let ver = query_version(bin).unwrap_or_else(|| "Mihomo（内置）".into());
     if let Ok(mut guard) = lock.lock() {
-        *guard = Some((bin.to_path_buf(), hash.clone(), ver.clone()));
+        *guard = Some((bin.to_path_buf(), len, mtime, hash.clone(), ver.clone()));
     }
     (hash, ver)
 }
@@ -412,16 +423,24 @@ pub fn start(cfg: &ClashConfig) -> Result<CoreStatusView> {
     let Some((bin, bundled)) = resolve_binary_with_source(cfg) else {
         return Err(AppError::coded(E8003).with_detail("未检测到内置或导入的 Mihomo 可执行文件"));
     };
-    let actual_sha = crate::util::sha256_file_hex(&bin)
-        .map_err(|e| AppError::coded(E8003).with_detail(format!("校验内核失败：{e}")))?;
-    // 用户自定义导入内核若记录了 SHA-256，必须严格比对；内置 sidecar 自动信任本次实际摘要
+    // 用户自定义导入内核若记录了 SHA-256，必须每次从磁盘严格重算比对；
+    // 内置 sidecar 按 (path, size, mtime) 缓存摘要，消除重复启动时哈希 67MB 的卡顿
     let effective_sha = if !bundled && !cfg.core.expected_sha256.trim().is_empty() {
+        let actual_sha = crate::util::sha256_file_hex(&bin)
+            .map_err(|e| AppError::coded(E8003).with_detail(format!("校验内核失败：{e}")))?;
         if !actual_sha.eq_ignore_ascii_case(cfg.core.expected_sha256.trim()) {
             return Err(AppError::coded(E8003).with_detail("内核 SHA-256 与记录不一致，已拒绝启动"));
         }
         cfg.core.expected_sha256.trim().to_string()
+    } else if bundled {
+        let (h, _) = cached_meta(&bin);
+        if h.is_empty() {
+            return Err(AppError::coded(E8003).with_detail("校验内置内核失败"));
+        }
+        h
     } else {
-        actual_sha
+        crate::util::sha256_file_hex(&bin)
+            .map_err(|e| AppError::coded(E8003).with_detail(format!("校验内核失败：{e}")))?
     };
 
     let sub_id = cfg
@@ -505,6 +524,7 @@ pub fn start(cfg: &ClashConfig) -> Result<CoreStatusView> {
             .arg(paths::clash_dir())
             .arg("-f")
             .arg(&runtime_cfg)
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         #[cfg(target_os = "windows")]
@@ -574,14 +594,24 @@ pub fn stop() {
             }
             log::info!(target: "clash", "已停止本机 Mihomo 内核");
         } else if rc.privileged_tun {
-            let _ = crate::elevation::run_elevated(
-                "clash_tun_stop",
-                serde_json::json!({
-                    "clash_dir": paths::clash_dir().to_string_lossy().to_string(),
-                }),
-                crate::elevation::TASK_TIMEOUT,
-            );
-            log::info!(target: "clash", "已停止提权 TUN Mihomo 内核并刷新 DNS 缓存");
+            stop_privileged_tun();
         }
+        return;
     }
+    // 兜底回收：应用重启/崩溃后 `proc_slot()` 为空，但上一会话的提权 TUN 进程 PID 仍留在 `tun.pid`。
+    // 不清理会导致旧进程一直占着 7897/9097 与 Meta 虚拟网卡。
+    if paths::clash_dir().join("tun.pid").is_file() {
+        stop_privileged_tun();
+    }
+}
+
+fn stop_privileged_tun() {
+    let _ = crate::elevation::run_elevated(
+        "clash_tun_stop",
+        serde_json::json!({
+            "clash_dir": paths::clash_dir().to_string_lossy().to_string(),
+        }),
+        crate::elevation::TASK_TIMEOUT,
+    );
+    log::info!(target: "clash", "已停止提权 TUN Mihomo 内核并刷新 DNS 缓存");
 }

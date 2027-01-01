@@ -150,6 +150,54 @@ pub async fn clash_test_group(
 }
 
 #[tauri::command]
+pub async fn clash_test_nodes(
+    app: AppHandle,
+    instance_id: Option<String>,
+    names: Vec<String>,
+    state: State<'_, SharedState>,
+) -> Result<Vec<DelayResult>> {
+    let s = state.inner().clone();
+    crate::cmd::blocking(move || {
+        let pending = std::sync::Mutex::new((
+            Vec::<DelayResult>::with_capacity(16),
+            std::time::Instant::now(),
+        ));
+        let results = manager::test_nodes(&s, instance_id.as_deref(), names, |r| {
+            let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
+            guard.0.extend_from_slice(r);
+            if guard.0.len() >= 6 || guard.1.elapsed() >= std::time::Duration::from_millis(45) {
+                let out = std::mem::take(&mut guard.0);
+                guard.1 = std::time::Instant::now();
+                drop(guard);
+                let _ = app.emit("sunet://clash-delay-batch", &out);
+            }
+        });
+        if let Ok(mut guard) = pending.lock() {
+            if !guard.0.is_empty() {
+                let out = std::mem::take(&mut guard.0);
+                let _ = app.emit("sunet://clash-delay-batch", &out);
+            }
+        }
+        results
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn clash_match_rule(
+    instance_id: Option<String>,
+    query: String,
+    process: Option<String>,
+    state: State<'_, SharedState>,
+) -> Result<crate::clash::rule_match::RuleMatchPreview> {
+    let s = state.inner().clone();
+    crate::cmd::blocking(move || {
+        crate::clash::rule_match::preview_rule_match(&s, instance_id.as_deref(), query, process)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn clash_select_best(
     app: AppHandle,
     instance_id: Option<String>,
@@ -1004,6 +1052,107 @@ pub async fn clash_gfwlist_export_yaml(state: State<'_, SharedState>) -> Result<
 #[tauri::command]
 pub async fn clash_pac_status() -> Result<PacServerStatus> {
     Ok(pac_server::status())
+}
+
+#[tauri::command]
+pub async fn clash_geo_assets_status() -> Result<Vec<crate::clash::updater::GeoAssetItem>> {
+    crate::cmd::blocking(|| Ok(crate::clash::updater::geo_assets_status())).await
+}
+
+#[tauri::command]
+pub async fn clash_geo_update(
+    target_id: Option<String>,
+    state: State<'_, SharedState>,
+) -> Result<crate::clash::updater::GeoUpdateReport> {
+    let s = state.inner().clone();
+    crate::cmd::blocking(move || {
+        let online = s
+            .clash
+            .lock()
+            .map(|rt| rt.health.status == "online")
+            .unwrap_or(false);
+        let report = crate::clash::updater::update_geo_assets(
+            target_id.as_deref().filter(|x| !x.trim().is_empty()),
+            online,
+            || {
+                let inst = manager::resolve_instance(&s, None)?;
+                let client = manager::client_for(&inst)?;
+                client.upgrade_geo()
+            },
+        );
+        Ok(report)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn clash_core_check_update(
+    state: State<'_, SharedState>,
+) -> Result<crate::clash::updater::CoreUpdateCheck> {
+    let s = state.inner().clone();
+    crate::cmd::blocking(move || {
+        let cfg = s.cfg_clone()?;
+        crate::clash::updater::check_core_update(&cfg.clash)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn clash_core_online_update(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+) -> Result<crate::clash::updater::CoreUpdateResult> {
+    let s = state.inner().clone();
+    let res = crate::cmd::blocking(move || {
+        s.assert_writable()?;
+        let cfg = s.cfg_clone()?;
+        let was_running = supervisor::status(&cfg.clash).running;
+        let check = crate::clash::updater::check_core_update(&cfg.clash)?;
+        if !check.has_update {
+            return Ok(crate::clash::updater::CoreUpdateResult {
+                ok: true,
+                version: check.current_version,
+                sha256: cfg.clash.core.expected_sha256,
+                restarted: false,
+                message: check.message,
+            });
+        }
+        let (bin_path, sha, ver) = crate::clash::updater::download_and_install_core(&check)?;
+        s.with_cfg_mut(|c| {
+            c.clash.core.binary_path = bin_path;
+            c.clash.core.expected_sha256 = sha.clone();
+            c.clash.core.version = ver.clone();
+            Ok(())
+        })?;
+        s.save_cfg()?;
+        let mut restarted = false;
+        if was_running {
+            let next_cfg = s.cfg_clone()?;
+            if let Ok(view) = supervisor::start(&next_cfg.clash) {
+                register_local_instance(&s, &view);
+                restarted = true;
+            }
+        }
+        let message = if restarted {
+            format!("已更新内核至 {ver} 并自动重启")
+        } else {
+            format!("已更新内核至 {ver}（SHA-256 已校验）")
+        };
+        Ok(crate::clash::updater::CoreUpdateResult {
+            ok: true,
+            version: ver,
+            sha256: sha,
+            restarted,
+            message,
+        })
+    })
+    .await?;
+    if res.restarted {
+        emit_clash_health(&app, state.inner(), "online", None);
+    }
+    crate::cmd::emit_refresh(&app);
+    crate::cmd::after_change(&app);
+    Ok(res)
 }
 
 /// 按窗口 label 幂等订阅/取消 `/traffic` 实时速率流：

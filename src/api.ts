@@ -514,6 +514,7 @@ export interface ProxyNodeView {
   timed_out: boolean;
   pinned: boolean;
   udp: boolean;
+  history_ms?: number[];
 }
 
 export interface ProxyGroupView {
@@ -624,6 +625,30 @@ export interface ClashRuleItem {
   type: string;
   payload: string;
   proxy: string;
+}
+
+export interface RuleMatchUncertain {
+  index: number;
+  type: string;
+  payload: string;
+  proxy: string;
+  reason: string;
+}
+
+export interface RuleMatchPreview {
+  query: string;
+  normalized_host: string;
+  is_ip: boolean;
+  port?: number | null;
+  process: string;
+  matched: boolean;
+  matched_index?: number | null;
+  type: string;
+  payload: string;
+  target: string;
+  uncertain: RuleMatchUncertain[];
+  rule_total: number;
+  elapsed_us: number;
 }
 
 export interface ClashConnectionItem {
@@ -870,6 +895,43 @@ export interface PacServerStatus {
   whitelist_domain_count: number;
 }
 
+export interface GeoAssetItem {
+  id: string;
+  file_name: string;
+  label: string;
+  exists: boolean;
+  size_bytes: number;
+  updated_at?: string | null;
+}
+
+export interface CoreUpdateCheck {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  asset_name: string;
+  download_url: string;
+  asset_size: number;
+  expected_sha256?: string | null;
+  message: string;
+}
+
+export interface GeoUpdateReport {
+  ok: boolean;
+  method: string;
+  updated: string[];
+  failed: string[];
+  message: string;
+  assets: GeoAssetItem[];
+}
+
+export interface CoreUpdateResult {
+  ok: boolean;
+  version: string;
+  sha256: string;
+  restarted: boolean;
+  message: string;
+}
+
 export function formatBytes(bytes: number): string {
   if (!bytes || bytes < 1024) return `${Math.max(0, Math.round(bytes || 0))} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -1013,6 +1075,14 @@ export const api = {
     call<DelayResult>("clash_test_delay", { instanceId: instanceId ?? null, name }),
   clashTestGroup: (group: string, instanceId?: string | null) =>
     call<DelayResult[]>("clash_test_group", { instanceId: instanceId ?? null, group }),
+  clashTestNodes: (names: string[], instanceId?: string | null) =>
+    call<DelayResult[]>("clash_test_nodes", { instanceId: instanceId ?? null, names }),
+  clashMatchRule: (query: string, process?: string, instanceId?: string | null) =>
+    call<RuleMatchPreview>("clash_match_rule", {
+      instanceId: instanceId ?? null,
+      query,
+      process: process ?? null,
+    }),
   clashSelectBest: (group: string, instanceId?: string | null) =>
     call<BestNodeResult>("clash_select_best", { instanceId: instanceId ?? null, group }),
   clashCloseConnections: (instanceId?: string | null) =>
@@ -1052,6 +1122,11 @@ export const api = {
     call<CoreStatusView>("clash_core_save_config", { core }),
   clashCoreStart: () => call<CoreStatusView>("clash_core_start"),
   clashCoreStop: () => call<CoreStatusView>("clash_core_stop"),
+  clashGeoAssetsStatus: () => call<GeoAssetItem[]>("clash_geo_assets_status"),
+  clashGeoUpdate: (targetId?: string | null) =>
+    call<GeoUpdateReport>("clash_geo_update", { targetId: targetId ?? null }),
+  clashCoreCheckUpdate: () => call<CoreUpdateCheck>("clash_core_check_update"),
+  clashCoreOnlineUpdate: () => call<CoreUpdateResult>("clash_core_online_update"),
   clashSceneList: () => call<[ClashSceneRule[], boolean]>("clash_scene_list"),
   clashSceneSave: (rule: ClashSceneRule) => call<ClashSceneRule[]>("clash_scene_save", { rule }),
   clashSceneDelete: (id: string) => call<ClashSceneRule[]>("clash_scene_delete", { id }),

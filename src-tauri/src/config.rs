@@ -412,7 +412,7 @@ impl Default for ClashProbeConfig {
     fn default() -> Self {
         Self {
             test_url: "http://www.gstatic.com/generate_204".into(),
-            concurrency: 6,
+            concurrency: 16,
             timeout_ms: 3000,
             watch_interval_sec: 20,
             fail_threshold: 3,

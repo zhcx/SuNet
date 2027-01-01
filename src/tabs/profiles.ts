@@ -37,18 +37,15 @@ export async function renderProfiles(root: HTMLElement, ctx: TabCtx): Promise<vo
   // pi-lens-ignore: no-inner-html-js -- 动态内容均经 esc/ui.esc 转义后拼接（项目统一模板写法）
   root.innerHTML = `
     <div class="card">
-      <div class="row-between">
-        <div>
+      <div class="row-between" style="align-items:flex-start;gap:12px">
+        <div style="min-width:0;flex:1">
           <h2>${svg("shield", 17)}三层总览</h2>
           <p class="hint">
             当前生效：<b>${active ? ui.esc(active.name) : "未修改系统设置"}</b>　·　
             托盘图标<b>左键</b>可随时唤出快捷面板（${ui.esc(s.settings.shortcuts.clear_proxy.binding)} 切换直连 / 上一方案）
           </p>
         </div>
-        <div class="actions">
-          <button id="pf-refresh">${svg("refresh", 14)}刷新</button>
-          <button id="pf-panel">${svg("zap", 14)}快捷面板</button>
-        </div>
+        <button id="pf-refresh" class="ghost sm" style="flex-shrink:0;margin-top:1px" title="刷新当前三层网络状态">${svg("refresh", 14)}刷新</button>
       </div>
 
       <div class="layer-grid">
@@ -226,13 +223,6 @@ export async function renderProfiles(root: HTMLElement, ctx: TabCtx): Promise<vo
   (root.querySelector("#pf-refresh") as HTMLButtonElement).addEventListener("click", (e) =>
     void ui.withBusy(e.currentTarget as HTMLButtonElement, () => ctx.refresh(true)),
   );
-  (root.querySelector("#pf-panel") as HTMLButtonElement).addEventListener("click", async () => {
-    try {
-      await api.quickShow();
-    } catch (e) {
-      ui.toast("error", "无法唤出快捷面板", errText(e));
-    }
-  });
   (root.querySelector("#pf-hosts-go") as HTMLButtonElement).addEventListener("click", () =>
     ctx.navigate("hosts"),
   );
