@@ -1,14 +1,13 @@
 // 任务栏快捷小窗（托盘左键弹出，label = quick）
 //
-// 设计目标：**不打开主窗口就能完成日常操作**，所以它是一套独立的"瓦片"界面，
-// 不是主界面的压缩版：
-//   · 顶部只留一行状态（方案 / 权限 / 脏标记），不摆标签页
-//   · 主体是 4 块可点瓦片：代理（大号开关）、hosts、DNS、清除代理
-//   · 方案切换做成一行 chip，点一下即切
-//   · 一切需要提权或破坏性的动作走**内联确认条**，不用居中弹层（小窗放不下）
-//
-// 交互原则：能在面板里一步做完的，绝不把用户丢回主窗口；
-// 但需要"看到细节"的操作（编辑条目、选服务商、看快照）一律跳主窗口对应标签页。
+// 设计原则（参考 Surge / Stash / Clash Verge Rev / macOS Control Center）：
+//   · 顶部单行整合品牌 + 当前生效状态胶囊，不浪费独立一行
+//   · 主操作卡片（系统代理）为唯一强调焦点的 hero 卡片，开关清晰、地址留白明确
+//   · Clash 控制卡片保持中性克制表面：单行标题、出站模式 + 实时双线速率曲线、
+//     视觉上明确区分的接管方式条、可展开带延迟/搜索/置顶/测速的节点抽屉
+//   · hosts / DNS 收敛为紧凑等高双列指标卡，仅在需要操作时高亮动作
+//   · 日常方案切换置前，低频危险操作（清除代理）收敛为底端轻量操作行（保留内联确认与撤销）
+//   · 正常状态下无需滚动即可一屏尽览所有日常控件
 
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -24,6 +23,8 @@ import {
   type ClashRoutingMode,
   type ClashTraffic,
   type ProfileBrief,
+  type ProxyGroupView,
+  type ProxyNodeView,
 } from "./api";
 import { initAccent, initTheme, onThemeChange, cycleTheme, currentMode } from "./theme";
 import { icon, type IconName } from "./icons";
@@ -34,10 +35,24 @@ import * as os from "./platform";
 const ic = (name: IconName, size = 16) => `<span class="i">${icon[name](size)}</span>`;
 const esc = ui.esc;
 
+const SPARK_MAX_SAMPLES = 24;
+const SPARK_W = 52;
+const SPARK_H = 22;
+
 let state: AppStateView | null = null;
 let clashOverview: ClashOverview | null = null;
 let clashTraffic: ClashTraffic = { up: 0, down: 0 };
+const trafficHistory: { up: number[]; down: number[] } = { up: [], down: [] };
 let busy = false;
+let refreshing = false;
+
+/** 节点抽屉 UI 状态（内存保持，不被后台刷新/流量更新打断） */
+let nodeDrawerOpen = false;
+let nodeSearchQuery = "";
+let selectedGroupName = "";
+let sortNodesByDelay = false;
+let testingGroup = false;
+
 /** 本会话内已手动忽略的快捷面板提示 key（条件变化时 key 改变，新告警仍会出现） */
 const DISMISSED_NOTES_KEY = "sunet:quick:dismissed-notes";
 const dismissedNotes = loadDismissedNotes();
@@ -65,8 +80,68 @@ function dismissNote(key: string): void {
   dismissedNotes.add(key);
   saveDismissedNotes();
 }
+
 /** 面板本次显示的时刻：blur 收起要忽略弹出瞬间的加载/激活抖动 */
 let shownAt = Date.now();
+
+function pushTrafficSample(t: ClashTraffic): void {
+  clashTraffic = { up: Math.max(0, t.up || 0), down: Math.max(0, t.down || 0) };
+  trafficHistory.up.push(clashTraffic.up);
+  trafficHistory.down.push(clashTraffic.down);
+  if (trafficHistory.up.length > SPARK_MAX_SAMPLES) trafficHistory.up.shift();
+  if (trafficHistory.down.length > SPARK_MAX_SAMPLES) trafficHistory.down.shift();
+}
+
+function buildSparkPaths(): { downLine: string; downArea: string; upLine: string; idle: boolean } {
+  const n = Math.max(trafficHistory.down.length, trafficHistory.up.length);
+  const peak = Math.max(1024, ...trafficHistory.down, ...trafficHistory.up);
+  const idle = Math.max(0, ...trafficHistory.down, ...trafficHistory.up) < 1;
+  const padY = 2.5;
+  const usableH = SPARK_H - padY * 2;
+  const toPts = (arr: number[]): [number, number][] => {
+    if (arr.length === 0) return [[0, SPARK_H - padY], [SPARK_W, SPARK_H - padY]];
+    if (arr.length === 1) {
+      const y = Number((SPARK_H - padY - (arr[0] / peak) * usableH).toFixed(1));
+      return [[0, y], [SPARK_W, y]];
+    }
+    const denom = Math.max(1, arr.length - 1);
+    return arr.map((v, i) => {
+      const x = (i / denom) * SPARK_W;
+      const y = SPARK_H - padY - Math.min(1, v / peak) * usableH;
+      return [Number(x.toFixed(1)), Number(y.toFixed(1))];
+    });
+  };
+  const downPts = toPts(trafficHistory.down);
+  const upPts = toPts(trafficHistory.up);
+  const fmt = (pts: [number, number][]) => pts.map(([x, y]) => `${x},${y}`).join(" ");
+  const downLine = fmt(downPts);
+  const upLine = fmt(upPts);
+  const firstX = downPts[0][0];
+  const lastX = downPts[downPts.length - 1][0];
+  const downArea = `${firstX},${SPARK_H} ${downLine} ${lastX},${SPARK_H}`;
+  // Suppress unused variable lint if n changes later
+  void n;
+  return { downLine, downArea, upLine, idle };
+}
+
+function sparkSvgInner(): string {
+  const { downLine, downArea, upLine, idle } = buildSparkPaths();
+  return `<polygon class="spark-area${idle ? " is-idle" : ""}" points="${downArea}"/>` +
+    `<polyline class="spark-up${idle ? " is-idle" : ""}" points="${upLine}"/>` +
+    `<polyline class="spark-down${idle ? " is-idle" : ""}" points="${downLine}"/>`;
+}
+
+function updateTrafficDom(): void {
+  const upEl = document.getElementById("q-cl-up");
+  const downEl = document.getElementById("q-cl-down");
+  const sparkEl = document.getElementById("q-cl-spark");
+  if (upEl) upEl.textContent = formatBytesRate(clashTraffic.up);
+  if (downEl) downEl.textContent = formatBytesRate(clashTraffic.down);
+  if (sparkEl) {
+    // pi-lens-ignore: no-inner-html-js -- 纯数值 SVG 几何路径，无任何外部字符串
+    sparkEl.innerHTML = sparkSvgInner();
+  }
+}
 
 export async function bootQuick(): Promise<void> {
   os.markPlatform();
@@ -77,17 +152,11 @@ export async function bootQuick(): Promise<void> {
 
   await listen<{ level: string; title: string; body: string }>("sunet://notify", (ev) => {
     const p = ev.payload;
-    if (p.level === "info") return; // 面板里只留需要用户知道的（§5.4.4 通知策略）
+    if (p.level === "info") return;
     ui.toast((p.level as "warn" | "error") ?? "warn", p.title, p.body);
   });
   await listen("sunet://report", () => void refresh());
-  // 面板被反复唤出（失焦只隐藏），每次弹出都重新拉状态，
-  // 否则设置改动、方案删除、主窗口里的操作都可能在面板上留下陈旧显示。
   await listen("sunet://refresh", () => void refresh());
-  // 每次弹出都重置失焦宽限计时：后端 show 时会发 quick-shown；
-  // 这里再以 WebView 的可见性变化兜底（事件可能在页面就绪前发出而丢失）。
-  // 同时顺手重拉一次状态：面板是常驻窗口，停在隐藏状态时不会自己更新，
-  // 只有靠这两条事件把「切换过 DNS / 方案」的结果带到界面上。
   await listen("sunet://quick-shown", () => {
     shownAt = Date.now();
     void refresh();
@@ -96,14 +165,11 @@ export async function bootQuick(): Promise<void> {
     }
   });
   await listen<ClashTraffic>("sunet://clash-traffic", (ev) => {
-    clashTraffic = ev.payload;
-    const rateEl = document.getElementById("q-cl-rate");
-    if (rateEl) {
-      rateEl.textContent = `↑${formatBytesRate(ev.payload.up)} ↓${formatBytesRate(ev.payload.down)}`;
-    }
+    pushTrafficSample(ev.payload);
+    updateTrafficDom();
   });
   await listen("sunet://clash-health", () => {
-    if (!document.querySelector(".inline-confirm")) void refresh();
+    if (!shouldSkipBackgroundRender()) void refresh();
   });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
@@ -116,14 +182,7 @@ export async function bootQuick(): Promise<void> {
     }
   });
 
-  // 点到面板以外就收起（浮窗的标准交互）：
-  // 顶层窗口的失焦事件在 WebView2 里会丢（tao 的激活/键盘焦点状态机被
-  // WebView2 抢焦点打乱），浏览器标准的 window blur 是可靠信号。
-  // 刚弹出的 ~1 秒里有加载/激活抖动引起的 blur，按时间阈值忽略。
   window.addEventListener("blur", () => {
-    // 操作进行中不收：授权框（macOS 的管理员密码框 / Windows 的 UAC）必然抢焦点，
-    // 而这正是用户要"看着结果"的时候。后端那条 Focused(false) 有 quick_pinned 闸，
-    // 这里是前端这条独立信号的同义闸（busy 与 pinned 在同一处置位/复位）。
     if (busy) return;
     if (Date.now() - shownAt < 1000) return;
     void api.quickHide();
@@ -131,11 +190,17 @@ export async function bootQuick(): Promise<void> {
 
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
-    // 先关闭顶部临时提示 / 内联确认条或 toast，再按一次 Esc 才收起整个快捷面板
+    // 层级退出：先关闭内联确认条 -> 节点抽屉 -> toast -> 最后才收起整个快捷面板
     const activeConfirm = document.querySelector(".inline-confirm");
     if (activeConfirm) {
       activeConfirm.remove();
       fitHeight();
+      return;
+    }
+    if (nodeDrawerOpen) {
+      nodeDrawerOpen = false;
+      nodeSearchQuery = "";
+      render();
       return;
     }
     const activeToast = document.querySelector(".toast");
@@ -146,34 +211,44 @@ export async function bootQuick(): Promise<void> {
     void api.quickHide();
   });
 
-  // 新开的面板不该继承上一次操作遗留的"钉住"状态；同时这也是面板就绪的信号
   await api.quickSetPinned(false).catch(() => undefined);
   await refresh();
 
-  // 网卡 DNS 状态的首次采集要走 PowerShell（约 1 秒，主进程后台线程在做），
-  // 面板可能先于它渲染完，所以补一次延迟刷新，避免 DNS 瓦片长期显示默认值
+  // 网卡 DNS 首次采集走后台 PowerShell（约 1 秒），补一次延迟刷新
   window.setTimeout(() => {
-    // 巡检确认条与首次 DNS 后台采集可能重叠；重绘会清掉用户尚未确认的计划。
-    if (!document.querySelector(".inline-confirm")) void refresh();
+    if (!shouldSkipBackgroundRender()) void refresh();
   }, 1600);
+}
+
+function shouldSkipBackgroundRender(): boolean {
+  return !!document.querySelector(".inline-confirm") || nodeDrawerOpen;
 }
 
 let clashRefreshSeq = 0;
 
-async function refresh(): Promise<void> {
+async function refresh(force = false): Promise<void> {
+  if (refreshing && !force) return;
+  refreshing = true;
   try {
     state = await api.getAppState();
   } catch (e) {
     renderFatal(errText(e));
+    refreshing = false;
     return;
   }
+  refreshing = false;
   ui.setElevated(state.prand.is_elevated);
   if (!state.clash_enabled) {
     clashOverview = null;
+    nodeDrawerOpen = false;
+    nodeSearchQuery = "";
+    selectedGroupName = "";
+    trafficHistory.up.length = 0;
+    trafficHistory.down.length = 0;
     void api.clashStreamTraffic(false).catch(() => undefined);
   }
-  // 零等待秒开：拿到本地状态立刻首帧渲染，绝不被远端 NAS 探测卡住弹出速度
-  if (!document.querySelector(".inline-confirm")) render();
+  // 零等待秒开：拿到本地状态立刻首帧渲染
+  if (!shouldSkipBackgroundRender() || force) render();
 
   if (state.clash_enabled) {
     const seq = ++clashRefreshSeq;
@@ -182,13 +257,15 @@ async function refresh(): Promise<void> {
       .then((ov) => {
         if (seq !== clashRefreshSeq) return;
         clashOverview = ov;
-        clashTraffic = { up: ov.up_bytes_per_sec, down: ov.down_bytes_per_sec };
-        if (!document.querySelector(".inline-confirm")) render();
+        pushTrafficSample({ up: ov.up_bytes_per_sec, down: ov.down_bytes_per_sec });
+        if (!shouldSkipBackgroundRender() || force) render();
+        else updateTrafficDom();
       })
       .catch(() => {
         if (seq !== clashRefreshSeq) return;
         clashOverview = null;
-        if (!document.querySelector(".inline-confirm")) render();
+        nodeDrawerOpen = false;
+        if (!shouldSkipBackgroundRender() || force) render();
       });
   }
 }
@@ -199,7 +276,7 @@ function renderFatal(msg: string): void {
   app.innerHTML = `
     <div class="flyout">
       <div class="flyout-head" data-tauri-drag-region="deep">
-        <span class="flyout-title">${ic("zap", 15)}速网</span>
+        <span class="flyout-title">${ic("zap", 14)}速网</span>
         <span class="spacer"></span>
         <button class="icon-btn sm" id="q-close" title="收起">${ic("close", 14)}</button>
       </div>
@@ -212,12 +289,12 @@ function renderFatal(msg: string): void {
       </div>
     </div>`;
   document.getElementById("q-close")?.addEventListener("click", () => void api.quickHide());
-  document.getElementById("q-fatal-retry")?.addEventListener("click", () => void refresh());
+  document.getElementById("q-fatal-retry")?.addEventListener("click", () => void refresh(true));
   document.getElementById("q-fatal-dismiss")?.addEventListener("click", () => void api.quickHide());
 }
 
 // ---------------------------------------------------------------------------
-// 渲染
+// 视图模型
 // ---------------------------------------------------------------------------
 
 interface View {
@@ -253,82 +330,136 @@ function effectiveHeadline(v: View): string {
   return v.proxyOn || v.hostsOn || v.dnsManual ? "自定义设置" : "默认 · 直连";
 }
 
+function delayTone(n: ProxyNodeView | undefined): { cls: string; label: string } {
+  if (!n) return { cls: "none", label: "—" };
+  if (n.timed_out) return { cls: "dead", label: "超时" };
+  if (typeof n.delay_ms === "number" && n.delay_ms > 0) {
+    const cls = n.delay_ms < 120 ? "good" : n.delay_ms < 300 ? "mid" : "slow";
+    return { cls, label: `${n.delay_ms} ms` };
+  }
+  return { cls: "none", label: "—" };
+}
+
+function getSelectableGroups(ov: ClashOverview | null): ProxyGroupView[] {
+  if (!ov) return [];
+  const selectors = ov.groups.filter((g) => g.type === "Selector");
+  return selectors.length ? selectors : ov.groups;
+}
+
+function resolvePrimaryGroup(ov: ClashOverview | null): ProxyGroupView | undefined {
+  if (!ov || !ov.groups.length) return undefined;
+  if (selectedGroupName) {
+    const picked = ov.groups.find((g) => g.name === selectedGroupName);
+    if (picked) return picked;
+  }
+  return (
+    ov.groups.find((g) => g.pinned && g.type === "Selector") ??
+    ov.groups.find((g) => g.type === "Selector") ??
+    ov.groups[0]
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 渲染
+// ---------------------------------------------------------------------------
+
 function render(): void {
   if (!state) return;
   const v = view();
   const s = state;
+  const headline = effectiveHeadline(v);
+  const anyActive = v.proxyOn || v.hostsOn || v.dnsManual;
+
+  const metaBadges: string[] = [];
+  if (s.prand.is_elevated) metaBadges.push(`<span class="badge ok plain">已提权</span>`);
+  if (s.runtime.dirty) metaBadges.push(`<span class="badge warn plain">已改系统配置</span>`);
+  if (s.runtime.lock_contended) metaBadges.push(`<span class="badge warn plain">另一进程写入中</span>`);
+  if (v.ro) metaBadges.push(`<span class="badge err plain">只读</span>`);
 
   // pi-lens-ignore: no-inner-html-js -- 动态内容均经 esc/ui.esc 转义后拼接（项目统一模板写法）
   document.getElementById("app")!.innerHTML = `
   <div class="flyout">
-    <div class="flyout-head" data-tauri-drag-region="deep">
+    <header class="flyout-head" data-tauri-drag-region="deep">
       <span class="flyout-title">
-        <span class="dot ${v.proxyOn || v.hostsOn || v.dnsManual ? "on" : ""}"></span>速网
+        <span class="dot ${anyActive ? "on" : ""}"></span>速网
       </span>
+      <span class="head-sep" aria-hidden="true"></span>
+      <div class="flyout-status" title="${esc(headline)}">
+        <span class="q-status-pill ${v.proxyOn ? "is-on" : ""}">${esc(headline)}</span>
+      </div>
       <span class="spacer"></span>
-      <button class="icon-btn sm" id="q-theme" title="主题：${themeLabel()}">${themeIcon()}</button>
-      <button class="icon-btn sm" id="q-main" title="打开主窗口">${ic("external", 14)}</button>
-      <button class="icon-btn sm" id="q-close" title="收起（Esc）">${ic("close", 14)}</button>
-    </div>
+      <div class="head-actions">
+        <button type="button" class="icon-btn sm" id="q-theme" title="主题：${themeLabel()}" aria-label="切换主题">${themeIcon()}</button>
+        <button type="button" class="icon-btn sm" id="q-refresh" title="刷新状态" aria-label="刷新状态">${ic("refresh", 13)}</button>
+        <button type="button" class="icon-btn sm" id="q-close" title="收起（Esc）" aria-label="收起">${ic("close", 14)}</button>
+      </div>
+    </header>
 
-    <div class="flyout-status">
-      <span class="badge plain">${esc(effectiveHeadline(v))}</span>
-      ${s.prand.is_elevated ? `<span class="badge ok plain">已提权</span>` : ""}
-      ${s.runtime.dirty ? `<span class="badge warn plain">已改系统配置</span>` : ""}
-      ${s.runtime.lock_contended ? `<span class="badge warn plain">另一进程写入中</span>` : ""}
-      ${v.ro ? `<span class="badge err plain">只读</span>` : ""}
-    </div>
+    ${metaBadges.length ? `<div class="flyout-meta">${metaBadges.join("")}</div>` : ""}
 
     <div class="flyout-body">
       ${notes()}
-      ${tileClash()}
-      ${tileProxy(v)}
-      <div class="tiles">${tileHosts(v)}${tileDns(v)}</div>
-      ${tileClear(v)}
       ${undoStrip()}
-      <div class="flyout-section">${ic("profile", 13)}快速切换方案<span class="spacer"></span>${
-        v.ro ? "" : `<button class="link sm" id="q-new">新建</button>`
-      }</div>
-      <div class="chip-row">${chips(v)}</div>
+      ${tileProxy(v)}
+      ${tileClash()}
+      <div class="tiles">${tileHosts(v)}${tileDns(v)}</div>
+      <div class="q-profiles">
+        <div class="flyout-section">
+          ${ic("profile", 12)}<span>快速切换方案</span>
+          <span class="spacer"></span>
+          ${v.ro ? "" : `<button type="button" class="link sm" id="q-new">+ 新建</button>`}
+        </div>
+        <div class="chip-row">${chips(v)}</div>
+      </div>
+      ${tileClear(v)}
     </div>
 
-    <div class="flyout-foot">
-      <button class="sm" id="q-settings">${ic("gear", 14)}设置</button>
+    <footer class="flyout-foot">
+      <button type="button" class="sm ghost q-foot-btn" id="q-settings">${ic("gear", 13)}设置</button>
       <span class="spacer"></span>
-      <button class="sm primary" id="q-open">主窗口</button>
-    </div>
+      <button type="button" class="sm q-foot-main" id="q-open">打开主窗口${ic("external", 12)}</button>
+    </footer>
   </div>`;
 
   bind();
+  if (nodeDrawerOpen) {
+    const searchEl = document.getElementById("q-cl-node-search") as HTMLInputElement | null;
+    if (searchEl) {
+      searchEl.focus();
+      const len = searchEl.value.length;
+      searchEl.setSelectionRange(len, len);
+    }
+  }
   fitHeight();
 }
 
-/** 上一次已生效的面板高度：用来避免高度没变时反复发窗口 resize IPC */
+/** 上一次已生效的面板高度：避免高度没变时反复发窗口 resize IPC */
 let lastFitHeight = 0;
 
 /** 飞行面板贴内容：量出自然高度交给主进程调整窗口（底边不动） */
 function fitHeight(): void {
   const head = document.querySelector(".flyout-head") as HTMLElement | null;
-  const status = document.querySelector(".flyout-status") as HTMLElement | null;
+  const meta = document.querySelector(".flyout-meta") as HTMLElement | null;
   const foot = document.querySelector(".flyout-foot") as HTMLElement | null;
   const body = document.querySelector(".flyout-body") as HTMLElement | null;
-  if (!head || !status || !foot || !body) return;
+  if (!head || !foot || !body) return;
 
-  // 不能用 body.scrollHeight：body 是 flex:1，内容不足时它会被拉到容器高度
   const kids = Array.from(body.children) as HTMLElement[];
   const cs = getComputedStyle(body);
   const gap = parseFloat(cs.rowGap || "0") || 0;
   const content =
-    kids.reduce((sum, el) => sum + el.offsetHeight, 0) +
+    kids.reduce((sum, el) => sum + el.getBoundingClientRect().height, 0) +
     gap * Math.max(0, kids.length - 1) +
     (parseFloat(cs.paddingTop) || 0) +
     (parseFloat(cs.paddingBottom) || 0);
 
   const natural = Math.ceil(
-    head.offsetHeight + status.offsetHeight + foot.offsetHeight + content + 2,
+    head.getBoundingClientRect().height +
+      (meta ? meta.getBoundingClientRect().height : 0) +
+      foot.getBoundingClientRect().height +
+      content +
+      2,
   );
-  // 高度没变就不再发 IPC（每次操作结束都会走到这里）；只有真正生效才记下来，
-  // 失败时保留旧值以便下次重试。
   if (natural === lastFitHeight) return;
   void api
     .quickFit(natural)
@@ -345,7 +476,7 @@ function themeLabel(): string {
 
 function themeIcon(): string {
   const m = currentMode();
-  return m === "light" ? ic("sun", 14) : m === "dark" ? ic("moon", 14) : ic("auto", 14);
+  return m === "light" ? ic("sun", 13) : m === "dark" ? ic("moon", 13) : ic("auto", 13);
 }
 
 function noteCloseBtn(key: string, label = "忽略此提示"): string {
@@ -378,8 +509,6 @@ function notes(): string {
   if (s.proxy.pac_present) {
     const pacUrl = s.proxy.autoconfig_url ?? "";
     const isOurs = isSunetPacUrl(pacUrl) || !!s.clash_proxy_link?.is_pac;
-    // SuNet 自身的 Clash GFWList PAC 已在 Clash / 系统代理瓦片上清晰展示，不再弹冗余提示；
-    // 只有外部/第三方 PAC 才在这里提醒（且仍可一键忽略）
     if (!isOurs) {
       const key = `pac:${pacUrl}`;
       if (!dismissedNotes.has(key)) {
@@ -394,30 +523,12 @@ function notes(): string {
   return out.join("");
 }
 
-/**
- * 代理瓦片要显示的落点清单：逐协议各一行。
- *
- * macOS 的 HTTP / HTTPS / SOCKS 是**三个互相独立的开关**，可以同时开着且各指一个
- * 地址（`scutil --proxy` 里三个 `*Enable` 都是 1）。以前这里只显示 `server`（HTTP →
- * HTTPS → SOCKS 里第一个开着的），另两个开着的协议在面板上完全看不见 —— 用户以为
- * 只走了一个代理，其实系统里还挂着两个。
- *
- * 开着时一律以**系统回读**为准（真实生效的才是该显示的）；只有回读拿不到逐协议
- * 信息时（老快照）才退回主落点。
- */
 function proxyRows(v: View): { label: string; addr: string }[] {
   if (!v.proxyOn) return [];
-
-  // 开着时以系统回读为准（真实生效的才是该显示的）；`proxyEndpoints` 负责逐协议过滤，
-  // 回读拿不到逐协议信息时（老快照）它自己会退回主落点。
   const live = proxyEndpoints(state!.proxy);
   if (live.length) return live;
-
-  // 没有逐协议信息：退回主落点（老快照）
   const main = state!.proxy.server.trim();
   if (main) return [{ label: "", addr: main }];
-
-  // 主落点也空：用方案里配好的其它协议顶上（HTTP 留空时常见）
   if (!v.active) return [];
   const ep = (host: string, port: number) =>
     host.trim() && port > 0 ? `${host.trim()}:${port}` : "";
@@ -428,45 +539,181 @@ function proxyRows(v: View): { label: string; addr: string }[] {
   ].filter((r) => r.addr !== "");
 }
 
-/** Clash / NAS 远端控制卡片（仅在 Clash 模块已启用且配置了实例时出现，未启用时零显示） */
+/** 唯一强调焦点：系统代理主控卡片 */
+function tileProxy(v: View): string {
+  const cl = state!.clash_proxy_link;
+  const rows = cl ? [] : proxyRows(v);
+  const modeTag = cl
+    ? cl.is_pac
+      ? "GFWList"
+      : cl.routing_mode === "rule_port"
+        ? "规则"
+        : "混合"
+    : "";
+  const stateLine = cl
+    ? `<div class="hero-subline">
+        <span class="q-proto-pill">${esc(modeTag)}</span>
+        <span class="hero-endpoint">${esc(cl.endpoint)}</span>
+        <span class="hero-origin" title="${esc(`由 Clash「${cl.instance_name}」联动（${cl.mode_label}）`)}">${esc(
+          state!.clash_enabled
+            ? cl.is_pac
+              ? "PAC 分流"
+              : cl.routing_mode === "rule_port"
+                ? "分流端口"
+                : "HTTP/SOCKS"
+            : `Clash「${cl.instance_name}」`,
+        )}</span>
+      </div>`
+    : rows.length
+      ? `<div class="hero-endpoints">${rows
+          .map(
+            (r) =>
+              `<div class="hero-subline">${
+                r.label ? `<span class="q-proto-pill">${esc(r.label)}</span>` : ""
+              }<span class="hero-endpoint">${esc(r.addr)}</span></div>`,
+          )
+          .join("")}</div>`
+      : `<div class="tile-state hero-off-text">${
+          state!.proxy.pac_present
+            ? isSunetPacUrl(state!.proxy.autoconfig_url)
+              ? "当前由 SuNet GFWList 分流 PAC 接管"
+              : "外部 PAC 接管中，手动代理未生效"
+            : "已关闭 · 应用直连，不经过代理"
+        }</div>`;
+
+  return `<section class="tile wide hero-proxy ${v.proxyOn ? "on" : ""}" aria-label="系统代理">
+    <div class="tile-top">
+      <span class="tile-icon hero-icon">${ic(cl ? "zap" : "proxy", 15)}</span>
+      <div class="hero-title-wrap">
+        <div class="hero-title-row">
+          <span class="tile-name hero-name">系统代理</span>
+          ${cl ? `<span class="q-link-chip">已联动</span>` : v.proxyOn ? `<span class="q-live-label">运行中</span>` : ""}
+        </div>
+        ${stateLine}
+      </div>
+      <label class="switch switch-lg hero-switch" title="${esc(os.PROXY_SWITCH_NOTICE)}">
+        <input type="checkbox" id="q-proxy" ${v.proxyOn ? "checked" : ""} ${
+          v.ro ? "disabled" : ""
+        } />
+        <span class="track"></span>
+      </label>
+    </div>
+  </section>`;
+}
+
+/** 节点列表行 HTML（抽离以便搜索时原地更新，不打断中文输入法组合与输入框焦点） */
+function nodeListRowsHtml(activeGroup: ProxyGroupView): string {
+  const q = nodeSearchQuery.trim().toLowerCase();
+  let list = activeGroup.nodes.slice();
+  if (q) {
+    list = list.filter((n) => n.name.toLowerCase().includes(q) || n.type.toLowerCase().includes(q));
+  }
+  list.sort((a, b) => {
+    // 置顶星标永远靠前，其余可选按延迟排序
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    if (sortNodesByDelay) {
+      const da = a.delay_ms && !a.timed_out ? a.delay_ms : 999999;
+      const db = b.delay_ms && !b.timed_out ? b.delay_ms : 999999;
+      if (da !== db) return da - db;
+    }
+    return 0;
+  });
+
+  if (!list.length) {
+    return `<div class="cl-node-empty">未找到匹配节点</div>`;
+  }
+  return list
+    .map((n) => {
+      const isCurrent = n.name === activeGroup.now;
+      const d = delayTone(n);
+      return `<button type="button" class="cl-node-item ${isCurrent ? "active" : ""}" data-pick-group="${esc(activeGroup.name)}" data-pick-node="${esc(n.name)}" title="${esc(`${n.name} · ${n.type}`)}">
+        <span class="cl-node-dot ${d.cls}" aria-hidden="true"></span>
+        ${n.pinned ? `<span class="cl-node-star" aria-label="置顶">${ic("starFill", 10)}</span>` : ""}
+        <span class="cl-node-item-name">${esc(n.name)}</span>
+        <span class="cl-node-type">${esc(n.type)}</span>
+        <span class="cl-node-delay ${d.cls}">${esc(d.label)}</span>
+        ${isCurrent ? `<span class="cl-node-check" aria-hidden="true">${ic("check", 12)}</span>` : `<span class="cl-node-check-ph"></span>`}
+      </button>`;
+    })
+    .join("");
+}
+
+/** 节点抽屉列表 HTML（支持搜索、多组切换、置顶优先与延迟排序） */
+function nodeDrawerHtml(ov: ClashOverview, activeGroup: ProxyGroupView): string {
+  const selectable = getSelectableGroups(ov);
+  const groupTabs =
+    selectable.length > 1
+      ? `<div class="cl-group-tabs" role="tablist" aria-label="策略组">${selectable
+          .map(
+            (g) =>
+              `<button type="button" class="cl-group-tab ${g.name === activeGroup.name ? "active" : ""}" data-select-group="${esc(g.name)}" title="${esc(g.name)}">${esc(g.name)}</button>`,
+          )
+          .join("")}</div>`
+      : "";
+
+  return `<div class="cl-node-drawer" role="region" aria-label="选择代理节点">
+    ${groupTabs}
+    <div class="cl-drawer-toolbar">
+      ${
+        activeGroup.nodes.length > 6
+          ? `<div class="cl-search-wrap">
+              ${ic("search", 12)}
+              <input type="text" id="q-cl-node-search" value="${esc(nodeSearchQuery)}" placeholder="搜索节点或协议…" autocomplete="off" spellcheck="false" />
+            </div>`
+          : `<span class="cl-drawer-count">${activeGroup.nodes.length} 个节点</span>`
+      }
+      <button type="button" class="cl-drawer-chip ${sortNodesByDelay ? "active" : ""}" id="q-cl-sort-delay" title="按延迟从低到高排序">延迟</button>
+      <button type="button" class="cl-drawer-chip" id="q-cl-test-group" data-group="${esc(activeGroup.name)}" title="测试当前策略组所有节点延迟" ${testingGroup ? "disabled" : ""}>${ic("gauge", 11)}${testingGroup ? "测速中" : "测速"}</button>
+    </div>
+    <div class="cl-node-list" id="q-cl-node-list">${nodeListRowsHtml(activeGroup)}</div>
+  </div>`;
+}
+
+/** Clash 控制中心卡片（仅在模块启用且有实例时出现） */
 function tileClash(): string {
   if (!state?.clash_enabled) return "";
   const ov = clashOverview;
   const health = state.clash_health;
   const online = ov ? ov.status === "online" : health?.status === "online";
+  const statusText = online ? "在线" : ov?.status === "auth_error" ? "Secret 错" : "离线";
   const name = ov?.instance.name ?? health?.instance_name ?? "Clash";
-  const mode: ClashMode = (ov?.mode ?? (health?.mode as ClashMode) ?? "rule");
+  const mode: ClashMode = ov?.mode ?? (health?.mode as ClashMode) ?? "rule";
   const routeMode: ClashRoutingMode = ov?.instance.routing_mode ?? "mixed";
-  const primaryGroup =
-    ov?.groups.find((g) => g.pinned && g.type === "Selector") ??
-    ov?.groups.find((g) => g.type === "Selector") ??
-    ov?.groups[0];
+  const primaryGroup = resolvePrimaryGroup(ov);
+  const currentNode = primaryGroup?.nodes.find((n) => n.name === primaryGroup.now);
+  const nodeDelay = delayTone(currentNode);
+  const selectableGroups = getSelectableGroups(ov);
+  const hasPrevProxy = !!state.clash_prev_proxy_label;
 
-  const linkedHere =
-    !!state.clash_proxy_link &&
-    (!ov || state.clash_proxy_link.instance_id === ov.instance.id);
-  return `<div class="tile wide cl-quick-tile ${online ? "on" : ""}">
-    <div class="tile-top">
-      <span class="tile-icon">${ic("zap", 15)}</span>
-      <span class="tile-name">${esc(name)}</span>
-      <span class="badge plain ${online ? "ok" : "err"}" style="font-size:10.5px">${online ? "在线" : ov?.status === "auth_error" ? "Secret错" : "离线"}</span>
-      ${linkedHere ? `<span class="badge ok plain" style="font-size:10.5px">已联动</span>` : ""}
-      <span class="tile-top-actions">
+  const currentGroupLabel =
+    selectableGroups.length > 1
+      ? `${primaryGroup?.name ?? "节点"}`
+      : "节点";
+  return `<section class="tile wide cl-quick-tile ${online ? "is-online" : "is-offline"}" aria-label="Clash 控制">
+    <div class="cl-head-row">
+      <span class="cl-status-dot ${online ? "ok" : "err"}" title="${esc(statusText)}" aria-hidden="true"></span>
+      <span class="cl-inst-name" title="${esc(name)}">${esc(name)}</span>
+      <span class="cl-status-text ${online ? "ok" : "err"}">${esc(statusText)}</span>
+      <span class="spacer"></span>
+      <div class="cl-head-actions">
         ${
           ov
-            ? `<button class="icon-btn sm" id="q-cl-copy" title="${os.IS_MACOS ? "复制终端代理命令（Shell）" : "复制终端代理命令（PowerShell / Shell）"}">${ic("terminal", 13)}</button>`
+            ? `<button type="button" class="icon-btn sm cl-act-ic" id="q-cl-copy" title="${
+                os.IS_MACOS ? "复制终端代理命令（Shell）" : "复制终端代理命令（PowerShell）"
+              }" aria-label="复制终端代理命令">${ic("terminal", 12)}</button>`
             : ""
         }
         ${
-          state.clash_prev_proxy_label
-            ? `<button class="sm ghost" id="q-cl-prev" title="恢复：${esc(state.clash_prev_proxy_label)}">原代理</button>`
+          hasPrevProxy
+            ? `<button type="button" class="cl-mini-btn" id="q-cl-prev" title="恢复：${esc(state.clash_prev_proxy_label!)}">原代理</button>`
             : ""
         }
-        <button class="sm ghost" id="q-cl-open" title="打开 Clash 控制中心">详情</button>
-      </span>
+        <button type="button" class="cl-mini-btn" id="q-cl-open" title="打开 Clash 控制中心">详情</button>
+      </div>
     </div>
-    <div class="cl-quick-row">
-      <div class="segmented" role="group" aria-label="Clash 模式">
+
+    <div class="cl-telemetry-row">
+      <div class="segmented cl-mode-seg" role="group" aria-label="出站模式">
         ${(["rule", "global", "direct"] as ClashMode[])
           .map(
             (m) =>
@@ -477,160 +724,150 @@ function tileClash(): string {
           .join("")}
       </div>
       <span class="spacer"></span>
-      <span id="q-cl-rate" class="faint" style="font-family:var(--mono);font-size:11px">↑${esc(formatBytesRate(clashTraffic.up))} ↓${esc(formatBytesRate(clashTraffic.down))}</span>
+      <div class="cl-rate-box" aria-label="实时速率">
+        <svg id="q-cl-spark" class="cl-spark" width="${SPARK_W}" height="${SPARK_H}" viewBox="0 0 ${SPARK_W} ${SPARK_H}" preserveAspectRatio="none" aria-hidden="true">${sparkSvgInner()}</svg>
+        <div id="q-cl-rate" class="cl-rate-nums">
+          <span class="cl-rate-line up"><i>↑</i><span id="q-cl-up">${esc(formatBytesRate(clashTraffic.up))}</span></span>
+          <span class="cl-rate-line down"><i>↓</i><span id="q-cl-down">${esc(formatBytesRate(clashTraffic.down))}</span></span>
+        </div>
+      </div>
     </div>
+
     ${
       ov
-        ? `<div class="cl-quick-row">
-            <div class="segmented" role="group" aria-label="分流模式" style="width:100%;display:flex">
+        ? `<div class="cl-route-row">
+            <span class="cl-row-label">接管</span>
+            <div class="cl-route-pills" role="group" aria-label="系统代理接管方式">
               ${(
                 [
-                  ["mixed", "混合"],
-                  ["rule_port", ov.instance.rule_port ? `规则:${ov.instance.rule_port}` : "规则端口"],
-                  ["gfwlist_pac", "GFWList"],
-                ] as [ClashRoutingMode, string][]
+                  ["mixed", "混合", ov.instance.mixed_port ? String(ov.instance.mixed_port) : ""],
+                  ["rule_port", "规则", ov.instance.rule_port ? String(ov.instance.rule_port) : "端口"],
+                  ["gfwlist_pac", "GFWList", ""],
+                ] as [ClashRoutingMode, string, string][]
               )
                 .map(
-                  ([r, label]) =>
-                    `<button type="button" class="q-cl-route" data-route="${r}" aria-pressed="${routeMode === r}" style="flex:1;font-size:11px">${esc(label)}</button>`,
+                  ([r, label, sub]) =>
+                    `<button type="button" class="q-cl-route" data-route="${r}" aria-pressed="${routeMode === r}" title="${esc(
+                      r === "mixed"
+                        ? "使用混合端口接管全部系统代理流量"
+                        : r === "rule_port"
+                          ? `使用规则端口${sub && sub !== "端口" ? ` ${sub}` : ""} 接管`
+                          : "使用 SuNet 内置 GFWList PAC 按域名分流",
+                    )}"><span>${esc(label)}</span>${
+                      sub && r === "rule_port" ? `<small class="cl-port-sub">${esc(sub)}</small>` : ""
+                    }</button>`,
                 )
                 .join("")}
             </div>
           </div>`
         : ""
     }
+
     ${
       online && primaryGroup
-        ? `<div class="cl-quick-row">
-            <span class="faint" style="font-size:11.5px;white-space:nowrap">${esc(primaryGroup.name)}</span>
-            <select id="q-cl-node" data-group="${esc(primaryGroup.name)}" style="flex:1;min-width:0;height:24px;font-size:11.5px">
-              ${primaryGroup.nodes
-                .map(
-                  (n) =>
-                    `<option value="${esc(n.name)}" ${n.name === primaryGroup.now ? "selected" : ""}>${esc(n.name)}${
-                      n.delay_ms ? ` (${n.delay_ms}ms)` : n.timed_out ? " (超时)" : ""
-                    }</option>`,
-                )
-                .join("")}
-            </select>
+        ? `<div class="cl-node-row">
+            <span class="cl-row-label" title="${esc(currentGroupLabel)}">节点</span>
+            <button type="button" class="cl-node-trigger ${nodeDrawerOpen ? "open" : ""}" id="q-cl-node-trigger" aria-expanded="${nodeDrawerOpen}" title="${esc(`${primaryGroup.name} · ${primaryGroup.now || "未选择"}（点击切换节点或策略组）`)}">
+              <span class="cl-node-dot ${nodeDelay.cls}" aria-hidden="true"></span>
+              <span class="cl-node-current">${esc(primaryGroup.now || "选择节点")}</span>
+              ${nodeDelay.label !== "—" ? `<span class="cl-node-ms ${nodeDelay.cls}">${esc(nodeDelay.label)}</span>` : ""}
+              <span class="cl-node-caret ${nodeDrawerOpen ? "open" : ""}" aria-hidden="true">${ic("chevron", 11)}</span>
+            </button>
             ${
               primaryGroup.type === "Selector"
-                ? `<button class="sm" id="q-cl-best" data-group="${esc(primaryGroup.name)}" title="测速并切换最低延迟节点">最优</button>`
+                ? `<button type="button" class="sm cl-best-btn" id="q-cl-best" data-group="${esc(primaryGroup.name)}" title="测速并切换最低延迟节点">${ic("zap", 11)}最优</button>`
                 : ""
             }
-          </div>`
+          </div>
+          ${nodeDrawerOpen && ov ? nodeDrawerHtml(ov, primaryGroup) : ""}`
         : !online
-          ? `<div class="cl-quick-row">
-              <span class="muted" style="font-size:11.5px">连接不可用，可一键切回系统直连避免断网</span>
-              <span class="spacer"></span>
-              <button class="sm danger" id="q-cl-rescue">切直连</button>
+          ? `<div class="cl-offline-row">
+              <span class="cl-offline-msg">${
+                ov?.status === "auth_error"
+                  ? "控制器 Secret 验证失败，请检查实例配置"
+                  : "连接不可用，可一键切回直连避免断网"
+              }</span>
+              <button type="button" class="sm danger" id="q-cl-rescue">切直连</button>
             </div>`
-          : ""
+          : `<div class="cl-loading-row">正在同步策略组与节点…</div>`
     }
-  </div>`;
-}
-
-/** 代理瓦片：面板里的头号操作，用大号开关 + 一个通栏 */
-function tileProxy(v: View): string {
-  const cl = state!.clash_proxy_link;
-  const rows = cl ? [] : proxyRows(v);
-  const stateText = cl
-    ? `由 Clash「${esc(cl.instance_name)}」联动（${esc(cl.mode_label)}）`
-    : v.proxyOn
-      ? "所有遵循系统代理的应用都会走它"
-      : state!.proxy.pac_present
-        ? isSunetPacUrl(state!.proxy.autoconfig_url)
-          ? "当前由 SuNet GFWList 分流 PAC 接管"
-          : "当前由外部 PAC 接管（手动代理不生效）"
-        : "应用直连，不经过代理";
-  return `<div class="tile wide ${v.proxyOn ? "on" : ""}">
-    <div class="tile-top">
-      <span class="tile-icon">${ic("proxy", 15)}</span>
-      <span class="tile-name">系统代理</span>
-      ${cl ? `<span class="badge ok plain" style="font-size:10.5px">Clash 联动</span>` : ""}
-      <span class="spacer"></span>
-      <label class="switch switch-lg" title="${os.PROXY_SWITCH_NOTICE}">
-        <input type="checkbox" id="q-proxy" ${v.proxyOn ? "checked" : ""} ${
-          v.ro ? "disabled" : ""
-        } />
-        <span class="track"></span>
-      </label>
-    </div>
-    ${
-      cl
-        ? `<div class="tile-addr"><span class="proto-tag">${esc(
-            cl.is_pac ? "GFWList" : cl.routing_mode === "rule_port" ? "规则" : "混合",
-          )}</span>${esc(cl.endpoint)}</div>
-          <div class="tile-state">${stateText}</div>`
-        : rows.length
-          ? rows
-              .map(
-                (r) =>
-                  `<div class="tile-addr">${
-                    r.label ? `<span class="proto-tag">${esc(r.label)}</span>` : ""
-                  }${esc(r.addr)}</div>`,
-              )
-              .join("")
-          : `<div class="tile-state">${stateText}</div>`
-    }
-  </div>`;
+  </section>`;
 }
 
 function tileHosts(v: View): string {
   const h = state!.hosts;
-  const text = !h.block_present
-    ? "托管区块未写入"
-    : `已写入 ${h.enabled_entries} 条${state!.hosts_pending ? "（有草稿未写入）" : ""}`;
-  return `<div class="tile ${v.hostsOn ? "on" : ""}">
+  const val = !h.block_present ? "未写入" : `${h.enabled_entries} 条`;
+  const sub = !h.block_present
+    ? "托管区块未启用"
+    : state!.hosts_pending
+      ? "有草稿待写入"
+      : "已同步到系统";
+  return `<div class="tile q-metric-tile ${v.hostsOn ? "is-set" : ""}">
     <div class="tile-top">
-      <span class="tile-icon">${ic("hosts", 15)}</span>
+      <span class="tile-icon">${ic("hosts", 13)}</span>
       <span class="tile-name">hosts</span>
-    </div>
-    <div class="tile-state">${text}</div>
-    <div class="tile-actions">
+      <span class="spacer"></span>
       ${
         v.hostsNeedsWrite
-          ? `<button class="sm primary" id="q-hosts-apply" ${v.ro ? "disabled" : ""}>写入</button>`
-          : `<button class="sm" id="q-hosts-go">查看</button>`
+          ? `<button type="button" class="q-tile-cta primary" id="q-hosts-apply" ${v.ro ? "disabled" : ""}>写入</button>`
+          : `<button type="button" class="q-tile-cta" id="q-hosts-go">查看</button>`
       }
-      ${state!.hosts_pending && h.block_present ? `<button class="sm" id="q-hosts-go2">对比</button>` : ""}
     </div>
+    <div class="q-metric-body">
+      <span class="q-metric-val">${esc(val)}</span>
+      <span class="q-metric-sub">${esc(sub)}</span>
+    </div>
+    ${
+      state!.hosts_pending && h.block_present
+        ? `<button type="button" class="link q-inline-diff" id="q-hosts-go2">查看草稿对比</button>`
+        : ""
+    }
   </div>`;
 }
 
+function formatDnsRow(raw: string, fallbackFam: string): { fam: string; val: string } {
+  const s = raw.replace(/^DNS\s*/i, "").trim();
+  const autoMatch = s.match(/^(?:自动\((v[46])\)|(IPv[46])\s*自动获取)$/i);
+  if (autoMatch) {
+    const fam = (autoMatch[1] || autoMatch[2].replace("IP", "")).toLowerCase();
+    return { fam, val: "自动" };
+  }
+  const manualMatch = s.match(/^手动\((v[46])\)\s*(.*)$/i);
+  if (manualMatch) {
+    return { fam: manualMatch[1].toLowerCase(), val: manualMatch[2] || "手动" };
+  }
+  return { fam: fallbackFam, val: s };
+}
+
 function tileDns(v: View): string {
-  const short = (x: string) => x.replace(/^DNS\s*/, "");
-  return `<div class="tile ${v.dnsManual ? "on" : ""}">
+  const d4 = formatDnsRow(state!.tray.dns_v4, "v4");
+  const d6 = formatDnsRow(state!.tray.dns_v6, "v6");
+  return `<div class="tile q-metric-tile ${v.dnsManual ? "is-set" : ""}">
     <div class="tile-top">
-      <span class="tile-icon">${ic("dns", 15)}</span>
+      <span class="tile-icon">${ic("dns", 13)}</span>
       <span class="tile-name">DNS</span>
+      <span class="spacer"></span>
+      <button type="button" class="q-tile-cta" id="q-dns-go">${v.dnsManual ? "调整" : "配置"}</button>
     </div>
-    <div class="tile-state">
-      <div>${esc(short(state!.tray.dns_v4))}</div>
-      <div>${esc(short(state!.tray.dns_v6))}</div>
-    </div>
-    <div class="tile-actions">
+    <div class="tile-state q-dns-lines">
+      <div class="q-dns-line" title="${esc(`${d4.fam} ${d4.val}`)}"><span class="q-dns-fam">${esc(d4.fam)}</span><span class="q-dns-val">${esc(d4.val).replace(/\//g, "/<wbr>")}</span></div>
+      <div class="q-dns-line" title="${esc(`${d6.fam} ${d6.val}`)}"><span class="q-dns-fam">${esc(d6.fam)}</span><span class="q-dns-val">${esc(d6.val).replace(/\//g, "/<wbr>")}</span></div>
       ${
         v.dnsManual && !v.ro
-          ? `<button class="sm" id="q-dns-reset" title="把 IPv4/IPv6 都交回自动获取">还原自动</button>`
+          ? `<button type="button" class="link q-dns-reset-link" id="q-dns-reset" title="把 IPv4/IPv6 都交回自动获取">还原自动</button>`
           : ""
       }
-      <button class="sm" id="q-dns-go">${v.dnsManual ? "调整" : "配置"}</button>
     </div>
   </div>`;
 }
 
 function tileClear(v: View): string {
-  return `<div class="tile wide">
-    <div class="tile-top">
-      <span class="tile-icon">${ic("power", 15)}</span>
-      <span class="tile-name">清除代理设置</span>
-      <span class="spacer"></span>
-      <button class="sm danger" id="q-clear" ${v.ro ? "disabled" : ""}>清除</button>
-    </div>
-    <div class="tile-state">
-      ${ic("warn", 12)} 同时删除 PAC，不区分代理来源；5 秒内可撤销
-    </div>
+  return `<div class="q-clear-strip">
+    <span class="q-clear-ic" aria-hidden="true">${ic("power", 12)}</span>
+    <span class="q-clear-label">清除代理设置</span>
+    <span class="q-clear-hint" title="同时删除 PAC，不区分代理来源；5 秒内可撤销">含 PAC · 5s 可撤销</span>
+    <span class="spacer"></span>
+    <button type="button" class="sm q-clear-btn" id="q-clear" ${v.ro ? "disabled" : ""}>清除</button>
   </div>`;
 }
 
@@ -650,17 +887,14 @@ function undoStrip(): string {
 
 function chips(v: View): string {
   const s = state!;
-  const chips = s.profiles
+  return s.profiles
     .map(
-      (p) => `<button class="chip ${p.id === s.active_profile_id ? "active" : ""}"
-        data-profile="${esc(p.id)}" title="${esc(p.name)}" ${v.ro ? "disabled" : ""}>${esc(
-          p.name,
-        )}</button>`,
+      (p) => `<button type="button" class="chip ${p.id === s.active_profile_id ? "active" : ""}"
+        data-profile="${esc(p.id)}" title="${esc(p.name)}" ${v.ro ? "disabled" : ""}>${
+          p.id === s.active_profile_id ? `<span class="chip-dot" aria-hidden="true"></span>` : ""
+        }${esc(p.name)}</button>`,
     )
     .join("");
-  return `${chips}<button class="chip add" id="q-new2" title="在主窗口新建方案" ${
-    v.ro ? "disabled" : ""
-  }>＋</button>`;
 }
 
 // ---------------------------------------------------------------------------
@@ -726,21 +960,24 @@ function flash(text: string, danger = false, retry?: () => void): void {
 }
 
 function bind(): void {
-  // 注意：这里的调用点传的是 "#q-close" 这类选择器，
-  // 之前写成 getElementById（只接受裸 id）会永远拿到 null —— 整个面板的按钮
-  // 看起来"点了没反应"，实际上是一个监听器都没挂上（实测踩过，别改回去）
   const $ = (sel: string) => document.querySelector(sel) as HTMLButtonElement | null;
 
   $("#q-close")?.addEventListener("click", () => void api.quickHide());
-  $("#q-main")?.addEventListener("click", () => void api.quickOpenMain(null));
   $("#q-open")?.addEventListener("click", () => void api.quickOpenMain(null));
   $("#q-settings")?.addEventListener("click", () => void api.quickOpenMain("settings"));
+  $("#q-refresh")?.addEventListener("click", (e) => {
+    const btn = e.currentTarget as HTMLButtonElement;
+    btn.classList.add("is-spinning");
+    void refresh(true).finally(() => {
+      window.setTimeout(() => btn.classList.remove("is-spinning"), 260);
+    });
+  });
   $("#q-theme")?.addEventListener("click", () => {
     cycleTheme();
     render();
   });
 
-  // 细节类操作一律跳主窗口对应页
+  // ---- Clash 控制 ----
   $("#q-cl-open")?.addEventListener("click", () => void api.quickOpenMain("clash"));
   $("#q-cl-prev")?.addEventListener("click", (e) => {
     const btn = e.currentTarget as HTMLButtonElement;
@@ -775,7 +1012,11 @@ function bind(): void {
       const mode = btn.dataset.mode as ClashMode;
       void run(btn, async () => {
         await api.clashSetMode(mode);
-        ui.toast("info", "Clash 模式已切换", mode === "global" ? "全局" : mode === "direct" ? "直连" : "规则");
+        ui.toast(
+          "info",
+          "出站模式已切换",
+          mode === "global" ? "全局" : mode === "direct" ? "直连" : "规则",
+        );
       });
     });
   });
@@ -784,19 +1025,67 @@ function bind(): void {
       const route = btn.dataset.route as ClashRoutingMode;
       void run(btn, async () => {
         const r = await api.clashSetRoutingMode(route);
-        if (r.ok) ui.toast("info", "分流模式已切换", r.message);
-        else ui.showReport(r, "切换分流模式失败");
+        if (r.ok) ui.toast("info", "接管方式已切换", r.message);
+        else ui.showReport(r, "切换接管方式失败");
       });
     });
   });
-  document.getElementById("q-cl-node")?.addEventListener("change", (e) => {
-    const sel = e.currentTarget as HTMLSelectElement;
-    const group = sel.dataset.group!;
-    void run(null, async () => {
-      await api.clashSelectProxy(group, sel.value);
-      ui.toast("info", `${group} 已切换`, sel.value);
+  $("#q-cl-node-trigger")?.addEventListener("click", () => {
+    nodeDrawerOpen = !nodeDrawerOpen;
+    if (!nodeDrawerOpen) nodeSearchQuery = "";
+    render();
+  });
+  document.querySelectorAll<HTMLButtonElement>(".cl-group-tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      selectedGroupName = btn.dataset.selectGroup ?? "";
+      nodeSearchQuery = "";
+      render();
     });
   });
+  const searchEl = document.getElementById("q-cl-node-search") as HTMLInputElement | null;
+  searchEl?.addEventListener("input", () => {
+    nodeSearchQuery = searchEl.value;
+    updateNodeListInPlace();
+  });
+  searchEl?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && !ev.isComposing) {
+      ev.preventDefault();
+      const first = document.querySelector(".cl-node-item") as HTMLButtonElement | null;
+      first?.click();
+    }
+  });
+  $("#q-cl-sort-delay")?.addEventListener("click", () => {
+    sortNodesByDelay = !sortNodesByDelay;
+    render();
+  });
+  $("#q-cl-test-group")?.addEventListener("click", (e) => {
+    const group = (e.currentTarget as HTMLButtonElement).dataset.group;
+    if (!group || testingGroup) return;
+    testingGroup = true;
+    render();
+    void api
+      .clashTestGroup(group)
+      .then((results) => {
+        const map = new Map(results.map((r) => [r.name, r]));
+        const g = clashOverview?.groups.find((x) => x.name === group);
+        if (g) {
+          for (const n of g.nodes) {
+            const res = map.get(n.name);
+            if (!res) continue;
+            n.delay_ms = res.ok && res.delay_ms ? res.delay_ms : null;
+            n.timed_out = !res.ok || !res.delay_ms;
+          }
+        }
+      })
+      .catch((err) => {
+        ui.toast("warn", "测速失败", errText(err));
+      })
+      .finally(() => {
+        testingGroup = false;
+        render();
+      });
+  });
+  bindNodeItemClicks();
   $("#q-cl-best")?.addEventListener("click", (e) => {
     const btn = e.currentTarget as HTMLButtonElement;
     const group = btn.dataset.group!;
@@ -813,13 +1102,14 @@ function bind(): void {
       else ui.showReport(r, "切回直连失败");
     });
   });
+
+  // ---- 跳转 ----
   $("#q-dns-go")?.addEventListener("click", () => void api.quickOpenMain("dns"));
   $("#q-hosts-go")?.addEventListener("click", () => void api.quickOpenMain("hosts"));
   $("#q-hosts-go2")?.addEventListener("click", () => void api.quickOpenMain("hosts"));
   $("#q-crash")?.addEventListener("click", () => void api.quickOpenMain("profiles"));
   $("#q-pac")?.addEventListener("click", () => void api.quickOpenMain("proxy"));
   $("#q-new")?.addEventListener("click", () => void api.quickOpenMain("profiles"));
-  $("#q-new2")?.addEventListener("click", () => void api.quickOpenMain("profiles"));
   document.querySelectorAll<HTMLButtonElement>("[data-dismiss-note]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const key = btn.dataset.dismissNote;
@@ -830,7 +1120,7 @@ function bind(): void {
     });
   });
 
-  // ---- 代理开关：一步到位，不需要提权，因此不预先确认 ----
+  // ---- 代理开关 ----
   $("#q-proxy")?.addEventListener("change", (e) => {
     const box = e.target as HTMLInputElement;
     const wantOn = box.checked;
@@ -862,7 +1152,6 @@ function bind(): void {
       if (r.ok) {
         ui.toast("info", "系统代理已开启", "Chromium 系应用通常无需重启");
       } else if (r.steps.some((step) => step.message.includes("[E3005]"))) {
-        // PAC 覆盖手动代理：先说明影响，用户确认后才把 disable_pac 发下去。
         inlineConfirm(
           `${r.message}。停用 PAC 会改变原有分流，可能影响公司 VPN / 企业网关。`,
           "停用 PAC 并开启",
@@ -875,7 +1164,6 @@ function bind(): void {
           true,
         );
       } else if (r.steps.some((step) => step.message.includes("[E3001]"))) {
-        // 探测失败时不闷掉：给"仍然开启"的明确出口（高级用户，明确知情）
         flash(r.message, true, () => {
           void run(null, async () => {
             const r2 = await api.proxySet({ ...request, force: true }, false);
@@ -889,7 +1177,7 @@ function bind(): void {
     });
   });
 
-  // ---- hosts 写入：需要一次管理员授权 ----
+  // ---- hosts 写入 ----
   $("#q-hosts-apply")?.addEventListener("click", (e) => {
     const btn = e.currentTarget as HTMLButtonElement;
     inlineConfirm(`写入系统 hosts 需要一次管理员授权（${os.AUTH_HINT}）`, "继续", () =>
@@ -901,7 +1189,7 @@ function bind(): void {
     );
   });
 
-  // ---- DNS 还原为自动：需要一次管理员授权 ----
+  // ---- DNS 还原为自动 ----
   $("#q-dns-reset")?.addEventListener("click", (e) => {
     const btn = e.currentTarget as HTMLButtonElement;
     inlineConfirm("把 IPv4 / IPv6 DNS 都交回自动获取？需要一次管理员授权", "还原", () =>
@@ -918,7 +1206,7 @@ function bind(): void {
     );
   });
 
-  // ---- 彻底清除：破坏性，必须确认 ----
+  // ---- 彻底清除 ----
   $("#q-clear")?.addEventListener("click", () => {
     inlineConfirm(
       "彻底清除系统代理设置（含 PAC），不区分来源，5 秒内可撤销",
@@ -938,23 +1226,18 @@ function bind(): void {
     });
   });
 
-  // ---- 方案切换：点一下即切；确实会弹授权框时才先确认 ----
+  // ---- 方案切换 ----
   document.querySelectorAll<HTMLButtonElement>("[data-profile]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const id = btn.dataset.profile!;
       const p = state?.profiles.find((x) => x.id === id);
-      if (!p) return;
-      if (id === state?.active_profile_id) return;
+      if (!p || id === state?.active_profile_id) return;
       const go = () =>
         run(btn, async () => {
           const r = await api.profileApply(id);
           if (r.ok) ui.toast("info", "切换完成", r.message);
           else ui.showReport(r, "切换失败");
         });
-      // 面板里的 chip 点一下就切，是它存在的意义。只有这次切换**真的会弹授权框**
-      // 时才多问一句 —— 否则每次切方案都要在浮窗里点两下，与"一步到位"相悖；
-      // 反过来，会弹 UAC / 系统授权框却不给预期，是更糟的体验。判据与后端一致：
-      // 只有要改 hosts（或 macOS 的代理）时才提权，已是管理员则全程静默。
       if (profileNeedsPrompt(p)) {
         inlineConfirm(`切换到「${p.name}」？需要一次管理员授权（${os.AUTH_HINT}）`, "切换", go);
       } else {
@@ -964,17 +1247,38 @@ function bind(): void {
   });
 }
 
+function bindNodeItemClicks(): void {
+  document.querySelectorAll<HTMLButtonElement>(".cl-node-item").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const group = btn.dataset.pickGroup!;
+      const node = btn.dataset.pickNode!;
+      nodeDrawerOpen = false;
+      nodeSearchQuery = "";
+      const g = clashOverview?.groups.find((x) => x.name === group);
+      if (g) g.now = node;
+      render();
+      void run(null, async () => {
+        await api.clashSelectProxy(group, node);
+        ui.toast("info", `${group} 已切换`, node);
+      });
+    });
+  });
+}
+
+function updateNodeListInPlace(): void {
+  const listEl = document.getElementById("q-cl-node-list");
+  const primaryGroup = resolvePrimaryGroup(clashOverview);
+  if (!listEl || !primaryGroup) return;
+  // pi-lens-ignore: no-inner-html-js -- nodeListRowsHtml 内部所有动态字段均经过 esc() 转义
+  listEl.innerHTML = nodeListRowsHtml(primaryGroup);
+  bindNodeItemClicks();
+  fitHeight();
+}
+
 function activeProfile(): ProfileBrief | undefined {
   return state?.profiles.find((x) => x.id === state?.active_profile_id);
 }
 
-/**
- * 切到这个方案会不会弹管理员授权框 —— 直接读后端算好的 `needs_elevation`。
- *
- * 不在前端重算：判据（hosts / DNS 恒提权、代理仅 macOS 提权、已提权则都不弹）
- * 必须与 `apply` 的落点一致，两边各写一份迟早分叉；前端手里的 `ProfileBrief`
- * 本来也没有足够信息判断。
- */
 function profileNeedsPrompt(p: ProfileBrief): boolean {
   return p.needs_elevation;
 }
@@ -988,12 +1292,10 @@ function activeProxy(): {
 } | null {
   const p = activeProfile();
   if (!p) return null;
-  // 逐协议落点：方案编辑器里填了就发（两平台都逐协议配置，写入形式由后端按平台解释）
   const ep = (host: string, port: number) =>
     host.trim() && port > 0 ? { host: host.trim(), port } : undefined;
   const https = ep(p.proxy_https_host, p.proxy_https_port);
   const socks = ep(p.proxy_socks_host, p.proxy_socks_port);
-  // 三个协议都可留空（macOS 三个独立开关）：HTTP 没配但 HTTPS / SOCKS 配了也算配好了
   const http = p.proxy_host.trim() && p.proxy_port > 0;
   if (!http && !https && !socks) return null;
   return {
@@ -1005,21 +1307,17 @@ function activeProxy(): {
   };
 }
 
-/** 还原 DNS 需要一个网卡；面板不摆选择器，用当前方案里记的那个 */
 function activeAlias(): string | null {
   const p = activeProfile();
   return p && p.dns_alias.trim() ? p.dns_alias : null;
 }
 
 async function run<T>(el: HTMLElement | null, fn: () => Promise<T>): Promise<T | undefined> {
-  // 静默吞掉点击 = 用户以为按钮坏了（实测反馈"所有按钮无反应"）；
-  // 操作确实要串行，但必须给出可见反馈
   if (busy) {
     flash("上一步操作还在执行，请稍候…");
     return undefined;
   }
   busy = true;
-  // 执行期间钉住面板：授权框会抢焦点，不钉住的话面板会在用户点「是 / 好」的瞬间消失
   await api.quickSetPinned(true).catch(() => undefined);
   try {
     const result = el instanceof HTMLButtonElement ? await ui.withBusy(el, fn) : await fn();
@@ -1030,6 +1328,6 @@ async function run<T>(el: HTMLElement | null, fn: () => Promise<T>): Promise<T |
   } finally {
     busy = false;
     await api.quickSetPinned(false).catch(() => undefined);
-    await refresh();
+    await refresh(true);
   }
 }

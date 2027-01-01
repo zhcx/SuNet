@@ -639,6 +639,54 @@ test("quick window Escape dismisses inline confirm before hiding window", async 
   await page.waitForFunction(() => window.__test.calls.some((c) => c.cmd === "quick_hide"));
 });
 
+test("quick window inline node drawer switches nodes, preserves search focus, and closes on Escape", async (t) => {
+  const page = await openApp(t, "/quick.html");
+  await page.evaluate(() => {
+    window.__test.clashInstances = [{
+      id: "nas-1", name: "家里 NAS", kind: "remote", host: "192.168.1.50",
+      mixed_port: 7890, http_port: 0, socks_port: 0, rule_port: 7891, routing_mode: "mixed",
+      controller_url: "http://192.168.1.50:9090", has_secret: true, allow_insecure_http_lan: true,
+      sync_system_proxy: true, bypass: "", pinned_groups: ["Proxy"], pinned_nodes: ["HK-01"], is_active: true,
+    }];
+    window.__test.clashGroups = [{
+      name: "Proxy", type: "Selector", now: "HK-01", pinned: true,
+      nodes: [
+        { name: "HK-01", type: "Trojan", udp: true, delay_ms: 42, timed_out: false, pinned: true },
+        { name: "JP-Tokyo", type: "VLESS", udp: true, delay_ms: 68, timed_out: false, pinned: false },
+        { name: "SG-01", type: "VLESS", udp: true, delay_ms: 51, timed_out: false, pinned: false },
+        { name: "TW-01", type: "Trojan", udp: true, delay_ms: 75, timed_out: false, pinned: false },
+        { name: "US-01", type: "AnyTLS", udp: true, delay_ms: 158, timed_out: false, pinned: false },
+        { name: "DE-01", type: "Shadowsocks", udp: true, delay_ms: 280, timed_out: false, pinned: false },
+        { name: "UK-Timeout", type: "Hysteria2", udp: true, delay_ms: null, timed_out: true, pinned: false },
+      ],
+    }];
+    window.__test.state.clash_has_instance = true;
+    window.__test.state.clash_module_enabled = true;
+    window.__test.state.clash_enabled = true;
+    window.__test.state.clash_health = { instance_id: "nas-1", instance_name: "家里 NAS", status: "online", mode: "rule" };
+    window.__test.emit("sunet://quick-shown", null);
+  });
+  await page.waitForSelector("#q-cl-node-trigger");
+  await page.click("#q-cl-node-trigger");
+  await page.waitForSelector("#q-cl-node-search");
+  // 原地过滤：输入框不能丢失焦点，且列表只保留匹配项
+  await page.locator("#q-cl-node-search").fill("jp");
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "q-cl-node-search");
+  assert.equal(await page.locator(".cl-node-item").count(), 1);
+  // Escape 先收起节点抽屉，不直接隐藏快捷窗口
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator(".cl-node-drawer").count(), 0);
+  assert.equal(await page.evaluate(() => window.__test.calls.filter((c) => c.cmd === "quick_hide").length), 0);
+  // 再次展开并点击切换节点
+  await page.click("#q-cl-node-trigger");
+  await page.locator('.cl-node-item[data-pick-node="JP-Tokyo"]').click();
+  await page.waitForFunction(() =>
+    window.__test.calls.some((c) => c.cmd === "clash_select_proxy" && c.args.name === "JP-Tokyo"),
+  );
+  assert.equal(await page.locator(".cl-node-drawer").count(), 0);
+  assert.match(await page.locator("#q-cl-node-trigger").innerText(), /JP-Tokyo/);
+});
+
 test("clash-linked GFWList PAC displays as active Clash system proxy across views", async (t) => {
   const page = await openApp(t);
   await page.evaluate(() => {

@@ -13,28 +13,35 @@
   </head>
   <body>
     <div id="app">
-      <!-- 首帧骨架：形状与真实瓦片一致，避免弹出时"跳一下" -->
+      <!-- 首帧骨架：与新版快捷面板几何对齐，避免弹出时跳动 -->
       <div class="flyout">
         <div class="flyout-head" data-tauri-drag-region="deep">
           <span class="flyout-title"><span class="dot"></span>速网</span>
+          <div class="flyout-status">
+            <span class="q-status-pill">正在读取状态…</span>
+          </div>
           <span class="spacer"></span>
         </div>
-        <div class="flyout-status">
-          <span class="badge plain">正在读取状态…</span>
-        </div>
         <div class="flyout-body">
-          <div class="tile wide">
+          <div class="tile wide hero-proxy">
             <div class="tile-top">
               <span class="tile-icon"></span>
-              <span class="skeleton" style="width: 56px"></span>
+              <span class="skeleton" style="width: 72px"></span>
+              <span class="spacer"></span>
+              <span class="skeleton" style="width: 42px; height: 22px; border-radius: 999px"></span>
             </div>
-            <div class="skeleton" style="width: 70%"></div>
+            <div class="skeleton" style="width: 58%"></div>
           </div>
           <div class="tiles">
-            <div class="tile"><div class="skeleton" style="width: 60%"></div></div>
-            <div class="tile"><div class="skeleton" style="width: 60%"></div></div>
+            <div class="tile q-metric-tile"><div class="skeleton" style="width: 64%"></div><div class="skeleton" style="width: 48%"></div></div>
+            <div class="tile q-metric-tile"><div class="skeleton" style="width: 64%"></div><div class="skeleton" style="width: 70%"></div></div>
           </div>
-          <div class="tile wide"><div class="skeleton" style="width: 45%"></div></div>
+          <div class="skeleton" style="width: 40%; margin-top: 2px"></div>
+        </div>
+        <div class="flyout-foot">
+          <span class="skeleton" style="width: 56px; height: 24px"></span>
+          <span class="spacer"></span>
+          <span class="skeleton" style="width: 82px; height: 24px"></span>
         </div>
       </div>
     </div>
