@@ -13,8 +13,10 @@
 import { listen } from "@tauri-apps/api/event";
 import {
   api,
+  describeSystemProxy,
   errText,
   formatBytesRate,
+  isSunetPacUrl,
   proxyEndpoints,
   type AppStateView,
   type ClashMode,
@@ -62,11 +64,6 @@ function saveDismissedNotes(): void {
 function dismissNote(key: string): void {
   dismissedNotes.add(key);
   saveDismissedNotes();
-}
-
-function isSunetPacUrl(url: string | null | undefined): boolean {
-  const u = (url ?? "").trim().toLowerCase();
-  return u.startsWith("http://127.0.0.1:") && u.includes("/sunet-gfwlist.pac");
 }
 /** 面板本次显示的时刻：blur 收起要忽略弹出瞬间的加载/激活抖动 */
 let shownAt = Date.now();
@@ -235,9 +232,10 @@ interface View {
 function view(): View {
   const s = state!;
   const active = s.profiles.find((p) => p.id === s.active_profile_id);
+  const pxSummary = describeSystemProxy(s.proxy, s.clash_proxy_link);
   return {
     ro: !!s.read_only,
-    proxyOn: s.proxy.enable && !s.proxy.pac_present,
+    proxyOn: pxSummary.active,
     hostsOn: s.hosts.block_present && s.hosts.enabled_entries > 0,
     hostsNeedsWrite: !s.hosts.block_present || s.hosts_pending,
     dnsManual: !s.tray.dns_v4.includes("自动") || !s.tray.dns_v6.includes("自动"),
@@ -245,8 +243,12 @@ function view(): View {
   };
 }
 
-/** 生效状态标题：口径与主界面 / 托盘一致 —— 没有活动方案时按真实生效状态显示 */
+/** 生效状态标题：Clash 接管系统代理时优先直接展示 Clash 实例与分流模式，避免误显为「默认 · 直连」 */
 function effectiveHeadline(v: View): string {
+  const cl = state!.clash_proxy_link;
+  if (cl && (!v.active || v.active.is_builtin)) {
+    return `${cl.instance_name} · ${cl.mode_label}`;
+  }
   if (v.active) return v.active.name;
   return v.proxyOn || v.hostsOn || v.dnsManual ? "自定义设置" : "默认 · 直连";
 }
@@ -375,17 +377,18 @@ function notes(): string {
   }
   if (s.proxy.pac_present) {
     const pacUrl = s.proxy.autoconfig_url ?? "";
-    const isOurs = isSunetPacUrl(pacUrl);
-    const key = `pac:${pacUrl}`;
-    if (!dismissedNotes.has(key)) {
-      const text = isOurs
-        ? "当前正在使用 SuNet GFWList 分流（PAC）"
-        : "系统存在 PAC（AutoConfigURL），手动代理不生效";
-      out.push(`<div class="flyout-note ${isOurs ? "" : "warn"}" data-note-key="${esc(key)}">
-        <span class="grow">${text}</span>
-        <button type="button" class="sm" id="q-pac">详情</button>
-        ${noteCloseBtn(key)}
-      </div>`);
+    const isOurs = isSunetPacUrl(pacUrl) || !!s.clash_proxy_link?.is_pac;
+    // SuNet 自身的 Clash GFWList PAC 已在 Clash / 系统代理瓦片上清晰展示，不再弹冗余提示；
+    // 只有外部/第三方 PAC 才在这里提醒（且仍可一键忽略）
+    if (!isOurs) {
+      const key = `pac:${pacUrl}`;
+      if (!dismissedNotes.has(key)) {
+        out.push(`<div class="flyout-note warn" data-note-key="${esc(key)}">
+          <span class="grow">系统存在外部 PAC（AutoConfigURL），手动代理不生效</span>
+          <button type="button" class="sm" id="q-pac">详情</button>
+          ${noteCloseBtn(key)}
+        </div>`);
+      }
     }
   }
   return out.join("");
@@ -439,11 +442,15 @@ function tileClash(): string {
     ov?.groups.find((g) => g.type === "Selector") ??
     ov?.groups[0];
 
+  const linkedHere =
+    !!state.clash_proxy_link &&
+    (!ov || state.clash_proxy_link.instance_id === ov.instance.id);
   return `<div class="tile wide cl-quick-tile ${online ? "on" : ""}">
     <div class="tile-top">
       <span class="tile-icon">${ic("zap", 15)}</span>
       <span class="tile-name">${esc(name)}</span>
       <span class="badge plain ${online ? "ok" : "err"}" style="font-size:10.5px">${online ? "在线" : ov?.status === "auth_error" ? "Secret错" : "离线"}</span>
+      ${linkedHere ? `<span class="badge ok plain" style="font-size:10.5px">已联动</span>` : ""}
       <span class="spacer"></span>
       ${
         ov
@@ -524,16 +531,22 @@ function tileClash(): string {
 
 /** 代理瓦片：面板里的头号操作，用大号开关 + 一个通栏 */
 function tileProxy(v: View): string {
-  const rows = proxyRows(v);
-  const stateText = v.proxyOn
-    ? "所有遵循系统代理的应用都会走它"
-    : state!.proxy.pac_present
-      ? "当前由 PAC 接管"
-      : "应用直连，不经过代理";
+  const cl = state!.clash_proxy_link;
+  const rows = cl ? [] : proxyRows(v);
+  const stateText = cl
+    ? `由 Clash「${esc(cl.instance_name)}」联动（${esc(cl.mode_label)}）`
+    : v.proxyOn
+      ? "所有遵循系统代理的应用都会走它"
+      : state!.proxy.pac_present
+        ? isSunetPacUrl(state!.proxy.autoconfig_url)
+          ? "当前由 SuNet GFWList 分流 PAC 接管"
+          : "当前由外部 PAC 接管（手动代理不生效）"
+        : "应用直连，不经过代理";
   return `<div class="tile wide ${v.proxyOn ? "on" : ""}">
     <div class="tile-top">
       <span class="tile-icon">${ic("proxy", 15)}</span>
       <span class="tile-name">系统代理</span>
+      ${cl ? `<span class="badge ok plain" style="font-size:10.5px">Clash 联动</span>` : ""}
       <span class="spacer"></span>
       <label class="switch switch-lg" title="${os.PROXY_SWITCH_NOTICE}">
         <input type="checkbox" id="q-proxy" ${v.proxyOn ? "checked" : ""} ${
@@ -543,16 +556,21 @@ function tileProxy(v: View): string {
       </label>
     </div>
     ${
-      rows.length
-        ? rows
-            .map(
-              (r) =>
-                `<div class="tile-addr">${
-                  r.label ? `<span class="proto-tag">${esc(r.label)}</span>` : ""
-                }${esc(r.addr)}</div>`,
-            )
-            .join("")
-        : `<div class="tile-state">${stateText}</div>`
+      cl
+        ? `<div class="tile-addr"><span class="proto-tag">${esc(
+            cl.is_pac ? "GFWList" : cl.routing_mode === "rule_port" ? "规则" : "混合",
+          )}</span>${esc(cl.endpoint)}</div>
+          <div class="tile-state">${stateText}</div>`
+        : rows.length
+          ? rows
+              .map(
+                (r) =>
+                  `<div class="tile-addr">${
+                    r.label ? `<span class="proto-tag">${esc(r.label)}</span>` : ""
+                  }${esc(r.addr)}</div>`,
+              )
+              .join("")
+          : `<div class="tile-state">${stateText}</div>`
     }
   </div>`;
 }
@@ -817,10 +835,13 @@ function bind(): void {
     const wantOn = box.checked;
     if (!wantOn) {
       void run(box, async () => {
-        const r = await api.proxySet(
-          { enable: false, host: "", port: 0, bypass: "", force: false },
-          false,
-        );
+        const isClashLinked = !!state?.clash_proxy_link || isSunetPacUrl(state?.proxy.autoconfig_url);
+        const r = isClashLinked
+          ? await api.clashSyncSystemProxy(false)
+          : await api.proxySet(
+              { enable: false, host: "", port: 0, bypass: "", force: false },
+              false,
+            );
         if (r.ok) ui.toast("info", "系统代理已关闭", r.message);
         else flash(r.message, true);
       });

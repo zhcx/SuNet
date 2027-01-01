@@ -2,6 +2,7 @@
 
 import {
   api,
+  describeSystemProxy,
   errText,
   proxyEndpoints,
   type DnsPreset,
@@ -24,7 +25,9 @@ export async function renderProfiles(root: HTMLElement, ctx: TabCtx): Promise<vo
   ]);
   const readonly = !!ctx.state.read_only;
   const s = ctx.state;
-  const proxyOn = proxyView.state.enable && !proxyView.state.pac_present;
+  const cl = s.clash_proxy_link;
+  const pxSummary = describeSystemProxy(proxyView.state, cl);
+  const proxyOn = pxSummary.active;
   const hostsOn = s.hosts.block_present && s.hosts.enabled_entries > 0;
   const dnsManual =
     !s.tray.dns_v4.includes("自动") || !s.tray.dns_v6.includes("自动");
@@ -33,6 +36,12 @@ export async function renderProfiles(root: HTMLElement, ctx: TabCtx): Promise<vo
   const active =
     s.profiles.find((p) => p.id === s.active_profile_id) ??
     s.profiles.find((p) => p.is_builtin);
+  const effectiveLabel =
+    cl && (!active || active.is_builtin)
+      ? `Clash「${cl.instance_name}」（${cl.mode_label}）`
+      : active
+        ? active.name
+        : "未修改系统设置";
 
   // pi-lens-ignore: no-inner-html-js -- 动态内容均经 esc/ui.esc 转义后拼接（项目统一模板写法）
   root.innerHTML = `
@@ -41,7 +50,7 @@ export async function renderProfiles(root: HTMLElement, ctx: TabCtx): Promise<vo
         <div style="min-width:0;flex:1">
           <h2>${svg("shield", 17)}三层总览</h2>
           <p class="hint">
-            当前生效：<b>${active ? ui.esc(active.name) : "未修改系统设置"}</b>　·　
+            当前生效：<b>${ui.esc(effectiveLabel)}</b>　·　
             托盘图标<b>左键</b>可随时唤出快捷面板（${ui.esc(s.settings.shortcuts.clear_proxy.binding)} 切换直连 / 上一方案）
           </p>
         </div>
@@ -72,20 +81,22 @@ export async function renderProfiles(root: HTMLElement, ctx: TabCtx): Promise<vo
         </div>
 
         <div class="layer ${proxyOn ? "on" : ""}">
-          <div class="layer-head"><span class="i">${svg("proxy", 15)}</span>系统代理</div>
+          <div class="layer-head"><span class="i">${svg("proxy", 15)}</span>系统代理${cl ? ` <span class="badge ok plain" style="margin-left:auto;font-size:10.5px">Clash 联动</span>` : ""}</div>
           <div class="layer-state">${
-            proxyView.state.pac_present
-              ? "PAC 接管中（手动代理不生效）"
-              : proxyOn
-                ? // 逐协议列出：两平台的三个协议都互相独立，可以同时开着且各指一个地址，
-                  // 只报 `server`（第一个开着的）会漏掉另外两个
-                  proxyEndpoints(proxyView.state)
-                    .map(
-                      (r) =>
-                        `<div>${r.label ? `<span class="proto-tag">${ui.esc(r.label)}</span>` : ""}${ui.esc(r.addr)}</div>`,
-                    )
-                    .join("") || "已开启，未填地址"
-                : "已关闭"
+            cl
+              ? `<div><span class="proto-tag">${ui.esc(cl.is_pac ? "GFWList" : cl.routing_mode === "rule_port" ? "规则" : "混合")}</span>${ui.esc(cl.endpoint)}</div><div class="faint" style="font-size:11.5px">由「${ui.esc(cl.instance_name)}」接管（${ui.esc(cl.mode_label)}）</div>`
+              : pxSummary.externalPac
+                ? "外部 PAC 接管中（手动代理不生效）"
+                : proxyOn
+                  ? // 逐协议列出：两平台的三个协议都互相独立，可以同时开着且各指一个地址，
+                    // 只报 `server`（第一个开着的）会漏掉另外两个
+                    proxyEndpoints(proxyView.state)
+                      .map(
+                        (r) =>
+                          `<div>${r.label ? `<span class="proto-tag">${ui.esc(r.label)}</span>` : ""}${ui.esc(r.addr)}</div>`,
+                      )
+                      .join("") || "已开启，未填地址"
+                  : "已关闭"
           }</div>
           <div class="layer-foot">
             <label class="switch">
@@ -93,9 +104,9 @@ export async function renderProfiles(root: HTMLElement, ctx: TabCtx): Promise<vo
                 readonly ? "disabled" : ""
               } />
               <span class="track"></span>
-              <span class="sub">${proxyOn ? "跟随系统" : "不接管"}</span>
+              <span class="sub">${cl ? "Clash 联动" : proxyOn ? "跟随系统" : "不接管"}</span>
             </label>
-            <div class="actions"><button class="sm" id="pf-proxy-go">${svg("gear", 13)}配置</button></div>
+            <div class="actions"><button class="sm" id="pf-proxy-go">${svg("gear", 13)}${cl ? "查看" : "配置"}</button></div>
           </div>
         </div>
 
@@ -281,18 +292,21 @@ export async function renderProfiles(root: HTMLElement, ctx: TabCtx): Promise<vo
     const ep = (host: string, port: number) =>
       host.trim() && port > 0 ? { host: host.trim(), port } : undefined;
     try {
-      const r = await api.proxySet(
-        {
-          enable: wantOn,
-          host: active?.proxy_host ?? "",
-          port: active?.proxy_port ?? 0,
-          https: ep(active?.proxy_https_host ?? "", active?.proxy_https_port ?? 0),
-          socks: ep(active?.proxy_socks_host ?? "", active?.proxy_socks_port ?? 0),
-          bypass: active?.proxy_bypass ?? "",
-          force: false,
-        },
-        ctx.state.settings.proxy_probe_before_enable,
-      );
+      const r =
+        !wantOn && ctx.state.clash_proxy_link
+          ? await api.clashSyncSystemProxy(false)
+          : await api.proxySet(
+              {
+                enable: wantOn,
+                host: active?.proxy_host ?? "",
+                port: active?.proxy_port ?? 0,
+                https: ep(active?.proxy_https_host ?? "", active?.proxy_https_port ?? 0),
+                socks: ep(active?.proxy_socks_host ?? "", active?.proxy_socks_port ?? 0),
+                bypass: active?.proxy_bypass ?? "",
+                force: false,
+              },
+              ctx.state.settings.proxy_probe_before_enable,
+            );
       if (!r.ok) {
         box.checked = !wantOn;
   // pi-lens-ignore: no-inner-html-js -- 动态内容均经 esc/ui.esc 转义后拼接（项目统一模板写法）

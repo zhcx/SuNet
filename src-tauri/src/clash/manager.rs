@@ -963,6 +963,45 @@ fn clear_sunet_pac_if_active() -> bool {
     is_ours
 }
 
+/// 系统代理当前是否由某个 Clash 实例（混合端口 / 规则端口 / SuNet GFWList PAC）联动接管
+#[derive(serde::Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct ClashProxyLink {
+    pub instance_id: String,
+    pub instance_name: String,
+    /// "mixed" | "rule_port" | "gfwlist_pac"
+    pub routing_mode: String,
+    /// "混合端口" | "规则端口" | "GFWList 分流"
+    pub mode_label: String,
+    pub endpoint: String,
+    pub is_pac: bool,
+}
+
+fn routing_mode_label(mode: &str) -> &'static str {
+    match mode {
+        "rule_port" => "规则端口",
+        "gfwlist_pac" => "GFWList 分流",
+        _ => "混合端口",
+    }
+}
+
+fn matched_clash_port(
+    cur: &crate::os::system_proxy::ProxyState,
+    inst: &ClashInstance,
+) -> Option<u16> {
+    let inst_ports = [inst.mixed_port, inst.rule_port, inst.http_port, inst.socks_port];
+    let match_one = |raw: &str| {
+        crate::os::proxy_addr::parse(raw).and_then(|(h, p)| {
+            (h.eq_ignore_ascii_case(&inst.host) && p > 0 && inst_ports.contains(&p)).then_some(p)
+        })
+    };
+    cur.http_proxy
+        .as_deref()
+        .and_then(match_one)
+        .or_else(|| cur.https_proxy.as_deref().and_then(match_one))
+        .or_else(|| cur.socks_proxy.as_deref().and_then(match_one))
+        .or_else(|| (!cur.server.contains('=')).then_some(cur.server.as_str()).and_then(match_one))
+}
+
 fn is_clash_owned_proxy(cur: &crate::os::system_proxy::ProxyState, inst: &ClashInstance) -> bool {
     if cur
         .autoconfig_url
@@ -974,16 +1013,76 @@ fn is_clash_owned_proxy(cur: &crate::os::system_proxy::ProxyState, inst: &ClashI
     if !cur.enable {
         return false;
     }
-    let inst_ports = [inst.mixed_port, inst.rule_port, inst.http_port, inst.socks_port];
-    let matches_endpoint = |raw: &str| {
-        crate::os::proxy_addr::parse(raw).is_some_and(|(h, p)| {
-            h.eq_ignore_ascii_case(&inst.host) && p > 0 && inst_ports.contains(&p)
+    matched_clash_port(cur, inst).is_some()
+}
+
+/// 识别当前系统代理是否正由 Clash 实例接管（含混合端口、规则端口与 SuNet 回环 GFWList PAC），
+/// 供主界面底栏、快捷小窗、方案总览、代理页、Clash 页与托盘共用同一口径。
+pub fn active_clash_proxy_link(
+    cfg: &crate::config::Config,
+    cur: &crate::os::system_proxy::ProxyState,
+) -> Option<ClashProxyLink> {
+    if !cfg.clash.is_enabled() || cfg.clash.instances.is_empty() {
+        return None;
+    }
+    let is_sunet_pac = cur
+        .pac_present
+        && cur
+            .autoconfig_url
+            .as_deref()
+            .is_some_and(pac_server::is_sunet_pac_url);
+    if is_sunet_pac {
+        let inst = cfg
+            .clash
+            .active_instance()
+            .or_else(|| cfg.clash.instances.first())?;
+        let pac_ep = pac_server::status().target_endpoint;
+        let port = effective_rule_port(inst);
+        let endpoint = if !pac_ep.trim().is_empty() {
+            pac_ep
+        } else if port > 0 {
+            crate::os::proxy_addr::format(&inst.host, port)
+        } else {
+            inst.host.clone()
+        };
+        return Some(ClashProxyLink {
+            instance_id: inst.id.clone(),
+            instance_name: inst.name.clone(),
+            routing_mode: "gfwlist_pac".into(),
+            mode_label: routing_mode_label("gfwlist_pac").into(),
+            endpoint,
+            is_pac: true,
+        });
+    }
+    if !cur.enable || cur.pac_present {
+        return None;
+    }
+    let check_inst = |inst: &ClashInstance| {
+        let port = matched_clash_port(cur, inst)?;
+        let norm_mode = normalize_routing_mode(&inst.routing_mode);
+        let routing_mode = if inst.rule_port > 0
+            && port == inst.rule_port
+            && (inst.mixed_port != inst.rule_port || norm_mode == "rule_port")
+        {
+            "rule_port"
+        } else {
+            "mixed"
+        };
+        Some(ClashProxyLink {
+            instance_id: inst.id.clone(),
+            instance_name: inst.name.clone(),
+            routing_mode: routing_mode.into(),
+            mode_label: routing_mode_label(routing_mode).into(),
+            endpoint: crate::os::proxy_addr::format(&inst.host, port),
+            is_pac: false,
         })
     };
-    cur.http_proxy.as_deref().is_some_and(matches_endpoint)
-        || cur.https_proxy.as_deref().is_some_and(matches_endpoint)
-        || cur.socks_proxy.as_deref().is_some_and(matches_endpoint)
-        || (!cur.server.contains('=') && matches_endpoint(&cur.server))
+    if let Some(active) = cfg.clash.active_instance() {
+        if let Some(link) = check_inst(active) {
+            return Some(link);
+        }
+    }
+    cfg.clash.instances.iter().find_map(check_inst)
 }
 
 /// 在 Clash 接管系统代理前，记录用户原本生效的系统代理（跳过 Clash 自身地址与 SuNet PAC）
@@ -1396,5 +1495,66 @@ mod tests {
         nas_proxy.enable = false;
         cfg.clash.pre_clash_proxy = None;
         assert_eq!(pre_clash_proxy_label(&cfg), None);
+    }
+
+    #[test]
+    fn active_clash_proxy_link_identifies_mixed_rule_and_gfwlist_pac() {
+        let inst = ClashInstance {
+            id: "local-mihomo".into(),
+            name: "内置 Mihomo".into(),
+            host: "127.0.0.1".into(),
+            mixed_port: 7897,
+            rule_port: 7898,
+            routing_mode: "mixed".into(),
+            ..Default::default()
+        };
+        let mut cfg = crate::config::Config::default();
+        cfg.clash.enabled = Some(true);
+        cfg.clash.active_instance_id = Some(inst.id.clone());
+        cfg.clash.instances.push(inst);
+
+        let mixed = crate::os::system_proxy::ProxyState {
+            enable: true,
+            server: "127.0.0.1:7897".into(),
+            http_proxy: Some("127.0.0.1:7897".into()),
+            ..Default::default()
+        };
+        let link_m = active_clash_proxy_link(&cfg, &mixed).unwrap();
+        assert_eq!(link_m.routing_mode, "mixed");
+        assert!(!link_m.is_pac);
+        assert_eq!(link_m.endpoint, "127.0.0.1:7897");
+
+        let rule = crate::os::system_proxy::ProxyState {
+            enable: true,
+            server: "127.0.0.1:7898".into(),
+            http_proxy: Some("127.0.0.1:7898".into()),
+            ..Default::default()
+        };
+        let link_r = active_clash_proxy_link(&cfg, &rule).unwrap();
+        assert_eq!(link_r.routing_mode, "rule_port");
+        assert_eq!(link_r.mode_label, "规则端口");
+
+        let pac = crate::os::system_proxy::ProxyState {
+            enable: false,
+            pac_present: true,
+            autoconfig_url: Some("http://127.0.0.1:51788/sunet-gfwlist.pac".into()),
+            ..Default::default()
+        };
+        let link_p = active_clash_proxy_link(&cfg, &pac).unwrap();
+        assert_eq!(link_p.routing_mode, "gfwlist_pac");
+        assert!(link_p.is_pac);
+
+        // 第三方 PAC 不归属 Clash
+        let corp_pac = crate::os::system_proxy::ProxyState {
+            enable: false,
+            pac_present: true,
+            autoconfig_url: Some("https://corp.example.com/proxy.pac".into()),
+            ..Default::default()
+        };
+        assert!(active_clash_proxy_link(&cfg, &corp_pac).is_none());
+
+        // 模块停用时不归属 Clash
+        cfg.clash.enabled = Some(false);
+        assert!(active_clash_proxy_link(&cfg, &mixed).is_none());
     }
 }

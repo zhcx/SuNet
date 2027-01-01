@@ -639,6 +639,67 @@ test("quick window Escape dismisses inline confirm before hiding window", async 
   await page.waitForFunction(() => window.__test.calls.some((c) => c.cmd === "quick_hide"));
 });
 
+test("clash-linked GFWList PAC displays as active Clash system proxy across views", async (t) => {
+  const page = await openApp(t);
+  await page.evaluate(() => {
+    window.__test.state.clash_enabled = true;
+    window.__test.state.clash_module_enabled = true;
+    window.__test.proxy.enable = false;
+    window.__test.proxy.pac_present = true;
+    window.__test.proxy.autoconfig_url = "http://127.0.0.1:51788/sunet-gfwlist.pac";
+    window.__test.state.clash_proxy_link = {
+      instance_id: "local-mihomo",
+      instance_name: "内置 Mihomo",
+      routing_mode: "gfwlist_pac",
+      mode_label: "GFWList 分流",
+      endpoint: "127.0.0.1:7897",
+      is_pac: true,
+    };
+    window.__test.emit("sunet://report", { ok: true, steps: [], rolled_back: false, recovery_required: false, message: "ok", prompted: false });
+  });
+  await page.waitForFunction(() =>
+    (document.querySelector("#status-proxy")?.textContent || "").includes("Clash · GFWList"),
+  );
+  assert.match(await page.locator("#status-proxy").getAttribute("class"), /\bon\b/);
+
+  // 方案总览页：不再误显「默认 · 直连」或「PAC 接管中」
+  await page.waitForFunction(() =>
+    (document.querySelector("#view")?.textContent || "").includes("Clash「内置 Mihomo」（GFWList 分流）"),
+  );
+  assert.equal(await page.locator("#pf-proxy-switch").isChecked(), true);
+
+  // 系统代理页：显示 Clash 接管横幅与运行中状态
+  await page.getByRole("tab", { name: "代理", exact: true }).click();
+  await page.waitForFunction(() =>
+    (document.querySelector("#px-state")?.textContent || "").includes("Clash「内置 Mihomo」"),
+  );
+  assert.match(await page.locator("#px-pac").innerText(), /SuNet GFWList 分流 PAC/);
+
+  // 快捷面板：头条、开关与卡片都明确归属 Clash，且不弹多余 PAC 警告
+  const quick = await openApp(t, "/quick.html");
+  await quick.evaluate(() => {
+    window.__test.state.clash_enabled = true;
+    window.__test.state.clash_module_enabled = true;
+    window.__test.proxy.enable = false;
+    window.__test.proxy.pac_present = true;
+    window.__test.proxy.autoconfig_url = "http://127.0.0.1:51788/sunet-gfwlist.pac";
+    window.__test.state.clash_proxy_link = {
+      instance_id: "local-mihomo",
+      instance_name: "内置 Mihomo",
+      routing_mode: "gfwlist_pac",
+      mode_label: "GFWList 分流",
+      endpoint: "127.0.0.1:7897",
+      is_pac: true,
+    };
+    window.__test.emit("sunet://refresh", null);
+  });
+  await quick.waitForFunction(() =>
+    (document.querySelector(".flyout-status")?.textContent || "").includes("内置 Mihomo · GFWList 分流"),
+  );
+  assert.equal(await quick.locator("#q-proxy").isChecked(), true);
+  assert.equal(await quick.locator(".flyout-note").count(), 0);
+});
+
 test("logs scroll to latest rows after tab mounts", async (t) => {
   const page = await openApp(t);
   await page.getByRole("tab", { name: "日志", exact: true }).click();

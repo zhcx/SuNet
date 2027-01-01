@@ -77,6 +77,104 @@ export interface ProxyEndpoint {
   port: number;
 }
 
+/** 系统代理当前是否由某个 Clash 实例（混合 / 规则 / SuNet GFWList PAC）联动接管 */
+export interface ClashProxyLink {
+  instance_id: string;
+  instance_name: string;
+  routing_mode: ClashRoutingMode;
+  mode_label: string;
+  endpoint: string;
+  is_pac: boolean;
+}
+
+export function isSunetPacUrl(url: string | null | undefined): boolean {
+  const u = (url ?? "").trim().toLowerCase();
+  return u.startsWith("http://127.0.0.1:") && u.includes("/sunet-gfwlist.pac");
+}
+
+export interface SystemProxySummary {
+  /** 是否处于真实生效状态（含 Clash GFWList PAC） */
+  active: boolean;
+  /** 是否由 Clash 联动接管 */
+  byClash: boolean;
+  /** 是否为外部/第三方 PAC */
+  externalPac: boolean;
+  /** 底栏短文本 */
+  barText: string;
+  /** hover 提示 */
+  title: string;
+  /** 样式状态 */
+  tone: "on" | "warn" | "faint";
+}
+
+/** 统一描述当前系统代理归属与状态，供底栏、快捷小窗、方案总览与代理页共用 */
+export function describeSystemProxy(
+  st: ProxyState,
+  link?: ClashProxyLink | null,
+): SystemProxySummary {
+  if (link) {
+    const shortMode =
+      link.routing_mode === "gfwlist_pac"
+        ? "GFWList"
+        : link.routing_mode === "rule_port"
+          ? "规则"
+          : "混合";
+    return {
+      active: true,
+      byClash: true,
+      externalPac: false,
+      barText: link.is_pac
+        ? `代理 Clash · ${shortMode}`
+        : `代理 Clash · ${shortMode} ${link.endpoint}`,
+      title: `由 Clash「${link.instance_name}」联动接管（${link.mode_label} → ${link.endpoint}）`,
+      tone: "on",
+    };
+  }
+  if (st.pac_present) {
+    if (isSunetPacUrl(st.autoconfig_url)) {
+      return {
+        active: true,
+        byClash: true,
+        externalPac: false,
+        barText: "代理 GFWList PAC",
+        title: "SuNet GFWList 分流 PAC 接管中",
+        tone: "on",
+      };
+    }
+    return {
+      active: false,
+      byClash: false,
+      externalPac: true,
+      barText: "代理 外部 PAC 接管",
+      title: st.autoconfig_url ? `外部 PAC：${st.autoconfig_url}` : "外部 PAC 接管中，手动代理不生效",
+      tone: "warn",
+    };
+  }
+  if (st.enable) {
+    const endpoints = proxyEndpoints(st);
+    const summary =
+      endpoints.length === 1 && endpoints[0].addr.length <= 48
+        ? `${endpoints[0].label} ${endpoints[0].addr}`
+        : endpoints.map((e) => e.label).join(" / ") || "已开启";
+    return {
+      active: true,
+      byClash: false,
+      externalPac: false,
+      barText: `代理 ${summary}`,
+      title: endpoints.map((e) => `${e.label} ${e.addr}`).join("\n") || "系统代理已开启",
+      tone: "on",
+    };
+  }
+  return {
+    active: false,
+    byClash: false,
+    externalPac: false,
+    barText: "代理 关闭",
+    title: "去代理页",
+    tone: "faint",
+  };
+}
+
 /**
  * 开着的协议 → `{label, addr}`，顺序固定 HTTP → HTTPS → SOCKS（与系统设置一致）。
  *
@@ -419,6 +517,7 @@ export interface AppStateView {
   clash_enabled?: boolean;
   clash_has_instance?: boolean;
   clash_prev_proxy_label?: string | null;
+  clash_proxy_link?: ClashProxyLink | null;
   clash_health?: ClashHealthSnapshot;
 }
 

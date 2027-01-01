@@ -2281,6 +2281,16 @@ export async function renderClash(root: HTMLElement, ctx: TabCtx): Promise<void>
                 .join("")}
             </select>
             <span id="cl-status-slot">${statusBadge(effectiveHealth)}</span>
+            ${(() => {
+              const link = ctx.state.clash_proxy_link;
+              if (link && link.instance_id === active?.id) {
+                return `<span class="badge ok plain" title="当前系统代理已由本实例联动接管：${ui.esc(link.endpoint)}">系统代理已联动 · ${ui.esc(link.mode_label)}</span>`;
+              }
+              if (link) {
+                return `<span class="badge warn plain" title="当前系统代理由另一实例「${ui.esc(link.instance_name)}」接管">代理由 ${ui.esc(link.instance_name)} 接管</span>`;
+              }
+              return `<span class="badge plain" title="当前系统代理未指向 Clash">系统代理未联动</span>`;
+            })()}
             ${overview?.status === "online" && overview?.version?.version ? `<span class="badge plain">${ui.esc(overview.version.version)}</span>` : ""}
             <label class="cl-module-toggle" title="关闭后快捷窗口与托盘隐藏所有 Clash 信息，并停止内置内核（保留配置）">
               <input type="checkbox" id="cl-module-toggle" ${ctx.state.clash_module_enabled ? "checked" : ""} ${readonly ? "disabled" : ""} /> 启用模块
@@ -2324,7 +2334,12 @@ export async function renderClash(root: HTMLElement, ctx: TabCtx): Promise<void>
 
         <div class="cl-hero-row">
           <div class="actions" style="flex-wrap:wrap">
-            <button type="button" class="primary" id="cl-sync-proxy" ${readonly ? "disabled" : ""}>联动系统代理</button>
+            ${(() => {
+              const link = ctx.state.clash_proxy_link;
+              const curRoute = active?.routing_mode ?? "mixed";
+              const isSyncedHere = !!link && link.instance_id === active?.id && link.routing_mode === curRoute;
+              return `<button type="button" class="${isSyncedHere ? "" : "primary"}" id="cl-sync-proxy" ${readonly ? "disabled" : ""}>${isSyncedHere ? "重新同步系统代理" : "联动系统代理"}</button>`;
+            })()}
             ${
               overview?.prev_proxy_label || ctx.state.clash_prev_proxy_label
                 ? `<button type="button" id="cl-restore-prev" ${readonly ? "disabled" : ""} title="一键切回 Clash 接管前的系统代理：${ui.esc(overview?.prev_proxy_label ?? ctx.state.clash_prev_proxy_label ?? "")}">恢复原代理</button>`

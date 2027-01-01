@@ -40,6 +40,9 @@ pub struct TrayStatus {
     /// Clash 简短摘要（仅配置了实例时有值，例如 "Clash 规则" / "Clash 离线"）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clash: Option<String>,
+    /// 系统代理正由 Clash 接管时的归属标签（如 "Clash · GFWList 分流"）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clash_proxy_headline: Option<String>,
 }
 
 pub struct TrayHandles {
@@ -808,10 +811,14 @@ pub fn status_with(
     proxy: Option<ProxyState>,
 ) -> TrayStatus {
     let mut out = TrayStatus::default();
+    let mut clash_link: Option<crate::clash::manager::ClashProxyLink> = None;
     if let Some(state) = app.try_state::<SharedState>() {
         if let Ok(cfg) = state.cfg_clone() {
             out.profile_name = cfg.active_profile().map(|p| p.name.clone());
             out.autostart_enabled = cfg.settings.autostart.enabled;
+            if let Some(ref p) = proxy {
+                clash_link = crate::clash::manager::active_clash_proxy_link(&cfg, p);
+            }
             if cfg.clash.is_enabled() && !cfg.clash.instances.is_empty() {
                 if let Ok(cl) = state.clash.lock() {
                     out.clash = Some(match cl.health.status.as_str() {
@@ -846,12 +853,34 @@ pub fn status_with(
     out.hosts_count = hosts_enabled_entries;
     match proxy {
         Some(p) => {
-            out.proxy_on = p.is_on();
-            out.proxy = proxy_label(&p);
+            if let Some(ref link) = clash_link {
+                out.proxy_on = true;
+                out.proxy = proxy_label_with_clash(&p, Some(link));
+                out.clash_proxy_headline = Some(format!("{} · {}", link.instance_name, link.mode_label));
+            } else {
+                out.proxy_on = p.is_on();
+                out.proxy = proxy_label(&p);
+            }
         }
         None => out.proxy = "代理 未知".into(),
     }
     out
+}
+
+fn proxy_label_with_clash(
+    p: &system_proxy::ProxyState,
+    link: Option<&crate::clash::manager::ClashProxyLink>,
+) -> String {
+    let Some(link) = link else {
+        return proxy_label(p);
+    };
+    if link.is_pac {
+        return format!("代理 Clash({})", link.mode_label);
+    }
+    match system_proxy::parse_server(&link.endpoint) {
+        Some((_, port)) => format!("代理 Clash({}:***:{port})", link.mode_label),
+        None => format!("代理 Clash({})", link.mode_label),
+    }
 }
 
 /// 托盘/菜单里的代理摘要（纯函数，便于单测）。
@@ -986,6 +1015,11 @@ pub fn refresh_dns_summary(app: &AppHandle) -> bool {
 ///      DNS 手动）→ 「自定义设置」——这些是用户手动改过的，不能再报「未启用方案」；
 ///   3. 都没有 → 回落内置直连（它本身就是真实生效状态）。
 fn effective_headline(s: &TrayStatus) -> String {
+    if let Some(ref cl) = s.clash_proxy_headline {
+        if matches!(s.profile_name.as_deref(), None | Some("默认 · 直连")) {
+            return cl.clone();
+        }
+    }
     if let Some(name) = s.profile_name.as_ref() {
         return name.clone();
     }
@@ -1117,6 +1151,29 @@ mod tests {
             ..state
         };
         assert_eq!(proxy_label(&off), "代理 关闭");
+
+        let link_pac = crate::clash::manager::ClashProxyLink {
+            instance_id: "local-mihomo".into(),
+            instance_name: "内置 Mihomo".into(),
+            routing_mode: "gfwlist_pac".into(),
+            mode_label: "GFWList 分流".into(),
+            endpoint: "127.0.0.1:7897".into(),
+            is_pac: true,
+        };
+        assert_eq!(
+            proxy_label_with_clash(&pac, Some(&link_pac)),
+            "代理 Clash(GFWList 分流)"
+        );
+        let link_mixed = crate::clash::manager::ClashProxyLink {
+            routing_mode: "mixed".into(),
+            mode_label: "混合端口".into(),
+            is_pac: false,
+            ..link_pac
+        };
+        assert_eq!(
+            proxy_label_with_clash(&one, Some(&link_mixed)),
+            "代理 Clash(混合端口:***:7897)"
+        );
     }
 
     /// 本机 macOS 实测的屏（Retina，scale = 2，菜单栏 33 点、Dock 在底部 55 点）：

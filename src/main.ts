@@ -1,7 +1,7 @@
 // 速网 SuNet 前端入口：外壳、路由、状态栏、事件桥
 
 import { listen } from "@tauri-apps/api/event";
-import { api, errText, proxyEndpoints, type AppStateView, type Settings } from "./api";
+import { api, describeSystemProxy, errText, type AppStateView, type Settings } from "./api";
 import * as ui from "./ui";
 import { initAccent, initTheme, onThemeChange } from "./theme";
 import { icon } from "./icons";
@@ -213,7 +213,6 @@ function renderFooter(): void {
   if (!state) return;
   const t = state.tray;
   const hostsOn = state.hosts.block_present && state.hosts.enabled_entries > 0;
-  const proxyOn = state.proxy.enable && !state.proxy.pac_present;
 
   const clashStatus = document.getElementById("status-clash");
   if (clashStatus) {
@@ -250,18 +249,13 @@ function renderFooter(): void {
   hosts.onclick = () => void navigate("hosts");
 
   const proxy = h("status-proxy");
-  const endpoints = proxyEndpoints(state.proxy);
-  const summary = endpoints.length === 1 && endpoints[0].addr.length <= 48
-    ? `${endpoints[0].label} ${endpoints[0].addr}`
-    : endpoints.map((e) => e.label).join(" / ") || "已开启";
+  const pxSummary = describeSystemProxy(state.proxy, state.clash_proxy_link);
   // 底栏只给摘要，完整地址放在提示和代理页，不能由原始分段串撑高整栏。
   proxy.innerHTML = ic("proxy", 14);
-  proxy.append(document.createTextNode(proxyOn ? `代理 ${summary}` : state.proxy.pac_present ? "代理 PAC 接管" : "代理 关闭"));
-  proxy.title = proxyOn
-    ? endpoints.map((e) => `${e.label} ${e.addr}`).join("\n")
-    : "去代理页";
-  proxy.className = `status-item ${proxyOn ? "on" : state.proxy.pac_present ? "warn" : "faint"}`;
-  proxy.onclick = () => void navigate("proxy");
+  proxy.append(document.createTextNode(pxSummary.barText));
+  proxy.title = pxSummary.title;
+  proxy.className = `status-item ${pxSummary.tone}`;
+  proxy.onclick = () => void navigate(pxSummary.byClash ? "clash" : "proxy");
 
   const dns = h("status-dns");
   dns.innerHTML = `${ic("dns", 14)}${t.dns_v4} · ${t.dns_v6}`;
