@@ -489,6 +489,7 @@ mod tests {
                     timed_out: false,
                     pinned: false,
                     udp: true,
+                    history_ms: vec![42],
                 }],
             },
         ];

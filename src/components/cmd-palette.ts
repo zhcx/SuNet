@@ -22,7 +22,7 @@ export function closeCommandPalette(): void {
 
 export function openCommandPalette(
   actions: PaletteAction[],
-  onTraceDomain: (domain: string) => void | Promise<void>,
+  onTraceDomain?: (domain: string) => void | Promise<void>,
 ): void {
   if (overlay) {
     closeCommandPalette();
@@ -54,10 +54,13 @@ export function openCommandPalette(
           `${a.label} ${a.hint ?? ""} ${a.keywords ?? ""}`.toLowerCase().includes(q),
         )
       : actions;
-    // 用户输入类似域名时，置顶提供「四层分流透视」直达项
+    // 用户输入类似域名时，仅在 Clash 模块启用时置顶提供「四层分流透视」直达项
     const looksLikeDomain =
-      q.length >= 3 && !q.includes(" ") && (q.includes(".") || q === "localhost");
-    if (looksLikeDomain) {
+      !!onTraceDomain &&
+      q.length >= 3 &&
+      !q.includes(" ") &&
+      (q.includes(".") || q === "localhost");
+    if (looksLikeDomain && onTraceDomain) {
       const domain = query.trim();
       return [
         {

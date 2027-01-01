@@ -14,7 +14,7 @@ const SHA256_K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-/// 流式零依赖 SHA-256（供 netopt 脚本校验与本机 Mihomo 二进制校验共用）
+/// 流式零依赖 SHA-256（供本机 Mihomo 二进制与在线更新校验使用）
 pub struct Sha256 {
     h: [u32; 8],
     buf: [u8; 64],
@@ -134,12 +134,6 @@ impl Sha256 {
         h[6] = h[6].wrapping_add(g);
         h[7] = h[7].wrapping_add(hh);
     }
-}
-
-pub fn sha256_hex(data: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(data);
-    h.finalize_hex()
 }
 
 pub fn sha256_file_hex(path: &Path) -> std::io::Result<String> {

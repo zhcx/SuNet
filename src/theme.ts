@@ -42,7 +42,7 @@ export function currentMode(): ThemeMode {
 
 const ICON_SUN = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4"/></svg>`;
 const ICON_MOON = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>`;
-const ICON_AUTO = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 3v18M3 12h18"/></svg>`;
+const ICON_AUTO = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor" stroke="none"/></svg>`;
 
 function iconFor(mode: ThemeMode): string {
   if (mode === "light") return ICON_SUN;
@@ -85,11 +85,11 @@ export function onThemeChange(fn: (mode: ThemeMode) => void): void {
 export type AccentPreset = "blue" | "amber" | "emerald" | "violet" | "rose";
 
 export const ACCENT_PRESETS: readonly { id: AccentPreset; name: string; swatch: string }[] = [
-  { id: "blue", name: "晴空蓝", swatch: "#316bf5" },
-  { id: "amber", name: "琥珀金", swatch: "#eb981c" },
-  { id: "emerald", name: "翡翠绿", swatch: "#149d68" },
-  { id: "violet", name: "星云紫", swatch: "#7357f2" },
-  { id: "rose", name: "珊瑚粉", swatch: "#e0466c" },
+  { id: "blue", name: "晴空蓝", swatch: "#3e6bf0" },
+  { id: "amber", name: "琥珀金", swatch: "#d9860f" },
+  { id: "emerald", name: "翡翠绿", swatch: "#0f8f62" },
+  { id: "violet", name: "星云紫", swatch: "#6c4fe0" },
+  { id: "rose", name: "珊瑚粉", swatch: "#d93b63" },
 ];
 
 const ACCENT_KEY = "sunet.accent";

@@ -322,17 +322,24 @@ fn from_mac_exceptions(list: &[String]) -> String {
 // 服务列表
 // ---------------------------------------------------------------------------
 
-/// 所有未停用的网络服务（`*` 前缀 = 已停用）
-fn active_services() -> Result<Vec<String>> {
-    let text = net::networksetup(&["-listallnetworkservices".to_string()])?;
-    let list: Vec<String> = text
-        .lines()
+/// 从 `networksetup -listallnetworkservices` 文本解析可写入代理的活动服务：
+/// 排除 `*` 停用项、说明行以及已知 VPN/TUN 虚拟隧道服务（否则某个拒绝 `-setwebproxy`
+/// 的 VPN 服务会导致 `proxy_multi::run_services` 整体回滚，连 Wi-Fi 也无法切换代理）。
+fn parse_active_services(text: &str) -> Vec<String> {
+    text.lines()
         .map(|l| l.trim())
         .filter(|l| !l.is_empty())
         .filter(|l| !l.starts_with('*'))
         .filter(|l| !l.starts_with("An asterisk"))
+        .filter(|l| !dns_client::is_virtual_tunnel(l, ""))
         .map(|l| l.to_string())
-        .collect();
+        .collect()
+}
+
+/// 所有未停用且非虚拟隧道的网络服务（`*` 前缀 = 已停用）
+fn active_services() -> Result<Vec<String>> {
+    let text = net::networksetup(&["-listallnetworkservices".to_string()])?;
+    let list = parse_active_services(&text);
     if list.is_empty() {
         return Err(AppError::coded(E3003).with_detail("没有可用的网络服务"));
     }
@@ -649,7 +656,7 @@ pub fn restore(state: &ProxyState) -> Result<()> {
         let mut first_err = None;
         // 逆序还原：与执行顺序相反，逐服务记录每条结果（阶段 2）
         for p in prev.iter().rev() {
-            if let Err(e) = write_service_full(&p) {
+            if let Err(e) = write_service_full(p) {
                 log::warn!(target: "proxy", "还原服务 {} 失败：{e}", p.service);
                 if first_err.is_none() {
                     first_err = Some(e);
@@ -1217,6 +1224,23 @@ mod tests {
         // 没有端口 / 没有地址：原样返回，不编一个 0
         assert_eq!(join_host_port(Some("::1".into()), None), "::1");
         assert_eq!(join_host_port(None, Some("7890".into())), "");
+    }
+
+    #[test]
+    fn parse_active_services_skips_disabled_and_vpn_tunnels() {
+        let text = "\
+An asterisk (*) denotes that a network service is disabled.
+Wi-Fi
+*Thunderbolt Bridge
+Meta Tunnel
+Tailscale
+WireGuard
+Built-in Ethernet
+";
+        assert_eq!(
+            parse_active_services(text),
+            vec!["Wi-Fi".to_string(), "Built-in Ethernet".to_string()]
+        );
     }
 
     #[test]

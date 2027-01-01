@@ -216,12 +216,99 @@ pub fn client_for(inst: &ClashInstance) -> Result<ControllerClient> {
     Ok(ControllerClient::new(url, secret))
 }
 
+fn format_controller_offline(
+    inst: &ClashInstance,
+    client: &ControllerClient,
+    err: Option<&AppError>,
+) -> String {
+    let endpoint = client
+        .endpoint()
+        .map(|(h, p)| format!("{h}:{p}"))
+        .unwrap_or_else(|| inst.controller_url.clone());
+    if let Some(e) = err {
+        if e.code == E8002 {
+            return if inst.kind == ClashInstanceKind::Local {
+                "内置 Mihomo 鉴权失败（Secret 不匹配，可尝试重启内核）".into()
+            } else {
+                format!("Controller {endpoint} 鉴权失败，请检查「编辑 → Secret 密钥」")
+            };
+        }
+        let detail = e.detail.as_deref().unwrap_or("");
+        if detail.contains("响应超时") {
+            return if inst.kind == ClashInstanceKind::Local {
+                format!("内置 Mihomo 控制端口 {endpoint} 有监听但无响应（可能 TUN 内核卡住，点击「重启」即可恢复）")
+            } else {
+                format!("远端控制器 {endpoint} 响应超时，请检查服务状态或重启")
+            };
+        }
+        if !detail.is_empty() && !detail.contains("error sending request") {
+            return if inst.kind == ClashInstanceKind::Local {
+                format!("内置 Mihomo 连接异常（{detail}）")
+            } else {
+                format!("远端控制器 {endpoint} 连接异常（{detail}）")
+            };
+        }
+    }
+    if inst.kind == ClashInstanceKind::Local {
+        format!("本机控制端口 {endpoint} 当前未监听，启动内置 Mihomo 后即可使用。")
+    } else {
+        format!("无法连接到 {endpoint}，请确认服务与 External Controller 已开启。")
+    }
+}
+
 pub fn overview(state: &AppState, instance_id: Option<&str>) -> Result<ClashOverview> {
     let cfg = state.cfg_clone()?;
     let inst = resolve_instance(state, instance_id)?;
     let active_id = cfg.clash.active_instance().map(|i| i.id.clone());
     let view = to_view(&inst, active_id.as_deref());
     let client = client_for(&inst)?;
+
+    // TCP 快速探测：离线时零 HTTP 线程浪费，且直接给出清晰的本机/远端中文提示
+    if !client.is_reachable() {
+        let msg = format_controller_offline(&inst, &client, None);
+        update_health(state, &inst, "offline", None, None, Some(msg.clone()));
+        return Ok(ClashOverview {
+            instance: view,
+            status: "offline".into(),
+            version: None,
+            mode: ClashMode::Rule,
+            groups: Vec::new(),
+            up_bytes_per_sec: 0,
+            down_bytes_per_sec: 0,
+            message: Some(msg),
+            prev_proxy_label: pre_clash_proxy_label(&cfg),
+        });
+    }
+
+    // 短超时 HTTP /version 预检：防止遇到「端口 LISTENING 但内核已卡死」时 3 线程挂满 6~10s 卡死界面
+    let ping_timeout = if crate::probe::is_loopback_host(&inst.host) {
+        std::time::Duration::from_millis(1800)
+    } else {
+        std::time::Duration::from_millis(3000)
+    };
+    let version = match client.ping_version(ping_timeout) {
+        Ok(v) => v,
+        Err(e) => {
+            let status = if e.code == E8002 {
+                "auth_error"
+            } else {
+                "offline"
+            };
+            let msg = format_controller_offline(&inst, &client, Some(&e));
+            update_health(state, &inst, status, None, None, Some(msg.clone()));
+            return Ok(ClashOverview {
+                instance: view,
+                status: status.into(),
+                version: None,
+                mode: ClashMode::Rule,
+                groups: Vec::new(),
+                up_bytes_per_sec: 0,
+                down_bytes_per_sec: 0,
+                message: Some(msg),
+                prev_proxy_label: pre_clash_proxy_label(&cfg),
+            });
+        }
+    };
 
     let (up, down, cache) = state
         .clash
@@ -235,17 +322,13 @@ pub fn overview(state: &AppState, instance_id: Option<&str>) -> Result<ClashOver
         })
         .unwrap_or_default();
 
-    // 并发拉取 /version、/configs、/proxies：局域网 NAS 总耗时从 3×RTT 降至 ~1×RTT
-    let (ver_res, mode_res, groups_res) = std::thread::scope(|s| {
-        let t_ver = s.spawn(|| client.version());
+    // 并发拉取 /configs 与 /proxies：已确认控制器健康，总耗时仅 ~1×RTT
+    let (mode_res, groups_res) = std::thread::scope(|s| {
         let t_mode = s.spawn(|| client.get_mode());
         let t_groups = s.spawn(|| {
             client.list_groups(&inst.pinned_groups, &inst.pinned_nodes, &cache)
         });
         (
-            t_ver
-                .join()
-                .unwrap_or_else(|_| Err(AppError::internal("version 线程异常"))),
             t_mode
                 .join()
                 .unwrap_or_else(|_| Err(AppError::internal("mode 线程异常"))),
@@ -254,29 +337,6 @@ pub fn overview(state: &AppState, instance_id: Option<&str>) -> Result<ClashOver
                 .unwrap_or_else(|_| Err(AppError::internal("groups 线程异常"))),
         )
     });
-
-    let version = match ver_res {
-        Ok(v) => v,
-        Err(e) => {
-            let status = if e.code == E8002 {
-                "auth_error"
-            } else {
-                "offline"
-            };
-            update_health(state, &inst, status, None, None, Some(e.to_string()));
-            return Ok(ClashOverview {
-                instance: view,
-                status: status.into(),
-                version: None,
-                mode: ClashMode::Rule,
-                groups: Vec::new(),
-                up_bytes_per_sec: 0,
-                down_bytes_per_sec: 0,
-                message: Some(e.to_string()),
-                prev_proxy_label: pre_clash_proxy_label(&cfg),
-            });
-        }
-    };
     let mode = mode_res.unwrap_or(ClashMode::Rule);
     let groups = groups_res.unwrap_or_default();
     update_health(
@@ -386,6 +446,42 @@ pub fn test_group(
         &cfg.clash.probe.test_url,
         cfg.clash.probe.timeout_ms,
         cfg.clash.probe.concurrency as usize,
+    );
+    let now = chrono::Local::now().to_rfc3339();
+    if let Ok(mut rt) = state.clash.lock() {
+        for r in &results {
+            rt.delay_cache
+                .insert(r.name.clone(), (r.delay_ms.unwrap_or(0), now.clone()));
+        }
+    }
+    Ok(results)
+}
+
+/// 直接按指定节点名批量并发测速（跳过额外 /proxies 拉取，支持流式批量回调）。
+pub fn test_nodes<F>(
+    state: &AppState,
+    instance_id: Option<&str>,
+    names: Vec<String>,
+    on_batch: F,
+) -> Result<Vec<DelayResult>>
+where
+    F: Fn(&[DelayResult]) + Sync,
+{
+    let cfg = state.cfg_clone()?;
+    let inst = resolve_instance(state, instance_id)?;
+    let client = client_for(&inst)?;
+    let mut seen = std::collections::HashSet::new();
+    let unique: Vec<String> = names
+        .into_iter()
+        .filter(|n| !n.trim().is_empty() && seen.insert(n.clone()))
+        .take(2000)
+        .collect();
+    let results = client.delay_group_with(
+        &unique,
+        &cfg.clash.probe.test_url,
+        cfg.clash.probe.timeout_ms,
+        cfg.clash.probe.concurrency as usize,
+        |r| on_batch(std::slice::from_ref(r)),
     );
     let now = chrono::Local::now().to_rfc3339();
     if let Ok(mut rt) = state.clash.lock() {
@@ -604,6 +700,17 @@ pub fn list_rules(state: &AppState, instance_id: Option<&str>) -> Result<Vec<Cla
     client.list_rules()
 }
 
+pub fn list_rule_set_payloads(
+    state: &AppState,
+    instance_id: Option<&str>,
+) -> std::collections::HashMap<String, Vec<String>> {
+    resolve_instance(state, instance_id)
+        .ok()
+        .and_then(|inst| client_for(&inst).ok())
+        .map(|c| c.list_rule_set_payloads())
+        .unwrap_or_default()
+}
+
 pub fn get_overrides_view(state: &AppState) -> Result<OverridesView> {
     let cfg = state.cfg_clone()?;
     let o = cfg.clash.overrides;
@@ -783,7 +890,7 @@ pub fn save_probe_config(state: &AppState, probe: ClashProbeConfig) -> Result<Cl
         } else {
             probe.test_url.trim().to_string()
         },
-        concurrency: probe.concurrency.clamp(1, 16),
+        concurrency: probe.concurrency.clamp(1, 32),
         timeout_ms: probe.timeout_ms.clamp(500, 15_000),
         watch_interval_sec: if probe.watch_interval_sec == 0 {
             0
@@ -856,6 +963,45 @@ fn clear_sunet_pac_if_active() -> bool {
     is_ours
 }
 
+/// 系统代理当前是否由某个 Clash 实例（混合端口 / 规则端口 / SuNet GFWList PAC）联动接管
+#[derive(serde::Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct ClashProxyLink {
+    pub instance_id: String,
+    pub instance_name: String,
+    /// "mixed" | "rule_port" | "gfwlist_pac"
+    pub routing_mode: String,
+    /// "混合端口" | "规则端口" | "GFWList 分流"
+    pub mode_label: String,
+    pub endpoint: String,
+    pub is_pac: bool,
+}
+
+fn routing_mode_label(mode: &str) -> &'static str {
+    match mode {
+        "rule_port" => "规则端口",
+        "gfwlist_pac" => "GFWList 分流",
+        _ => "混合端口",
+    }
+}
+
+fn matched_clash_port(
+    cur: &crate::os::system_proxy::ProxyState,
+    inst: &ClashInstance,
+) -> Option<u16> {
+    let inst_ports = [inst.mixed_port, inst.rule_port, inst.http_port, inst.socks_port];
+    let match_one = |raw: &str| {
+        crate::os::proxy_addr::parse(raw).and_then(|(h, p)| {
+            (h.eq_ignore_ascii_case(&inst.host) && p > 0 && inst_ports.contains(&p)).then_some(p)
+        })
+    };
+    cur.http_proxy
+        .as_deref()
+        .and_then(match_one)
+        .or_else(|| cur.https_proxy.as_deref().and_then(match_one))
+        .or_else(|| cur.socks_proxy.as_deref().and_then(match_one))
+        .or_else(|| (!cur.server.contains('=')).then_some(cur.server.as_str()).and_then(match_one))
+}
+
 fn is_clash_owned_proxy(cur: &crate::os::system_proxy::ProxyState, inst: &ClashInstance) -> bool {
     if cur
         .autoconfig_url
@@ -867,16 +1013,76 @@ fn is_clash_owned_proxy(cur: &crate::os::system_proxy::ProxyState, inst: &ClashI
     if !cur.enable {
         return false;
     }
-    let inst_ports = [inst.mixed_port, inst.rule_port, inst.http_port, inst.socks_port];
-    let matches_endpoint = |raw: &str| {
-        crate::os::proxy_addr::parse(raw).is_some_and(|(h, p)| {
-            h.eq_ignore_ascii_case(&inst.host) && p > 0 && inst_ports.contains(&p)
+    matched_clash_port(cur, inst).is_some()
+}
+
+/// 识别当前系统代理是否正由 Clash 实例接管（含混合端口、规则端口与 SuNet 回环 GFWList PAC），
+/// 供主界面底栏、快捷小窗、方案总览、代理页、Clash 页与托盘共用同一口径。
+pub fn active_clash_proxy_link(
+    cfg: &crate::config::Config,
+    cur: &crate::os::system_proxy::ProxyState,
+) -> Option<ClashProxyLink> {
+    if !cfg.clash.is_enabled() || cfg.clash.instances.is_empty() {
+        return None;
+    }
+    let is_sunet_pac = cur
+        .pac_present
+        && cur
+            .autoconfig_url
+            .as_deref()
+            .is_some_and(pac_server::is_sunet_pac_url);
+    if is_sunet_pac {
+        let inst = cfg
+            .clash
+            .active_instance()
+            .or_else(|| cfg.clash.instances.first())?;
+        let pac_ep = pac_server::status().target_endpoint;
+        let port = effective_rule_port(inst);
+        let endpoint = if !pac_ep.trim().is_empty() {
+            pac_ep
+        } else if port > 0 {
+            crate::os::proxy_addr::format(&inst.host, port)
+        } else {
+            inst.host.clone()
+        };
+        return Some(ClashProxyLink {
+            instance_id: inst.id.clone(),
+            instance_name: inst.name.clone(),
+            routing_mode: "gfwlist_pac".into(),
+            mode_label: routing_mode_label("gfwlist_pac").into(),
+            endpoint,
+            is_pac: true,
+        });
+    }
+    if !cur.enable || cur.pac_present {
+        return None;
+    }
+    let check_inst = |inst: &ClashInstance| {
+        let port = matched_clash_port(cur, inst)?;
+        let norm_mode = normalize_routing_mode(&inst.routing_mode);
+        let routing_mode = if inst.rule_port > 0
+            && port == inst.rule_port
+            && (inst.mixed_port != inst.rule_port || norm_mode == "rule_port")
+        {
+            "rule_port"
+        } else {
+            "mixed"
+        };
+        Some(ClashProxyLink {
+            instance_id: inst.id.clone(),
+            instance_name: inst.name.clone(),
+            routing_mode: routing_mode.into(),
+            mode_label: routing_mode_label(routing_mode).into(),
+            endpoint: crate::os::proxy_addr::format(&inst.host, port),
+            is_pac: false,
         })
     };
-    cur.http_proxy.as_deref().is_some_and(matches_endpoint)
-        || cur.https_proxy.as_deref().is_some_and(matches_endpoint)
-        || cur.socks_proxy.as_deref().is_some_and(matches_endpoint)
-        || (!cur.server.contains('=') && matches_endpoint(&cur.server))
+    if let Some(active) = cfg.clash.active_instance() {
+        if let Some(link) = check_inst(active) {
+            return Some(link);
+        }
+    }
+    cfg.clash.instances.iter().find_map(check_inst)
 }
 
 /// 在 Clash 接管系统代理前，记录用户原本生效的系统代理（跳过 Clash 自身地址与 SuNet PAC）
@@ -1289,5 +1495,66 @@ mod tests {
         nas_proxy.enable = false;
         cfg.clash.pre_clash_proxy = None;
         assert_eq!(pre_clash_proxy_label(&cfg), None);
+    }
+
+    #[test]
+    fn active_clash_proxy_link_identifies_mixed_rule_and_gfwlist_pac() {
+        let inst = ClashInstance {
+            id: "local-mihomo".into(),
+            name: "内置 Mihomo".into(),
+            host: "127.0.0.1".into(),
+            mixed_port: 7897,
+            rule_port: 7898,
+            routing_mode: "mixed".into(),
+            ..Default::default()
+        };
+        let mut cfg = crate::config::Config::default();
+        cfg.clash.enabled = Some(true);
+        cfg.clash.active_instance_id = Some(inst.id.clone());
+        cfg.clash.instances.push(inst);
+
+        let mixed = crate::os::system_proxy::ProxyState {
+            enable: true,
+            server: "127.0.0.1:7897".into(),
+            http_proxy: Some("127.0.0.1:7897".into()),
+            ..Default::default()
+        };
+        let link_m = active_clash_proxy_link(&cfg, &mixed).unwrap();
+        assert_eq!(link_m.routing_mode, "mixed");
+        assert!(!link_m.is_pac);
+        assert_eq!(link_m.endpoint, "127.0.0.1:7897");
+
+        let rule = crate::os::system_proxy::ProxyState {
+            enable: true,
+            server: "127.0.0.1:7898".into(),
+            http_proxy: Some("127.0.0.1:7898".into()),
+            ..Default::default()
+        };
+        let link_r = active_clash_proxy_link(&cfg, &rule).unwrap();
+        assert_eq!(link_r.routing_mode, "rule_port");
+        assert_eq!(link_r.mode_label, "规则端口");
+
+        let pac = crate::os::system_proxy::ProxyState {
+            enable: false,
+            pac_present: true,
+            autoconfig_url: Some("http://127.0.0.1:51788/sunet-gfwlist.pac".into()),
+            ..Default::default()
+        };
+        let link_p = active_clash_proxy_link(&cfg, &pac).unwrap();
+        assert_eq!(link_p.routing_mode, "gfwlist_pac");
+        assert!(link_p.is_pac);
+
+        // 第三方 PAC 不归属 Clash
+        let corp_pac = crate::os::system_proxy::ProxyState {
+            enable: false,
+            pac_present: true,
+            autoconfig_url: Some("https://corp.example.com/proxy.pac".into()),
+            ..Default::default()
+        };
+        assert!(active_clash_proxy_link(&cfg, &corp_pac).is_none());
+
+        // 模块停用时不归属 Clash
+        cfg.clash.enabled = Some(false);
+        assert!(active_clash_proxy_link(&cfg, &mixed).is_none());
     }
 }

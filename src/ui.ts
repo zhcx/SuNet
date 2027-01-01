@@ -42,8 +42,23 @@ export function toast(
 ): void {
   const root = document.getElementById("toasts");
   if (!root) return;
+  const isQuick = document.documentElement.dataset.win === "quick";
+  // 快捷面板空间有限：同标题同正文的重复提示直接刷新而不是堆叠，最多保留 2 条
+  const sig = `${level}\u0000${title}\u0000${body}`;
+  for (const existing of Array.from(root.querySelectorAll<HTMLElement>(".toast"))) {
+    if (existing.dataset.sig === sig) {
+      existing.remove();
+    }
+  }
+  if (isQuick) {
+    const cur = Array.from(root.querySelectorAll<HTMLElement>(".toast"));
+    while (cur.length >= 2) {
+      cur.shift()?.remove();
+    }
+  }
   const box = document.createElement("div");
   box.className = `toast ${level}`;
+  box.dataset.sig = sig;
   box.setAttribute("role", level === "error" ? "alert" : "status");
 
   const main = document.createElement("div");
@@ -53,18 +68,30 @@ export function toast(
   box.appendChild(main);
 
   const close = document.createElement("button");
-  close.className = "icon-btn sm";
+  close.type = "button";
+  close.className = "icon-btn sm toast-close";
   close.title = "关闭";
+  close.setAttribute("aria-label", "关闭提示");
   close.innerHTML = iconEl("close", 13);
-  close.style.height = "20px";
-  close.style.width = "20px";
+  close.style.height = "22px";
+  close.style.width = "22px";
   box.appendChild(close);
 
+  let timer: number | undefined;
+  const removeNow = () => {
+    if (timer !== undefined) window.clearTimeout(timer);
+    box.remove();
+  };
   const leave = () => {
+    if (timer !== undefined) window.clearTimeout(timer);
     box.classList.add("leaving");
     window.setTimeout(() => box.remove(), 200);
   };
-  close.addEventListener("click", leave);
+  // 手动点击关闭按钮立即移除，避免动画期间残留不可点占位或定时器抖动
+  close.addEventListener("click", (e) => {
+    e.stopPropagation();
+    removeNow();
+  });
 
   if (actions.length) {
     const bar = document.createElement("div");
@@ -73,10 +100,11 @@ export function toast(
     bar.style.gridColumn = "1 / -1";
     for (const a of actions) {
       const btn = document.createElement("button");
+      btn.type = "button";
       btn.className = "sm";
       btn.textContent = a.label;
       btn.addEventListener("click", () => {
-        leave();
+        removeNow();
         a.run();
       });
       bar.appendChild(btn);
@@ -86,7 +114,7 @@ export function toast(
 
   root.appendChild(box);
   const ttl = timeoutMs || (level === "error" ? 9000 : level === "warn" ? 7000 : 4000);
-  window.setTimeout(leave, ttl);
+  timer = window.setTimeout(leave, ttl);
 }
 
 // ---------------- 顶部横幅（气泡不可用时的降级承载） ----------------

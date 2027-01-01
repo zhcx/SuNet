@@ -91,8 +91,13 @@ fn target_port(inst: &ClashInstance) -> u16 {
 
 fn check_once(app: &AppHandle, state: &SharedState, inst: &ClashInstance, threshold: u32) {
     let port = target_port(inst);
-    let timeout = crate::probe::probe_timeout_for_host(&inst.host).min(Duration::from_millis(1500));
-    let reachable = crate::probe::tcp_probe(&inst.host, port, timeout);
+    let timeout = crate::probe::probe_timeout_for_host(&inst.host).min(Duration::from_millis(1800));
+    // 用真正的 HTTP /version 探活（no_proxy），避免遇到「TCP 仍 LISTENING 但内核已卡死」时
+    // 误判 online 并每 20 秒循环刷屏「已恢复连接」和触发前端卡顿刷新。
+    let reachable = match super::manager::client_for(inst) {
+        Ok(client) => client.ping_version(timeout).is_ok(),
+        Err(_) => crate::probe::tcp_probe(&inst.host, port, timeout),
+    };
 
     let (notify_offline, notify_recovered, snapshot) = {
         let Ok(mut rt) = state.clash.lock() else {
@@ -148,10 +153,17 @@ fn check_once(app: &AppHandle, state: &SharedState, inst: &ClashInstance, thresh
             false,
         );
     } else if notify_recovered {
-        log::info!(target: "clash", "NAS/远端 Clash 实例「{}」已恢复连接", inst.name);
+        let kind_label = if inst.kind == crate::config::ClashInstanceKind::Local {
+            "内置 Mihomo"
+        } else {
+            "远端 Clash 实例"
+        };
+        log::info!(target: "clash", "{kind_label}「{}」已恢复连接", inst.name);
         let _ = app.emit("sunet://clash-health", &snapshot);
         crate::tray::refresh(app);
-        let _ = run_scene_rules(app, state, "nas_online");
+        if inst.kind != crate::config::ClashInstanceKind::Local {
+            let _ = run_scene_rules(app, state, "nas_online");
+        }
     }
 }
 

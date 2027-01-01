@@ -1,7 +1,7 @@
 {
   "name": "sunet",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "速网 SuNet · 网络配置切换器",
   "type": "module",
   "scripts": {
@@ -9,7 +9,6 @@
     "build": "vite build",
     "check": "tsc --noEmit",
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
-    "test:py": "node scripts/test-netopt.mjs",
     "test:ui": "node --test tests/ui/*.test.mjs",
     "tauri": "tauri"
   },

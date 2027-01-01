@@ -24,22 +24,29 @@ import {
   type ClashSubscription,
   type ClashTraffic,
   type CoreStatusView,
+  type CoreUpdateCheck,
+  type GeoAssetItem,
   type GfwListStatusView,
   type OverridesView,
   type PacServerStatus,
   type ProxyGroupView,
+  type RuleMatchPreview,
   type SubSnapshotItem,
   type TraceReport,
+  type DelayResult,
 } from "../api";
 import { icon } from "../icons";
+import { ConnectionRateTracker, type ConnectionRatesSample } from "../clash-live";
 import type { TabCtx } from "../main";
 import * as os from "../platform";
 import {
   buildSparklinePaths,
   buildTerminalProxyCmd,
   buildToolCommand,
+  computeHistoryStats,
   detectNodeRegions,
   filterAndSortNodes,
+  isBannerNode,
   matchNodeRegion,
   PROXY_TOOL_DEFS,
   type NodeSortMode,
@@ -48,20 +55,84 @@ import {
 } from "../proxy-env";
 import * as ui from "../ui";
 
-type ClashSubTab = "groups" | "trace" | "connections" | "overrides" | "core";
+type ClashSubTab = "groups" | "trace" | "rules" | "connections" | "overrides" | "core";
 
 let subTab: ClashSubTab = "groups";
 let editingOpen = false;
 let editingId = "";
 let hideTimeoutNodes = false;
+let hideBannerNodes = true;
 let nodeQuery = "";
 let nodeRegion = "all";
 let nodeSort: NodeSortMode = "default";
 const collapsedGroups = new Set<string>();
 let preferredShell: ShellKind = os.IS_MACOS ? "bash" : "powershell";
 
+// SWR 内存缓存：切换标签页或子视图时 0ms 瞬时渲染，后台静默校验更新
+let liveInstances: ClashInstanceView[] | null = null;
 let liveOverview: ClashOverview | null = null;
 let liveProviders: ClashProvidersSnapshot | null = null;
+let livePacStatus: PacServerStatus | null = null;
+let liveOvView: OverridesView | null = null;
+let liveSubs: ClashSubscription[] | null = null;
+let liveGfwStatus: GfwListStatusView | null = null;
+let liveCoreStatus: CoreStatusView | null = null;
+let liveGeoAssets: GeoAssetItem[] = [];
+let lastCoreUpdateCheck: CoreUpdateCheck | null = null;
+let liveSceneRules: ClashSceneRule[] = [];
+let liveScenePaused = false;
+let overviewFetchedAt = 0;
+let renderSeq = 0;
+let forceRefreshNext = false;
+let pendingFocusCoreImport = false;
+const OVERVIEW_STALE_MS = 12_000;
+const CLASH_CACHE_KEY = "sunet.clash.cache.v1";
+
+/** 零 Secret 持久化 UI 快照：冷启动打开软件首次切进 Clash 即可 0ms 呈现上次结构，后台静默更新 */
+function hydrateClashCache(): void {
+  try {
+    const raw = localStorage.getItem(CLASH_CACHE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as {
+      instances?: ClashInstanceView[];
+      overview?: ClashOverview;
+      pac?: PacServerStatus | null;
+      probe?: ClashProbeConfig | null;
+    };
+    if (Array.isArray(parsed.instances) && parsed.instances.length > 0) {
+      liveInstances = parsed.instances;
+    }
+    if (parsed.overview && parsed.overview.instance?.id) {
+      liveOverview = parsed.overview;
+    }
+    if (parsed.pac) livePacStatus = parsed.pac;
+    if (parsed.probe) probeCfg = parsed.probe;
+  } catch {
+    /* 损坏缓存直接忽略 */
+  }
+}
+
+function persistClashCache(): void {
+  try {
+    if (!liveInstances) return;
+    if (!liveInstances.length) {
+      localStorage.removeItem(CLASH_CACHE_KEY);
+      return;
+    }
+    const payload = {
+      instances: liveInstances,
+      overview: liveOverview,
+      pac: livePacStatus,
+      probe: probeCfg,
+    };
+    localStorage.setItem(CLASH_CACHE_KEY, JSON.stringify(payload));
+  } catch {
+    /* 存储空间不足或禁用时静默跳过 */
+  }
+}
+
+hydrateClashCache();
+
 let editingCustomGroups: ClashCustomGroup[] = [];
 let lastToolCmd = "";
 let lastTraffic: ClashTraffic = { up: 0, down: 0 };
@@ -76,9 +147,17 @@ let lastTrace: TraceReport | null = null;
 // 连接视图状态
 let connQuery = "";
 let connAgg: "list" | "host" | "process" = "list";
-let connAutoRefresh = false;
+let connFilter: "all" | "proxy" | "direct" | "active" = "all";
+let connAutoRefresh = true;
 let connTimer: number | null = null;
 let lastConns: ClashConnectionsSnapshot | null = null;
+const connRateTracker = new ConnectionRateTracker();
+let lastConnRates: ConnectionRatesSample | null = null;
+
+// 规则速查（本地离线命中预演）状态
+let ruleQuery = "";
+let ruleProcess = "";
+let lastRuleMatch: RuleMatchPreview | null = null;
 
 // 覆写与日志状态
 let logLevel = "info";
@@ -101,11 +180,59 @@ let renderedStatus = "";
 /** 标记 Clash 页下次刷新必须完整重渲（供 main.ts 命令面板等外部入口调用） */
 export function invalidateClashView(): void {
   needsFullRender = true;
+  forceRefreshNext = true;
 }
 
-function requestFullRender(ctx: TabCtx): Promise<void> {
+function requestFullRender(ctx: TabCtx, force = true): Promise<void> {
+  needsFullRender = true;
+  if (force) forceRefreshNext = true;
+  return ctx.refresh(true);
+}
+
+/** 切换子视图时优先复用已有实例与概览缓存，不因远端/本机离线阻塞 2~3s */
+function switchSubTab(target: ClashSubTab, ctx: TabCtx): Promise<void> {
+  subTab = target;
   needsFullRender = true;
   return ctx.refresh(true);
+}
+
+/** Clash 专属单键快捷键：/ 搜节点、Esc 清空、r 刷新（输入或弹窗中自动让位） */
+let clashKeyBound = false;
+let activeShortcutCtx: TabCtx | null = null;
+let activeShortcutRoot: HTMLElement | null = null;
+
+function ensureClashShortcuts(): void {
+  if (clashKeyBound) return;
+  clashKeyBound = true;
+  document.addEventListener("keydown", (ev) => {
+    const rootEl = activeShortcutRoot;
+    const ctx = activeShortcutCtx;
+    if (!rootEl || !ctx || !document.contains(rootEl)) return;
+    if (document.querySelector(".modal, .cmd-overlay")) return;
+    const ae = document.activeElement as HTMLElement | null;
+    const typing =
+      !!ae &&
+      (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT" || ae.isContentEditable);
+    if (ev.key === "Escape" && ae?.id === "cl-node-search" && nodeQuery) {
+      ev.preventDefault();
+      rootEl.querySelector<HTMLButtonElement>("#cl-node-search-clear")?.click();
+      return;
+    }
+    if (typing || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    if (ev.key === "/" && subTab === "groups") {
+      const inp = rootEl.querySelector<HTMLInputElement>("#cl-node-search");
+      if (inp) {
+        ev.preventDefault();
+        inp.focus();
+        inp.select();
+      }
+      return;
+    }
+    if (ev.key === "r" && !ev.shiftKey) {
+      ev.preventDefault();
+      void requestFullRender(ctx, true);
+    }
+  });
 }
 
 /** 供命令面板读取最近一次缓存的 Clash 策略组与节点，实现 Ctrl+K 直达任意节点 */
@@ -118,6 +245,50 @@ export function stopClashTimers(): void {
   if (connTimer != null) {
     window.clearInterval(connTimer);
     connTimer = null;
+  }
+}
+
+interface SpeedTask {
+  remaining: Set<string>;
+  total: number;
+  done: number;
+  ok: number;
+  label: string;
+  btn: HTMLButtonElement | null;
+  restoreHtml: string;
+}
+
+const activeSpeedTasks: SpeedTask[] = [];
+
+/** 供 main.ts 在收到 sunet://clash-delay-batch 流式测速事件时原地刷新延迟徽标 */
+export function applyClashDelayBatch(rootEl: HTMLElement | null, batch: DelayResult[]): void {
+  if (!liveOverview || !batch.length) return;
+  const ov = liveOverview;
+  applyDelaysToModel(ov, batch, true);
+  if (rootEl && document.contains(rootEl)) {
+    patchDelayDomInPlace(rootEl, ov, new Set(batch.map((b) => b.name)));
+  }
+  for (let i = activeSpeedTasks.length - 1; i >= 0; i--) {
+    const t = activeSpeedTasks[i];
+    let hit = 0;
+    for (const r of batch) {
+      if (t.remaining.has(r.name)) {
+        t.remaining.delete(r.name);
+        hit += 1;
+        if (r.ok && r.delay_ms) t.ok += 1;
+      }
+    }
+    t.done += hit;
+    if (t.btn && document.contains(t.btn)) {
+      t.btn.textContent = `${t.label} ${t.done}/${t.total}…`;
+    }
+    if (t.remaining.size === 0) {
+      activeSpeedTasks.splice(i, 1);
+      if (t.btn && document.contains(t.btn)) {
+        t.btn.disabled = false;
+        t.btn.innerHTML = t.restoreHtml;
+      }
+    }
   }
 }
 
@@ -204,15 +375,18 @@ export async function updateClash(root: HTMLElement, ctx: TabCtx): Promise<boole
   const hasEditor = !!root.querySelector(".cl-editor");
   const hasHero = !!root.querySelector(".cl-hero");
   const curHealthStatus = ctx.state.clash_health?.status ?? "";
+  // 健康状态发生跃迁（例如 offline → starting → online）必须重渲同步提示卡片与全部策略组
+  if (curHealthStatus && renderedStatus && curHealthStatus !== renderedStatus) {
+    forceRefreshNext = true;
+    return false;
+  }
   if (
     hasEditor !== editingOpen ||
     renderedEditingOpen !== editingOpen ||
     renderedEditingId !== editingId ||
     renderedSubTab !== subTab ||
     hasHero !== !!ctx.state.clash_has_instance ||
-    renderedReadOnly !== !!ctx.state.read_only ||
-    // 健康状态发生跃迁（例如 offline → starting → online）必须重渲同步提示卡片与全部策略组
-    (curHealthStatus && renderedStatus && curHealthStatus !== renderedStatus)
+    renderedReadOnly !== !!ctx.state.read_only
   ) {
     return false;
   }
@@ -241,6 +415,7 @@ function delayBadge(
   ms?: number | null,
   timedOut?: boolean,
   clickableNode?: string,
+  historyMs?: number[],
 ): string {
   const inner = timedOut
     ? `<span class="cl-dot"></span>超时`
@@ -256,10 +431,465 @@ function delayBadge(
         : ms < 400
           ? "warn"
           : "bad";
+  const st = computeHistoryStats(historyMs, ms, timedOut);
+  const jitTag = st.jitterMs != null ? `<small class="cl-jit" title="延迟抖动">±${st.jitterMs}</small>` : "";
+  const parts = [`近 ${st.samples || (ms ? 1 : 0)} 次延迟`];
+  if (st.avgMs != null) parts.push(`均值 ${st.avgMs} ms`);
+  if (st.jitterMs != null) parts.push(`抖动 ±${st.jitterMs} ms`);
+  if (st.lossPct != null) parts.push(`丢包 ${st.lossPct}%`);
+  const title = `${clickableNode ? "点击单独测试该节点延迟" : "节点延迟"}\n${parts.join(" · ")}`;
+  const html = `${inner}${jitTag}`;
   if (clickableNode) {
-    return `<button type="button" class="cl-delay ${cls} cl-delay-btn" data-test-node="${ui.esc(clickableNode)}" title="点击单独测试该节点延迟">${inner}</button>`;
+    return `<button type="button" class="cl-delay ${cls} cl-delay-btn" data-test-node="${ui.esc(clickableNode)}" title="${ui.esc(title)}">${html}</button>`;
   }
-  return `<span class="cl-delay ${cls}">${inner}</span>`;
+  return `<span class="cl-delay ${cls}" title="${ui.esc(title)}">${html}</span>`;
+}
+
+function delaySummaryText(ov: ClashOverview | null): string {
+  if (ov?.status !== "online") return "";
+  const seen = new Set<string>();
+  let okFast = 0;
+  let okSlow = 0;
+  let bad = 0;
+  for (const g of ov.groups) {
+    for (const n of g.nodes) {
+      if (seen.has(n.name)) continue;
+      seen.add(n.name);
+      if (n.delay_ms != null && n.delay_ms > 0) {
+        if (n.delay_ms < 150) okFast += 1;
+        else okSlow += 1;
+      } else if (n.timed_out) bad += 1;
+    }
+  }
+  return okFast + okSlow + bad > 0
+    ? `可用 ${okFast + okSlow}（<150ms: ${okFast} · ≥150ms: ${okSlow}）· 超时 ${bad}`
+    : "";
+}
+
+function applyDelaysToModel(
+  ov: ClashOverview,
+  results: readonly { name: string; delay_ms?: number | null; ok: boolean }[],
+  recordHistory: boolean,
+): void {
+  const map = new Map(results.map((r) => [r.name, r]));
+  for (const g of ov.groups) {
+    for (const n of g.nodes) {
+      const hit = map.get(n.name);
+      if (!hit) continue;
+      n.delay_ms = hit.ok && hit.delay_ms ? hit.delay_ms : null;
+      n.timed_out = !hit.ok;
+      if (recordHistory) {
+        const hist = (n.history_ms ?? []).slice(-7);
+        hist.push(hit.ok && hit.delay_ms ? hit.delay_ms : 0);
+        n.history_ms = hist;
+      }
+    }
+  }
+}
+
+function patchDelayDomInPlace(rootEl: HTMLElement, ov: ClashOverview, names: Set<string>): void {
+  const byName = new Map<string, { delay_ms?: number | null; timed_out: boolean; history_ms?: number[] }>();
+  for (const g of ov.groups) {
+    for (const n of g.nodes) {
+      if (!byName.has(n.name)) byName.set(n.name, n);
+    }
+  }
+  rootEl.querySelectorAll<HTMLElement>(".cl-delay[data-test-node]").forEach((el) => {
+    const name = el.dataset.testNode ?? "";
+    if (!names.has(name)) return;
+    const n = byName.get(name);
+    if (!n) return;
+    const isBtn = el.tagName === "BUTTON";
+    const temp = document.createElement("div");
+    temp.innerHTML = delayBadge(n.delay_ms, n.timed_out, isBtn ? name : undefined, n.history_ms);
+    const next = temp.firstElementChild as HTMLElement | null;
+    if (!next) return;
+    if (el.className !== next.className) el.className = next.className;
+    if (el.getAttribute("title") !== next.getAttribute("title")) {
+      el.setAttribute("title", next.getAttribute("title") ?? "");
+    }
+    if (el.innerHTML !== next.innerHTML) el.innerHTML = next.innerHTML;
+  });
+
+  const groupByName = new Map(ov.groups.map((g) => [g.name, g]));
+  rootEl.querySelectorAll<HTMLElement>(".cl-group[data-group]").forEach((card) => {
+    const g = groupByName.get(card.dataset.group ?? "");
+    if (!g) return;
+    const nowNode = g.nodes.find((n) => n.name === g.now);
+    if (nowNode && names.has(g.now)) {
+      const slot = card.querySelector<HTMLElement>(".cl-group-now-delay");
+      if (slot) {
+        const html = delayBadge(nowNode.delay_ms, nowNode.timed_out, undefined, nowNode.history_ms);
+        if (slot.innerHTML !== html) slot.innerHTML = html;
+      }
+    }
+    const countEl = card.querySelector<HTMLElement>(".cl-group-count");
+    if (countEl) {
+      const availCount = g.nodes.filter((n) => n.delay_ms != null && n.delay_ms > 0).length;
+      const visCount = Number(card.dataset.visCount ?? g.nodes.length);
+      const txt = `${visCount}/${g.nodes.length}${availCount ? ` · ${availCount} 可用` : ""}`;
+      if (countEl.textContent !== txt) countEl.textContent = txt;
+    }
+  });
+  const summary = delaySummaryText(ov);
+  const sumEl = rootEl.querySelector<HTMLElement>(".cl-delay-summary");
+  if (sumEl && sumEl.textContent !== summary) sumEl.textContent = summary;
+  patchExitStripDom(rootEl, ov);
+}
+
+function patchExitStripDom(rootEl: HTMLElement, ov: ClashOverview | null): void {
+  const strip = rootEl.querySelector<HTMLElement>("#cl-exit-strip");
+  if (!strip || !ov || ov.status !== "online") return;
+  const main = pickPrimaryExitGroup(ov);
+  if (!main) return;
+  const node = main.nodes.find((n) => n.name === main.now);
+  const nameEl = strip.querySelector<HTMLElement>(".cl-exit-name");
+  if (nameEl && nameEl.textContent !== main.now) nameEl.textContent = main.now;
+  const grpEl = strip.querySelector<HTMLElement>(".cl-exit-grp");
+  if (grpEl && grpEl.textContent !== main.name) grpEl.textContent = main.name;
+  const protoEl = strip.querySelector<HTMLElement>(".cl-exit-proto");
+  if (protoEl) protoEl.textContent = node ? `${node.type}${node.udp ? " · UDP" : ""}` : "";
+  const delaySlot = strip.querySelector<HTMLElement>(".cl-exit-delay");
+  if (delaySlot) {
+    delaySlot.innerHTML = node
+      ? delayBadge(node.delay_ms, node.timed_out, undefined, node.history_ms)
+      : "";
+  }
+}
+
+function pickPrimaryExitGroup(ov: ClashOverview | null): ProxyGroupView | null {
+  if (!ov || ov.status !== "online" || !ov.groups.length) return null;
+  return (
+    ov.groups.find((g) => g.pinned && g.type === "Selector" && g.name !== "GLOBAL") ??
+    ov.groups.find((g) => g.type === "Selector" && g.name !== "GLOBAL" && g.name !== "全部服务器") ??
+    ov.groups.find((g) => g.type === "Selector" && g.name !== "GLOBAL") ??
+    ov.groups.find((g) => !!g.now) ??
+    null
+  );
+}
+
+function countBannerNodes(ov: ClashOverview | null): number {
+  if (!ov || ov.status !== "online") return 0;
+  const seen = new Set<string>();
+  let cnt = 0;
+  for (const g of ov.groups) {
+    for (const n of g.nodes) {
+      if (seen.has(n.name)) continue;
+      seen.add(n.name);
+      if (isBannerNode(n.name)) cnt += 1;
+    }
+  }
+  return cnt;
+}
+
+function uniqueRealNodeCount(ov: ClashOverview | null): number {
+  if (!ov || ov.status !== "online") return 0;
+  const seen = new Set<string>();
+  for (const g of ov.groups) {
+    for (const n of g.nodes) {
+      if (hideBannerNodes && isBannerNode(n.name)) continue;
+      seen.add(n.name);
+    }
+  }
+  return seen.size;
+}
+
+function subnavBarHtml(
+  overview: ClashOverview | null,
+  hasSubHint: boolean,
+): string {
+  const nodeCnt = uniqueRealNodeCount(overview);
+  const connCnt = lastConns?.connections.length ?? 0;
+  const item = (
+    id: ClashSubTab,
+    label: string,
+    icHtml: string,
+    badgeHtml = "",
+  ) =>
+    `<button type="button" role="tab" class="cl-subtab-btn" data-subtab="${id}" aria-pressed="${subTab === id}" aria-selected="${subTab === id}">
+      <span class="cl-tab-ic">${icHtml}</span>
+      <span>${label}</span>
+      ${badgeHtml}
+    </button>`;
+  return `
+    <nav class="cl-subnav" role="tablist" aria-label="Clash 功能导航">
+      <div class="cl-subnav-group">
+        ${item(
+          "groups",
+          "策略组",
+          icon.zap(14),
+          nodeCnt > 0 ? `<span class="cl-tab-badge" id="cl-nav-node-count">${nodeCnt}</span>` : `<span class="cl-tab-badge" id="cl-nav-node-count" hidden></span>`,
+        )}
+        ${item(
+          "connections",
+          "连接",
+          icon.proxy(14),
+          connCnt > 0 ? `<span class="cl-tab-badge" id="cl-nav-conn-count">${connCnt}</span>` : `<span class="cl-tab-badge" id="cl-nav-conn-count" hidden></span>`,
+        )}
+        ${item("rules", "规则速查", icon.search(14))}
+        ${item("trace", "四层诊断", icon.shield(14))}
+      </div>
+      <span class="cl-subnav-sep" aria-hidden="true"></span>
+      <div class="cl-subnav-group">
+        ${item("overrides", "覆写与日志", icon.logs(14))}
+        ${item(
+          "core",
+          "订阅与内核",
+          icon.gear(14),
+          hasSubHint ? `<span class="cl-tab-dot" title="可在此导入订阅链接或配置自动启动"></span>` : "",
+        )}
+      </div>
+    </nav>
+  `;
+}
+
+function exitSummaryStripHtml(ov: ClashOverview | null): string {
+  const main = pickPrimaryExitGroup(ov);
+  if (!ov || ov.status !== "online" || !main) return "";
+  const nowNode = main.nodes.find((n) => n.name === main.now);
+  const allCollapsed =
+    ov.groups.length > 0 && ov.groups.every((g) => collapsedGroups.has(g.name));
+  const jumps =
+    ov.groups.length >= 3
+      ? `<div class="cl-jump-row">${ov.groups
+          .slice(0, 12)
+          .map(
+            (g) =>
+              `<button type="button" class="cl-jump-pill" data-jump-group="${ui.esc(g.name)}" title="跳转到策略组：${ui.esc(g.name)}">${ui.esc(g.name)}</button>`,
+          )
+          .join("")}</div>`
+      : "";
+  return `
+    <div class="cl-exit-strip" id="cl-exit-strip">
+      <div class="cl-exit-main">
+        <span class="cl-exit-label">当前出口</span>
+        <span class="cl-exit-grp">${ui.esc(main.name)}</span>
+        <span class="faint" aria-hidden="true">→</span>
+        <strong class="cl-exit-name" title="${ui.esc(main.now)}">${ui.esc(main.now || "未选择")}</strong>
+        ${nowNode ? `<span class="faint cl-exit-proto">${ui.esc(nowNode.type)}${nowNode.udp ? " · UDP" : ""}</span>` : `<span class="faint cl-exit-proto"></span>`}
+        <span class="cl-exit-delay">${nowNode ? delayBadge(nowNode.delay_ms, nowNode.timed_out, undefined, nowNode.history_ms) : ""}</span>
+      </div>
+      <div class="actions">
+        <button type="button" id="cl-test-current" title="立即测试当前选中出口节点延迟"><span class="cl-btn-ic">${icon.gauge(13)}</span>测当前</button>
+        <button type="button" id="cl-fold-all-toggle" title="展开或折叠全部策略组">${allCollapsed ? "全部展开" : "全部折叠"}</button>
+      </div>
+    </div>
+    ${jumps}
+  `;
+}
+
+/** 供 main.ts 在切换至 Clash 页时同步渲染首帧：有缓存直接渲染，无缓存立即画出匹配布局的骨架 */
+export function primeClashView(ctx: TabCtx): string {
+  const health = ctx.state.clash_health;
+  const effStatus = health?.status ?? "";
+  if (liveInstances && liveInstances.length > 0 && liveOverview) {
+    const active = liveInstances.find((i) => i.is_active) ?? liveInstances[0];
+    const hasSubHint = !!liveSubs && liveSubs.length === 0 && active.kind === "local";
+    return `<div class="cl-scope cl-primed">
+      <div class="card cl-hero">
+        <div class="cl-hero-row">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <select aria-label="选择 Clash 实例" style="min-width:190px" disabled><option>${ui.esc(active.name)} (${ui.esc(active.host)})</option></select>
+            <span id="cl-status-slot">${statusBadge(effStatus || liveOverview.status)}</span>
+            ${liveOverview.version?.version ? `<span class="badge plain">${ui.esc(liveOverview.version.version)}</span>` : ""}
+          </div>
+          <div class="actions"><span class="faint" style="font-size:12px">同步中…</span></div>
+        </div>
+      </div>
+      ${subnavBarHtml(liveOverview, hasSubHint)}
+      <div class="cl-skel-stack">
+        <div class="card cl-skel-card"><div class="cl-skel-line w60"></div><div class="cl-skel-grid"><div class="cl-skel-box"></div><div class="cl-skel-box"></div><div class="cl-skel-box"></div><div class="cl-skel-box"></div></div></div>
+      </div>
+    </div>`;
+  }
+  if (ctx.state.clash_has_instance) {
+    const instName = health?.instance_name || "Clash 控制中心";
+    return `<div class="cl-scope cl-primed">
+      <div class="card cl-hero">
+        <div class="cl-hero-row">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <strong style="font-size:13.5px">${ui.esc(instName)}</strong>
+            <span id="cl-status-slot">${statusBadge(effStatus)}</span>
+          </div>
+          <div class="actions"><span class="faint" style="font-size:12px">正在读取状态…</span></div>
+        </div>
+      </div>
+      ${subnavBarHtml(null, false)}
+      <div class="card cl-skel-card">
+        <div class="cl-skel-line w40"></div>
+        <div class="cl-skel-line w70"></div>
+      </div>
+    </div>`;
+  }
+  return `<div class="cl-scope cl-primed">
+    <div class="card cl-hero-empty">
+      <div class="cl-skel-line w40"></div>
+      <div class="cl-skel-line w70"></div>
+      <div class="cl-skel-line w60"></div>
+    </div>
+  </div>`;
+}
+
+function applyGroupSelectionDom(rootEl: HTMLElement, ov: ClashOverview, groupName: string): void {
+  rootEl.querySelectorAll<HTMLElement>(".cl-group[data-group]").forEach((card) => {
+    if (card.dataset.group !== groupName) return;
+    const g = ov.groups.find((x) => x.name === groupName);
+    if (!g) return;
+    const nowEl = card.querySelector<HTMLElement>(".cl-group-now");
+    if (nowEl && nowEl.textContent !== g.now) nowEl.textContent = g.now;
+    const nowNode = g.nodes.find((n) => n.name === g.now);
+    const slot = card.querySelector<HTMLElement>(".cl-group-now-delay");
+    if (slot && nowNode) {
+      slot.innerHTML = delayBadge(nowNode.delay_ms, nowNode.timed_out, undefined, nowNode.history_ms);
+    } else if (slot && !nowNode) {
+      slot.innerHTML = "";
+    }
+    card.querySelectorAll<HTMLElement>(".cl-node[data-node]").forEach((el) => {
+      const active = el.dataset.node === g.now;
+      el.classList.toggle("active", active);
+      const nameSpan = el.querySelector<HTMLElement>(".cl-node-name");
+      if (nameSpan) {
+        const hasDot = !!nameSpan.querySelector(".cl-active-mark");
+        if (active && !hasDot) {
+          const dot = document.createElement("span");
+          dot.className = "cl-active-mark";
+          dot.setAttribute("aria-hidden", "true");
+          dot.textContent = "●";
+          nameSpan.prepend(dot);
+        } else if (!active && hasDot) {
+          nameSpan.querySelector(".cl-active-mark")?.remove();
+        }
+      }
+    });
+  });
+  patchExitStripDom(rootEl, ov);
+}
+
+/**
+ * 搜索 / 排序 / 地区 / 隐藏超时 / 折叠 的就地筛选：
+ * 只切换 hidden、移动已有 .cl-node 节点顺序与更新文本，绝不重建 innerHTML，
+ * 因此输入框焦点与已有节点 DOM 引用 100% 保持。
+ */
+function filterGroupsDomInPlace(rootEl: HTMLElement, ov: ClashOverview | null, reorderGroups = false): void {
+  if (!ov || ov.status !== "online") return;
+  const wrap = rootEl.querySelector<HTMLElement>("#cl-groups-wrap");
+  if (!wrap) return;
+
+  const q = nodeQuery.trim().toLowerCase();
+  const cardByGroup = new Map<string, HTMLElement>();
+  wrap.querySelectorAll<HTMLElement>(":scope > .cl-group[data-group]").forEach((c) => {
+    cardByGroup.set(c.dataset.group ?? "", c);
+  });
+
+  let anyGroupVisible = false;
+  for (const g of ov.groups) {
+    const card = cardByGroup.get(g.name);
+    if (!card) continue;
+    if (reorderGroups) wrap.appendChild(card);
+
+    const collapsed = collapsedGroups.has(g.name);
+    card.classList.toggle("collapsed", collapsed);
+    const foldBtn = card.querySelector<HTMLButtonElement>(":scope > .cl-group-head .cl-fold-group");
+    if (foldBtn) {
+      foldBtn.setAttribute("aria-expanded", String(!collapsed));
+      foldBtn.title = collapsed ? "展开策略组" : "折叠策略组";
+    }
+
+    const regionMatch =
+      nodeRegion === "all" || g.nodes.some((n) => matchNodeRegion(n.name) === nodeRegion);
+    const groupNameMatched = !q || g.name.toLowerCase().includes(q);
+    const groupVisible =
+      regionMatch &&
+      (groupNameMatched || g.nodes.some((n) => n.name.toLowerCase().includes(q)));
+    card.hidden = !groupVisible;
+    if (groupVisible) anyGroupVisible = true;
+
+    const regionNodes =
+      nodeRegion === "all"
+        ? g.nodes
+        : g.nodes.filter((n) => matchNodeRegion(n.name) === nodeRegion);
+    const ordered = filterAndSortNodes(regionNodes, {
+      query: groupNameMatched ? "" : nodeQuery,
+      hideTimeout: hideTimeoutNodes,
+      hideBanner: hideBannerNodes,
+      sort: nodeSort,
+      activeName: g.now,
+    });
+    const orderedSet = new Set(ordered.map((n) => n.name));
+
+    const cont = card.querySelector<HTMLElement>(":scope > .cl-nodes");
+    if (cont) {
+      const nodeEls = new Map<string, HTMLElement>();
+      cont.querySelectorAll<HTMLElement>(":scope > .cl-node[data-node]").forEach((el) => {
+        nodeEls.set(el.dataset.node ?? "", el);
+      });
+      let emptyHint = cont.querySelector<HTMLElement>(":scope > .cl-node-empty-hint");
+      if (!emptyHint) {
+        emptyHint = document.createElement("div");
+        emptyHint.className = "muted cl-node-empty-hint";
+        emptyHint.style.cssText = "font-size:12.5px;padding:6px 2px;grid-column:1/-1";
+        emptyHint.textContent = "（当前筛选下无匹配节点）";
+      }
+      emptyHint.hidden = ordered.length > 0;
+      const nextChildren: HTMLElement[] = [];
+      for (const n of ordered) {
+        const el = nodeEls.get(n.name);
+        if (el) {
+          el.hidden = false;
+          nextChildren.push(el);
+          nodeEls.delete(n.name);
+        }
+      }
+      // 未进入当前可见排序列表的既有节点保留在 DOM 尾部并隐藏（避免重建）
+      for (const n of g.nodes) {
+        const el = nodeEls.get(n.name);
+        if (el) {
+          el.hidden = true;
+          if (orderedSet.has(n.name)) continue;
+          nextChildren.push(el);
+          nodeEls.delete(n.name);
+        }
+      }
+      nextChildren.push(emptyHint);
+      cont.replaceChildren(...nextChildren);
+    }
+
+    card.dataset.visCount = String(ordered.length);
+    const availCount = g.nodes.filter((n) => n.delay_ms != null && n.delay_ms > 0).length;
+    const countEl = card.querySelector<HTMLElement>(".cl-group-count");
+    if (countEl) {
+      const txt = `${ordered.length}/${g.nodes.length}${availCount ? ` · ${availCount} 可用` : ""}`;
+      if (countEl.textContent !== txt) countEl.textContent = txt;
+    }
+  }
+
+  const emptyMsg = wrap.querySelector<HTMLElement>("#cl-filter-empty-msg");
+  if (emptyMsg) {
+    emptyMsg.hidden = anyGroupVisible || !ov.groups.length;
+    if (emptyMsg.parentElement === wrap && wrap.lastElementChild !== emptyMsg) {
+      wrap.appendChild(emptyMsg);
+    }
+  }
+
+  rootEl.querySelectorAll<HTMLButtonElement>(".cl-region-pill").forEach((b) => {
+    b.setAttribute("aria-pressed", String((b.dataset.region ?? "all") === nodeRegion));
+  });
+  const summary = delaySummaryText(ov);
+  const sumEl = rootEl.querySelector<HTMLElement>(".cl-delay-summary");
+  if (sumEl && sumEl.textContent !== summary) sumEl.textContent = summary;
+  const foldAllBtn = rootEl.querySelector<HTMLButtonElement>("#cl-fold-all-toggle");
+  if (foldAllBtn) {
+    const allCollapsed =
+      ov.groups.length > 0 && ov.groups.every((g) => collapsedGroups.has(g.name));
+    foldAllBtn.textContent = allCollapsed ? "全部展开" : "全部折叠";
+  }
+  const navNodeEl = rootEl.querySelector<HTMLElement>("#cl-nav-node-count");
+  if (navNodeEl) {
+    const n = uniqueRealNodeCount(ov);
+    navNodeEl.textContent = n > 0 ? String(n) : "";
+    navNodeEl.hidden = n <= 0;
+  }
+  patchExitStripDom(rootEl, ov);
 }
 
 function statusBadge(status?: string): string {
@@ -379,16 +1009,6 @@ function editorHtml(inst?: ClashInstanceView): string {
 }
 
 function groupCardHtml(g: ProxyGroupView): string {
-  const regionFiltered =
-    nodeRegion === "all"
-      ? g.nodes
-      : g.nodes.filter((n) => matchNodeRegion(n.name) === nodeRegion);
-  const nodes = filterAndSortNodes(regionFiltered, {
-    query: nodeQuery,
-    hideTimeout: hideTimeoutNodes,
-    sort: nodeSort,
-    activeName: g.now,
-  });
   const isAllNodes = g.type === "AllNodes";
   const selectable =
     isAllNodes || g.type === "Selector" || g.type === "Fallback" || g.type === "URLTest";
@@ -411,9 +1031,9 @@ function groupCardHtml(g: ProxyGroupView): string {
           <button type="button" class="icon-btn cl-fold-group" data-group="${ui.esc(g.name)}" title="${collapsed ? "展开策略组" : "折叠策略组"}" aria-expanded="${!collapsed}">${icon.chevron(14)}</button>
           <strong style="font-size:14px">${ui.esc(g.name)}</strong>
           <span class="badge plain ${g.type === "URLTest" ? "ok" : g.type === "AllNodes" ? "info" : ""}">${ui.esc(typeLabel)}</span>
-          <span class="faint" style="font-size:11.5px;font-family:var(--mono)">${nodes.length}/${g.nodes.length}${availCount ? ` · ${availCount} 可用` : ""}</span>
+          <span class="faint cl-group-count" style="font-size:11.5px;font-family:var(--mono)">${g.nodes.length}/${g.nodes.length}${availCount ? ` · ${availCount} 可用` : ""}</span>
           ${g.now ? `<span class="cl-now-pill" title="当前选中节点">当前：<b class="cl-group-now">${ui.esc(g.now)}</b></span>` : ""}
-          ${nowNode ? `<span class="cl-group-now-delay">${delayBadge(nowNode.delay_ms, nowNode.timed_out)}</span>` : ""}
+          ${nowNode ? `<span class="cl-group-now-delay">${delayBadge(nowNode.delay_ms, nowNode.timed_out, undefined, nowNode.history_ms)}</span>` : ""}
         </div>
         <div class="actions">
           <button type="button" class="cl-pin-group" data-group="${ui.esc(g.name)}" aria-pressed="${g.pinned}" title="置顶到 Clash 页与快捷小窗"><span class="cl-btn-ic">${g.pinned ? icon.starFill(13) : icon.star(13)}</span>${g.pinned ? "已置顶" : "置顶"}</button>
@@ -425,16 +1045,11 @@ function groupCardHtml(g: ProxyGroupView): string {
           }
         </div>
       </div>
-      ${
-        collapsed
-          ? ""
-          : `<div class="cl-nodes">
-        ${
-          nodes.length
-            ? nodes
-                .map((n) => {
-                  const active = n.name === g.now;
-                  return `
+      <div class="cl-nodes">
+        ${g.nodes
+          .map((n) => {
+            const active = n.name === g.now;
+            return `
                     <div class="cl-node ${active ? "active" : ""} ${n.pinned ? "pinned" : ""}" data-group="${ui.esc(g.name)}" data-node="${ui.esc(n.name)}" data-selectable="${selectable ? "1" : "0"}" ${selectable ? 'role="button" tabindex="0"' : ""}>
                       <div class="cl-node-top">
                         <span class="cl-node-name" title="${ui.esc(n.name)}">${active ? `<span class="cl-active-mark" aria-hidden="true">●</span>` : ""}${ui.esc(n.name)}</span>
@@ -442,66 +1057,88 @@ function groupCardHtml(g: ProxyGroupView): string {
                       </div>
                       <div class="cl-node-meta">
                         <span class="faint cl-node-proto">${ui.esc(n.type)}${n.udp ? " · UDP" : ""}</span>
-                        ${delayBadge(n.delay_ms, n.timed_out, n.name)}
+                        ${delayBadge(n.delay_ms, n.timed_out, n.name, n.history_ms)}
                       </div>
                     </div>`;
-                })
-                .join("")
-            : `<div class="muted" style="font-size:12.5px;padding:6px 2px">（当前筛选下无匹配节点）</div>`
-        }
-      </div>`
-      }
+          })
+          .join("")}
+        <div class="muted cl-node-empty-hint" hidden style="font-size:12.5px;padding:6px 2px;grid-column:1/-1">（当前筛选下无匹配节点）</div>
+      </div>
     </div>
   `;
 }
 
-function groupsListHtml(overview: ClashOverview | null, healthStatus?: string): string {
+function groupsListHtml(
+  overview: ClashOverview | null,
+  healthStatus?: string,
+  autoStartChecked?: boolean,
+  readonly = false,
+): string {
   if (overview?.status !== "online") {
     if (editingOpen) return "";
     const isLocal = overview?.instance.kind === "local";
     if (isLocal && healthStatus === "starting") {
-      return `<div class="card">
-        <h2 style="margin:0 0 6px">内置 Mihomo 正在启动…</h2>
-        <div class="muted" style="font-size:13px">正在校验配置并启动内置内核，完成后将自动刷新策略组与全部服务器。</div>
-      </div>`;
-    }
-    if (isLocal) {
-      return `<div class="card">
-        <h2 style="margin:0 0 6px">内置 Mihomo 尚未启动</h2>
-        <div class="muted" style="font-size:13px;margin-bottom:10px">${
-          overview?.message
-            ? ui.esc(overview.message)
-            : "点击下方按钮即可立即启动内置内核；也可在「订阅与内核」中开启「打开软件自动启动」。"
-        }</div>
-        <div class="actions">
-          <button type="button" class="primary" id="cl-local-start-offline"><span class="cl-btn-ic">${icon.zap(13)}</span>立即启动内置 Mihomo</button>
-          <button type="button" id="cl-local-open-core">打开订阅与内核</button>
+      return `<div class="card cl-offline-card">
+        <div class="cl-offline-head">
+          <span class="cl-offline-icon is-info">${icon.zap(18)}</span>
+          <div>
+            <h2>内置 Mihomo 正在启动…</h2>
+            <p class="muted">正在校验配置并拉起内核，完成后将自动切换到策略组。</p>
+          </div>
         </div>
       </div>`;
     }
-    return `<div class="card"><div class="muted">无法加载策略组。请确认 NAS 上 Mihomo External Controller 已开启，或点击「编辑」检查地址与 Secret。</div></div>`;
+    if (isLocal) {
+      const hung = (overview?.message ?? "").includes("无响应");
+      return `<div class="card cl-offline-card">
+        <div class="cl-offline-head">
+          <span class="cl-offline-icon ${hung ? "is-warn" : ""}">${hung ? icon.warn(18) : icon.power(18)}</span>
+          <div>
+            <h2>${hung ? "内置 Mihomo 控制端口无响应" : "内置 Mihomo 尚未启动"}</h2>
+            <p class="muted">${
+              overview?.message
+                ? ui.esc(overview.message)
+                : "启动后即可管理策略组、测速与分流规则；如还没有订阅，也可一键粘贴导入。"
+            }</p>
+          </div>
+        </div>
+        <div class="actions" style="margin-top:14px;align-items:center;flex-wrap:wrap">
+          <button type="button" class="primary" id="cl-local-start-offline" ${readonly ? "disabled" : ""}><span class="cl-btn-ic">${hung ? icon.refresh(13) : icon.zap(13)}</span>${hung ? "重启内置 Mihomo" : "立即启动内置 Mihomo"}</button>
+          <button type="button" id="cl-local-open-core">导入订阅 / 配置内核</button>
+          ${
+            autoStartChecked !== undefined
+              ? `<label class="row cl-offline-opt" title="下次打开速网 SuNet 时在后台自动拉起内置 Mihomo">
+                  <input type="checkbox" id="cl-local-autostart-quick" ${autoStartChecked ? "checked" : ""} ${readonly ? "disabled" : ""} /> 打开软件自动启动
+                </label>`
+              : ""
+          }
+        </div>
+      </div>`;
+    }
+    return `<div class="card cl-offline-card">
+      <div class="cl-offline-head">
+        <span class="cl-offline-icon is-warn">${icon.warn(18)}</span>
+        <div>
+          <h2>无法连接到「${ui.esc(overview?.instance.name ?? "Clash 实例")}」</h2>
+          <p class="muted">${
+            overview?.message
+              ? ui.esc(overview.message)
+              : "请确认远端 Mihomo / OpenClash 服务与 External Controller 已开启。"
+          }</p>
+        </div>
+      </div>
+      <div class="actions" style="margin-top:14px;flex-wrap:wrap">
+        <button type="button" class="primary" id="cl-remote-retry"><span class="cl-btn-ic">${icon.refresh(13)}</span>重试连接</button>
+        <button type="button" id="cl-remote-edit" ${readonly ? "disabled" : ""}>检查地址与 Secret</button>
+        <button type="button" id="cl-local-open-core">切换到内置内核</button>
+      </div>
+    </div>`;
   }
   if (!overview.groups.length) {
     return `<div class="card"><div class="muted">Controller 已连接，但未返回任何策略组。</div></div>`;
   }
-  const q = nodeQuery.trim().toLowerCase();
-  const visibleGroups =
-    q || nodeRegion !== "all"
-      ? overview.groups.filter((g) => {
-          const regionMatch =
-            nodeRegion === "all" || g.nodes.some((n) => matchNodeRegion(n.name) === nodeRegion);
-          if (!regionMatch) return false;
-          if (!q) return true;
-          return (
-            g.name.toLowerCase().includes(q) ||
-            g.nodes.some((n) => n.name.toLowerCase().includes(q))
-          );
-        })
-      : overview.groups;
-  if (!visibleGroups.length) {
-    return `<div class="card"><div class="empty">当前筛选条件下没有匹配的节点或策略组</div></div>`;
-  }
-  return visibleGroups.map(groupCardHtml).join("");
+  return `${overview.groups.map(groupCardHtml).join("")}
+    <div class="card" id="cl-filter-empty-msg" hidden><div class="empty">当前筛选条件下没有匹配的节点或策略组</div></div>`;
 }
 
 function regionBarHtml(overview: ClashOverview | null): string {
@@ -513,6 +1150,7 @@ function regionBarHtml(overview: ClashOverview | null): string {
   for (const g of overview.groups) {
     for (const n of g.nodes) {
       if (seen.has(n.name)) continue;
+      if (hideBannerNodes && isBannerNode(n.name) && n.name !== g.now) continue;
       seen.add(n.name);
       if (n.delay_ms != null && n.delay_ms > 0) {
         if (n.delay_ms < 150) okFast += 1;
@@ -541,7 +1179,7 @@ function regionBarHtml(overview: ClashOverview | null): string {
                .join("")}`
           : ""
       }
-      ${summary ? `<span class="cl-delay-summary">${ui.esc(summary)}</span>` : ""}
+      <span class="cl-delay-summary">${ui.esc(summary)}</span>
     </div>
   `;
 }
@@ -630,10 +1268,38 @@ function traceViewHtml(readonly: boolean): string {
   `;
 }
 
-function connectionsTableHtml(): { summary: string; body: string } {
+interface ConnectionRowModel {
+  key: string;
+  cells: string[];
+}
+
+interface ConnectionModel {
+  summary: string;
+  modeKey: string;
+  theadHtml: string;
+  rows: ConnectionRowModel[];
+  emptyHtml: string;
+}
+
+function fmtRate(bytesPerSec: number | undefined): string {
+  return `${formatBytes(Math.max(0, Math.round(bytesPerSec ?? 0)))}/s`;
+}
+
+function buildConnectionModel(): ConnectionModel {
   const snap = lastConns;
   const q = connQuery.trim().toLowerCase();
+  const rates = lastConnRates;
   const filtered = (snap?.connections ?? []).filter((c) => {
+    if (connFilter === "direct") {
+      if (!c.chains.some((x) => x.toUpperCase() === "DIRECT")) return false;
+    } else if (connFilter === "proxy") {
+      if (c.chains.every((x) => x.toUpperCase() === "DIRECT" || x.toUpperCase() === "REJECT")) {
+        return false;
+      }
+    } else if (connFilter === "active") {
+      const r = rates?.byId.get(c.id);
+      if (!r || r.downRate + r.upRate <= 0) return false;
+    }
     if (!q) return true;
     return `${c.host} ${c.process} ${c.rule} ${c.rule_payload} ${c.chains.join(" ")}`
       .toLowerCase()
@@ -641,81 +1307,163 @@ function connectionsTableHtml(): { summary: string; body: string } {
   });
 
   const summary = snap
-    ? `共 ${filtered.length} 条 · ↑${formatBytes(snap.upload_total)} ↓${formatBytes(snap.download_total)}`
+    ? `共 ${filtered.length} 条${rates?.hasRates ? ` · 实时 ↓${fmtRate(rates.totalDownRate)} ↑${fmtRate(rates.totalUpRate)}` : ""} · 累计 ↑${formatBytes(snap.upload_total)} ↓${formatBytes(snap.download_total)}`
     : "";
 
-  let body = "";
   if (!snap) {
-    body = `<div class="muted">暂无连接快照，点击「刷新连接」获取。</div>`;
-  } else if (connAgg === "list") {
-    body = filtered.length
-      ? `<div class="table-wrap plain"><table>
-          <thead><tr><th>目标（点击透视）</th><th>进程</th><th>规则</th><th>策略链</th><th>流量 ↑/↓</th><th style="width:60px"></th></tr></thead>
-          <tbody>
-            ${filtered
-              .slice(0, 150)
-              .map(
-                (c) => `<tr>
-                  <td style="font-family:var(--mono);font-size:12px">
-                    ${
-                      c.host
-                        ? `<button type="button" class="link cl-conn-trace" data-host="${ui.esc(c.host)}" title="四层分流诊断：${ui.esc(c.host)}">${ui.esc(c.host)}${c.destination_port ? `:${ui.esc(c.destination_port)}` : ""}</button>`
-                        : "—"
-                    }
-                  </td>
-                  <td class="faint">${ui.esc(c.process || "—")}</td>
-                  <td class="faint" style="font-size:12px">${ui.esc(c.rule)}${c.rule_payload ? `:${ui.esc(c.rule_payload)}` : ""}</td>
-                  <td style="font-size:12px">${ui.esc(c.chains.slice().reverse().join(" → "))}</td>
-                  <td style="font-family:var(--mono);font-size:11.5px">${ui.esc(formatBytes(c.upload))} / ${ui.esc(formatBytes(c.download))}</td>
-                  <td><button class="ghost sm cl-close-one" data-conn-id="${ui.esc(c.id)}">断开</button></td>
-                </tr>`,
-              )
-              .join("")}
-          </tbody>
-        </table></div>`
-      : `<div class="muted">当前筛选下没有活跃连接。</div>`;
-  } else {
-    const map = new Map<string, { count: number; up: number; down: number }>();
-    for (const c of filtered) {
-      const key = connAgg === "process" ? c.process || "（未知进程）" : c.host || "（未知目标）";
-      const cur = map.get(key) ?? { count: 0, up: 0, down: 0 };
-      cur.count += 1;
-      cur.up += c.upload;
-      cur.down += c.download;
-      map.set(key, cur);
-    }
-    const rows = Array.from(map.entries()).sort((a, b) => b[1].down + b[1].up - (a[1].down + a[1].up));
-    body = rows.length
-      ? `<div class="table-wrap plain"><table>
-          <thead><tr><th>${connAgg === "process" ? "进程" : "目标（点击透视）"}</th><th>连接数</th><th>上传</th><th>下载</th><th>合计</th></tr></thead>
-          <tbody>
-            ${rows
-              .slice(0, 100)
-              .map(
-                ([k, v]) => `<tr>
-                  <td style="font-family:var(--mono);font-size:12px">
-                    ${
-                      connAgg === "host" && !k.startsWith("（")
-                        ? `<button type="button" class="link cl-conn-trace" data-host="${ui.esc(k)}">${ui.esc(k)}</button>`
-                        : ui.esc(k)
-                    }
-                  </td>
-                  <td>${v.count}</td>
-                  <td style="font-family:var(--mono);font-size:12px">${ui.esc(formatBytes(v.up))}</td>
-                  <td style="font-family:var(--mono);font-size:12px">${ui.esc(formatBytes(v.down))}</td>
-                  <td style="font-family:var(--mono);font-size:12px"><b>${ui.esc(formatBytes(v.up + v.down))}</b></td>
-                </tr>`,
-              )
-              .join("")}
-          </tbody>
-        </table></div>`
-      : `<div class="muted">暂无可聚合的连接。</div>`;
+    return {
+      summary,
+      modeKey: "empty-snap",
+      theadHtml: "",
+      rows: [],
+      emptyHtml: `<div class="muted">暂无连接快照，点击「刷新连接」获取。</div>`,
+    };
   }
-  return { summary, body };
+  if (connAgg === "list") {
+    const rowsSrc = rates?.hasRates
+      ? filtered.slice().sort((a, b) => {
+          const ra = rates.byId.get(a.id);
+          const rb = rates.byId.get(b.id);
+          return (rb ? rb.downRate + rb.upRate : 0) - (ra ? ra.downRate + ra.upRate : 0);
+        })
+      : filtered;
+    const rows: ConnectionRowModel[] = rowsSrc.slice(0, 150).map((c) => {
+      const r = rates?.byId.get(c.id);
+      const rateCell = rates?.hasRates
+        ? `<span class="cl-live-rate">${fmtRate(r?.downRate)} ↓ · ${fmtRate(r?.upRate)} ↑</span>`
+        : `<span class="faint">—</span>`;
+      const hostCell = c.host
+        ? `<button type="button" class="link cl-conn-trace" data-host="${ui.esc(c.host)}" title="四层分流诊断：${ui.esc(c.host)}">${ui.esc(c.host)}${c.destination_port ? `:${ui.esc(c.destination_port)}` : ""}</button>`
+        : "—";
+      return {
+        key: c.id,
+        cells: [
+          hostCell,
+          ui.esc(c.process || "—"),
+          `${ui.esc(c.rule)}${c.rule_payload ? `:${ui.esc(c.rule_payload)}` : ""}`,
+          ui.esc(c.chains.slice().reverse().join(" → ")),
+          rateCell,
+          `${ui.esc(formatBytes(c.upload))} / ${ui.esc(formatBytes(c.download))}`,
+          `<button class="ghost sm cl-close-one" data-conn-id="${ui.esc(c.id)}">断开</button>`,
+        ],
+      };
+    });
+    return {
+      summary,
+      modeKey: "list",
+      theadHtml: `<tr><th>目标（点击透视）</th><th>进程</th><th>规则</th><th>策略链</th><th>实时 ↓/↑</th><th>累计 ↑/↓</th><th style="width:60px"></th></tr>`,
+      rows,
+      emptyHtml: `<div class="muted">当前筛选下没有活跃连接。</div>`,
+    };
+  }
+  const map = new Map<string, { count: number; up: number; down: number; upRate: number; downRate: number }>();
+  for (const c of filtered) {
+    const key = connAgg === "process" ? c.process || "（未知进程）" : c.host || "（未知目标）";
+    const cur = map.get(key) ?? { count: 0, up: 0, down: 0, upRate: 0, downRate: 0 };
+    const r = rates ? (connAgg === "process" ? rates.byProc.get(c.process) : rates.byHost.get(c.host)) : undefined;
+    cur.count += 1;
+    cur.up += c.upload;
+    cur.down += c.download;
+    cur.upRate += r?.upRate ?? 0;
+    cur.downRate += r?.downRate ?? 0;
+    map.set(key, cur);
+  }
+  const entries = Array.from(map.entries()).sort((a, b) => {
+    const live = a[1].downRate + a[1].upRate - (b[1].downRate + b[1].upRate);
+    if (rates?.hasRates && live !== 0) return -live;
+    return b[1].down + b[1].up - (a[1].down + a[1].up);
+  });
+  const rows: ConnectionRowModel[] = entries.slice(0, 100).map(([k, v]) => ({
+    key: `${connAgg}:${k}`,
+    cells: [
+      connAgg === "host" && !k.startsWith("（")
+        ? `<button type="button" class="link cl-conn-trace" data-host="${ui.esc(k)}">${ui.esc(k)}</button>`
+        : ui.esc(k),
+      String(v.count),
+      rates?.hasRates ? `${fmtRate(v.downRate)} ↓ · ${fmtRate(v.upRate)} ↑` : "—",
+      ui.esc(formatBytes(v.up)),
+      ui.esc(formatBytes(v.down)),
+      `<b>${ui.esc(formatBytes(v.up + v.down))}</b>`,
+    ],
+  }));
+  return {
+    summary,
+    modeKey: `agg:${connAgg}`,
+    theadHtml: `<tr><th>${connAgg === "process" ? "进程" : "目标（点击透视）"}</th><th>连接数</th><th>实时 ↓/↑</th><th>上传</th><th>下载</th><th>合计</th></tr>`,
+    rows,
+    emptyHtml: `<div class="muted">暂无可聚合的连接。</div>`,
+  };
+}
+
+function renderConnectionRowsHtml(model: ConnectionModel): string {
+  if (!model.rows.length) return model.emptyHtml;
+  return `<div class="table-wrap plain"><table class="cl-conn-table" data-mode="${model.modeKey}">
+    <thead>${model.theadHtml}</thead>
+    <tbody>${model.rows
+      .map(
+        (r) =>
+          `<tr data-rk="${ui.esc(r.key)}">${r.cells.map((c, i) => `<td class="cl-td-${i}">${c}</td>`).join("")}</tr>`,
+      )
+      .join("")}</tbody>
+  </table></div>`;
+}
+
+function applyConnectionModelInPlace(bodyEl: HTMLElement, model: ConnectionModel): void {
+  const sumEl = bodyEl.ownerDocument.querySelector("#cl-conn-summary");
+  if (sumEl) sumEl.textContent = model.summary;
+  const navConnEl = bodyEl.ownerDocument.querySelector<HTMLElement>("#cl-nav-conn-count");
+  if (navConnEl) {
+    const cnt = lastConns?.connections.length ?? 0;
+    navConnEl.textContent = cnt > 0 ? String(cnt) : "";
+    navConnEl.hidden = cnt <= 0;
+  }
+  const prevTable = bodyEl.querySelector<HTMLTableElement>("table.cl-conn-table");
+  if (!model.rows.length) {
+    if (prevTable || bodyEl.dataset.emptyKey !== model.emptyHtml) {
+      // pi-lens-ignore: no-inner-html-js -- 所有动态字段均经 ui.esc 转义
+      bodyEl.innerHTML = model.emptyHtml;
+      bodyEl.dataset.emptyKey = model.emptyHtml;
+    }
+    return;
+  }
+  if (!prevTable || prevTable.dataset.mode !== model.modeKey) {
+    bodyEl.dataset.emptyKey = "";
+    // pi-lens-ignore: no-inner-html-js -- 所有动态字段均经 ui.esc 转义
+    bodyEl.innerHTML = renderConnectionRowsHtml(model);
+    return;
+  }
+  const tbody = prevTable.querySelector("tbody");
+  if (!tbody) return;
+  const scrollWrap = bodyEl.querySelector<HTMLElement>(".table-wrap");
+  const scrollTop = scrollWrap?.scrollTop ?? 0;
+
+  const existing = new Map<string, HTMLTableRowElement>();
+  tbody.querySelectorAll<HTMLTableRowElement>("tr[data-rk]").forEach((tr) => {
+    existing.set(tr.dataset.rk ?? "", tr);
+  });
+  const ordered: HTMLTableRowElement[] = [];
+  for (const r of model.rows) {
+    let tr = existing.get(r.key);
+    if (tr) {
+      existing.delete(r.key);
+      const tds = tr.querySelectorAll("td");
+      for (let i = 0; i < r.cells.length && i < tds.length; i++) {
+        if (tds[i].innerHTML !== r.cells[i]) tds[i].innerHTML = r.cells[i];
+      }
+    } else {
+      tr = document.createElement("tr");
+      tr.dataset.rk = r.key;
+      tr.innerHTML = r.cells.map((c, i) => `<td class="cl-td-${i}">${c}</td>`).join("");
+    }
+    ordered.push(tr);
+  }
+  for (const stale of existing.values()) stale.remove();
+  tbody.replaceChildren(...ordered);
+  if (scrollWrap) scrollWrap.scrollTop = scrollTop;
 }
 
 function connectionsViewHtml(): string {
-  const { summary, body } = connectionsTableHtml();
+  const model = buildConnectionModel();
   return `
     <div class="card">
       <div class="row-between" style="flex-wrap:wrap;gap:8px;margin-bottom:10px">
@@ -726,19 +1474,92 @@ function connectionsViewHtml(): string {
             <button type="button" class="cl-conn-agg" data-agg="host" aria-pressed="${connAgg === "host"}">按域名</button>
             <button type="button" class="cl-conn-agg" data-agg="process" aria-pressed="${connAgg === "process"}">按进程</button>
           </div>
+          <div class="segmented" role="group" aria-label="连接筛选">
+            <button type="button" class="cl-conn-filter" data-filter="all" aria-pressed="${connFilter === "all"}">全部</button>
+            <button type="button" class="cl-conn-filter" data-filter="proxy" aria-pressed="${connFilter === "proxy"}">走代理</button>
+            <button type="button" class="cl-conn-filter" data-filter="direct" aria-pressed="${connFilter === "direct"}">直连</button>
+            <button type="button" class="cl-conn-filter" data-filter="active" aria-pressed="${connFilter === "active"}">有流量</button>
+          </div>
           <label class="row" style="font-size:12px">
-            <input type="checkbox" id="cl-conn-auto" ${connAutoRefresh ? "checked" : ""} /> 2秒自动刷新
+            <input type="checkbox" id="cl-conn-auto" ${connAutoRefresh ? "checked" : ""} /> 实时刷新（1.5s）
           </label>
         </div>
         <div class="actions">
-          <span id="cl-conn-summary" class="faint" style="font-family:var(--mono);font-size:12px">${ui.esc(summary)}</span>
+          <span id="cl-conn-summary" class="faint" style="font-family:var(--mono);font-size:12px">${ui.esc(model.summary)}</span>
           <button type="button" id="cl-conn-refresh">刷新连接</button>
           <button type="button" class="danger" id="cl-conn-close-all">全部断开</button>
         </div>
       </div>
-      <div id="cl-conn-body">${body}</div>
+      <div id="cl-conn-body">${renderConnectionRowsHtml(model)}</div>
     </div>
   `;
+}
+
+function ruleMatchViewHtml(): string {
+  return `
+    <div class="card">
+      <div class="row-between" style="flex-wrap:wrap;gap:8px;margin-bottom:6px">
+        <h2 style="margin:0;font-size:16px">规则速查</h2>
+        <span class="faint" style="font-size:12px">本地离线模拟命中 · 按内核规则优先级 · 毫秒级返回</span>
+      </div>
+      <p class="hint" style="margin:0 0 12px">输入域名、URL 或 IP，本地按内核当前规则列表自上而下匹配（不发网络请求）。对排在匹配项之前、无法离线展开的 GEOSITE / 规则集等会如实提示不确定性；可一键跳转「四层诊断」实测对照。</p>
+      <div class="row" style="flex-wrap:wrap;gap:8px">
+        <input type="text" id="cl-rule-query" value="${ui.esc(ruleQuery)}" placeholder="域名 / URL / IP，如 www.google.com 或 https://api.openai.com:443" style="flex:1;min-width:240px" />
+        <input type="text" id="cl-rule-process" value="${ui.esc(ruleProcess)}" placeholder="进程名（可选，如 chrome.exe）" style="width:210px" />
+        <button type="button" class="primary" id="cl-rule-run">测试规则</button>
+      </div>
+      <div class="row" style="flex-wrap:wrap;gap:6px;margin-top:10px;font-size:12px;align-items:center">
+        <span class="faint">快速示例：</span>
+        ${["www.google.com", "api.openai.com", "www.baidu.com", "1.1.1.1:443", "github.com:22"]
+          .map((q) => `<button type="button" class="ghost sm cl-rule-preset" data-q="${ui.esc(q)}">${ui.esc(q)}</button>`)
+          .join("")}
+      </div>
+      <div id="cl-rule-result" style="margin-top:14px">${ruleMatchResultHtml(lastRuleMatch)}</div>
+    </div>
+  `;
+}
+
+function ruleMatchResultHtml(res: RuleMatchPreview | null, errMsg = ""): string {
+  if (errMsg) return `<div class="hint error-text">${ui.esc(errMsg)}</div>`;
+  if (!res) {
+    return `<div class="muted" style="font-size:13px">输入域名后按回车或点击「测试规则」。此处为离线规则表模拟，若需确认 DNS 解析与规则集展开后的真实命中，可点击结果中的「四层实测对照」。</div>`;
+  }
+  const head = res.matched
+    ? `<div class="row-between" style="flex-wrap:wrap;gap:8px">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span class="badge ok">命中</span>
+          <strong style="font-size:15px">${ui.esc(res.target || "—")}</strong>
+          <span class="badge plain mono">${ui.esc(res.type)}${res.payload ? `,${ui.esc(res.payload)}` : ""}</span>
+        </div>
+        <span class="faint" style="font-size:12px">第 ${res.matched_index ?? "?"} / ${res.rule_total} 条规则 · ${res.elapsed_us} µs</span>
+      </div>`
+    : `<div class="row-between" style="flex-wrap:wrap;gap:8px">
+        <div style="display:flex;align-items:center;gap:8px">
+          <span class="badge warn">未命中显式规则</span>
+          <span class="faint" style="font-size:12px">已遍历 ${res.rule_total} 条规则（${res.elapsed_us} µs），通常说明缺少 MATCH 兜底或规则未加载</span>
+        </div>
+      </div>`;
+  const meta = `<div class="faint" style="font-size:12px;margin-top:8px">目标：${ui.esc(res.normalized_host)}${res.port ? `:${res.port}` : ""}${res.process ? ` · 进程：${ui.esc(res.process)}` : ""}</div>`;
+  const unc =
+    res.uncertain.length > 0
+      ? `<div class="cl-rule-uncertain">
+          <b style="font-size:12.5px">注意：匹配位置之前有 ${res.uncertain.length} 条无法离线精确展开的前置规则</b>
+          <div class="faint" style="font-size:11.5px;margin-top:2px">内核实际运行时可能先命中这些规则（如 GEOSITE / 未展开规则集 / 需 DNS 解析的 IP 规则），建议用下方四层实测交叉确认：</div>
+          <ul style="margin:6px 0 0;padding-left:18px;font-size:12px;font-family:var(--mono)">
+            ${res.uncertain
+              .slice(0, 6)
+              .map(
+                (u) =>
+                  `<li>#${u.index} ${ui.esc(u.type)},${ui.esc(u.payload)} → ${ui.esc(u.proxy)} <span class="faint">(${ui.esc(u.reason)})</span></li>`,
+              )
+              .join("")}
+          </ul>
+        </div>`
+      : "";
+  const verify = res.normalized_host
+    ? `<div style="margin-top:12px"><button type="button" class="ghost sm cl-rule-verify" data-host="${ui.esc(res.normalized_host)}">四层实测对照 ${ui.esc(res.normalized_host)} →</button></div>`
+    : "";
+  return `<div class="cl-rule-result-box">${head}${meta}${unc}${verify}</div>`;
 }
 
 function customGroupsRowsHtml(): string {
@@ -978,9 +1799,109 @@ function coreViewHtml(
   readonly: boolean,
   active?: ClashInstanceView,
 ): string {
+  // 按上手与使用优先级重排：内置内核 → 订阅一键导入 → GFWList 分流 → 场景自动切换 → 终端工具箱
   return `
-    ${proxyToolsCardHtml(active)}
-    ${gfwlistCardHtml(gfw, pac, readonly)}
+    <div class="card">
+      <div class="row-between" style="margin-bottom:8px;flex-wrap:wrap;gap:8px">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <h2 style="margin:0">内置 Mihomo 内核托管</h2>
+          ${core?.bundled ? `<span class="badge plain ok">内置</span>` : ""}
+          <span class="badge ${core?.running ? "ok" : core?.installed ? "ok" : "warn"}">${
+            core?.running
+              ? `运行中 PID ${core.pid}`
+              : core?.bundled
+                ? "已就绪（开箱即用）"
+                : core?.installed
+                  ? "已就绪"
+                  : "未检测到内核"
+          }</span>
+        </div>
+        <div class="actions">
+          <button type="button" id="cl-core-check-update" ${readonly ? "disabled" : ""} title="查询 MetaCubeX/mihomo 最新发行版本">检查更新</button>
+          ${
+            lastCoreUpdateCheck?.has_update
+              ? `<button type="button" class="primary" id="cl-core-online-update" ${readonly ? "disabled" : ""}>更新至 ${ui.esc(lastCoreUpdateCheck.latest_version)}</button>`
+              : ""
+          }
+          <button type="button" id="cl-core-save" ${readonly ? "disabled" : ""}>保存设置</button>
+          ${
+            core?.running
+              ? `<button type="button" class="danger" id="cl-core-stop">停止内置内核</button>`
+              : `<button type="button" class="primary" id="cl-core-start" ${readonly || !core?.installed ? "disabled" : ""}>启动内置内核</button>`
+          }
+        </div>
+      </div>
+      ${
+        lastCoreUpdateCheck
+          ? `<div class="hint ${lastCoreUpdateCheck.has_update ? "ok-text" : ""}" style="margin:0 0 8px;font-size:12px">${ui.esc(lastCoreUpdateCheck.message)}${lastCoreUpdateCheck.asset_size ? ` · 包大小 ${ui.esc(formatBytes(lastCoreUpdateCheck.asset_size))}` : ""}</div>`
+          : ""
+      }
+      ${
+        core?.enable_tun
+          ? `<div class="hint warn-text" style="margin:0 0 8px;font-size:12px">已启用 TUN 全局接管模式，通常无需再开启「联动系统代理」；若与系统代理叠加导致异常，请在此停止或重启内核。</div>`
+          : ""
+      }
+      <div class="field-grid">
+        <span>绑定订阅</span>
+        <select id="cl-core-sub">
+          <option value="">默认直连模式（无订阅也可直接启动）</option>
+          ${subs.map((s) => `<option value="${ui.esc(s.id)}" ${core?.active_subscription_id === s.id ? "selected" : ""}>${ui.esc(s.name)}</option>`).join("")}
+        </select>
+        <span>常用设置</span>
+        <div style="display:flex;gap:8px 14px;align-items:center;flex-wrap:wrap">
+          <span style="display:inline-flex;align-items:center;gap:6px">
+            <span class="faint" style="font-size:12px">Mixed</span>
+            <input type="number" id="cl-core-mixed" value="${core?.mixed_port ?? 7897}" style="width:82px" />
+          </span>
+          <span style="display:inline-flex;align-items:center;gap:6px">
+            <span class="faint" style="font-size:12px">Controller</span>
+            <input type="number" id="cl-core-ctrl" value="${core?.controller_port ?? 9097}" style="width:82px" />
+          </span>
+          <span style="display:inline-flex;align-items:center;gap:14px;flex-wrap:wrap">
+            <label class="row" style="font-size:12px;white-space:nowrap"><input type="checkbox" id="cl-core-autostart" ${core?.auto_start !== false ? "checked" : ""} /> 打开软件自动启动</label>
+            <label class="row" style="font-size:12px;white-space:nowrap"><input type="checkbox" id="cl-core-fallback" ${core?.auto_port_fallback !== false ? "checked" : ""} /> 冲突自动换端口</label>
+          </span>
+        </div>
+      </div>
+      <details class="help cl-adv-details" style="margin-top:10px">
+        <summary>高级内核设置（TUN / DNS 防泄漏 / IPv6 / Sniffer / 自定义二进制）</summary>
+        <div class="field-grid" style="margin-top:10px">
+          <span>安全 TUN</span>
+          <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+            <label class="row" style="font-size:12.5px"><input type="checkbox" id="cl-core-tun" ${core?.enable_tun ? "checked" : ""} /> 启用 TUN（按需提权 + SHA-256 校验）</label>
+            <select id="cl-core-tun-stack" style="height:26px;font-size:12px">
+              ${["mixed", "system", "gvisor"]
+                .map((s) => `<option value="${s}" ${(core?.tun_stack ?? "mixed") === s ? "selected" : ""}>stack: ${s}</option>`)
+                .join("")}
+            </select>
+            <label class="row" style="font-size:12.5px"><input type="checkbox" id="cl-core-dns-guard" ${core?.dns_leak_guard !== false ? "checked" : ""} /> DNS 防泄漏 &amp; Fake-IP 内网过滤</label>
+          </div>
+          <span>内核特性</span>
+          <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap">
+            <label class="row" style="font-size:12.5px"><input type="checkbox" id="cl-core-ipv6" ${core?.enable_ipv6 ? "checked" : ""} /> IPv6 双栈路由与 DNS</label>
+            <label class="row" style="font-size:12.5px"><input type="checkbox" id="cl-core-sniffer" ${core?.sniffer_enabled !== false ? "checked" : ""} /> 域名嗅探（Sniffer）</label>
+            <label class="row" style="font-size:12.5px"><input type="checkbox" id="cl-core-unified" ${core?.unified_delay !== false ? "checked" : ""} /> 统一延迟 &amp; TCP 并发</label>
+            <label class="row" style="font-size:12.5px"><input type="checkbox" id="cl-core-allow-lan" ${core?.allow_lan ? "checked" : ""} /> 允许局域网设备连接</label>
+          </div>
+          <span>自定义内核</span>
+          <div style="display:flex;gap:8px;width:100%">
+            <input type="text" id="cl-core-import-path" placeholder="${os.IS_MACOS ? "输入本地 mihomo 的绝对路径" : "输入本地 mihomo / mihomo.exe 的绝对路径"}" style="flex:1" />
+            <button type="button" id="cl-core-import-btn" ${readonly ? "disabled" : ""}>导入并校验</button>
+          </div>
+        </div>
+      </details>
+      ${
+        core?.warnings?.length
+          ? `<div class="warn-text" style="font-size:12px;margin-top:8px">${core.warnings.map((w) => `⚠ ${ui.esc(w)}`).join("<br/>")}</div>`
+          : ""
+      }
+      ${
+        core?.sha256
+          ? `<div class="faint" style="font-family:var(--mono);font-size:11.5px;margin-top:8px">SHA-256: ${ui.esc(core.sha256.slice(0, 24))}… · ${ui.esc(core.version)}</div>`
+          : ""
+      }
+    </div>
+
     <div class="card">
       <h2>Clash 订阅管理（一键粘贴导入 + 快照回退）</h2>
       <div class="cl-quick-import" style="margin-bottom:10px">
@@ -1047,85 +1968,45 @@ function coreViewHtml(
             </div>`,
               )
               .join("")
-          : `<div class="muted" style="font-size:12.5px">尚未添加 Clash 订阅。</div>`
+          : `<div class="muted" style="font-size:12.5px">尚未添加 Clash 订阅。粘贴上方订阅链接即可一键导入。</div>`
       }
     </div>
 
-    <div class="card">
+    <div class="card" id="cl-geo-card">
       <div class="row-between" style="margin-bottom:8px;flex-wrap:wrap;gap:8px">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          <h2 style="margin:0">内置 Mihomo 内核托管</h2>
-          ${core?.bundled ? `<span class="badge plain ok">内置</span>` : ""}
+          <h2 style="margin:0">GeoIP / GeoSite 规则库在线更新</h2>
+          <span class="badge plain">MetaCubeX 官方源</span>
         </div>
-        <span class="badge ${core?.running ? "ok" : core?.installed ? "ok" : "warn"}">${
-          core?.running
-            ? `运行中 PID ${core.pid}`
-            : core?.bundled
-              ? "内置已就绪（开箱即用）"
-              : core?.installed
-                ? "已就绪"
-                : "未检测到内核"
-        }</span>
+        <button type="button" class="primary" id="cl-geo-update-all" ${readonly ? "disabled" : ""}>全部在线更新</button>
       </div>
-      <div class="field-grid">
-        <span>绑定订阅</span>
-        <select id="cl-core-sub">
-          <option value="">默认直连模式（无订阅也可直接启动）</option>
-          ${subs.map((s) => `<option value="${ui.esc(s.id)}" ${core?.active_subscription_id === s.id ? "selected" : ""}>${ui.esc(s.name)}</option>`).join("")}
-        </select>
-        <span>本机端口</span>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          <span class="faint" style="font-size:12px">Mixed</span>
-          <input type="number" id="cl-core-mixed" value="${core?.mixed_port ?? 7897}" style="width:90px" />
-          <span class="faint" style="font-size:12px">Controller</span>
-          <input type="number" id="cl-core-ctrl" value="${core?.controller_port ?? 9097}" style="width:90px" />
-          <label class="row" style="font-size:12px"><input type="checkbox" id="cl-core-fallback" ${core?.auto_port_fallback !== false ? "checked" : ""} /> 冲突自动换端口</label>
-          <label class="row" style="font-size:12px"><input type="checkbox" id="cl-core-autostart" ${core?.auto_start !== false ? "checked" : ""} /> 打开软件自动启动</label>
-        </div>
-        <span>安全 TUN</span>
-        <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
-          <label class="row" style="font-size:12.5px"><input type="checkbox" id="cl-core-tun" ${core?.enable_tun ? "checked" : ""} /> 启用 TUN（按需提权 + SHA-256 强制校验）</label>
-          <select id="cl-core-tun-stack" style="height:26px;font-size:12px">
-            ${["mixed", "system", "gvisor"]
-              .map((s) => `<option value="${s}" ${(core?.tun_stack ?? "mixed") === s ? "selected" : ""}>stack: ${s}</option>`)
-              .join("")}
-          </select>
-          <label class="row" style="font-size:12.5px"><input type="checkbox" id="cl-core-dns-guard" ${core?.dns_leak_guard !== false ? "checked" : ""} /> DNS 防泄漏 &amp; Fake-IP 内网过滤</label>
-        </div>
-        <span>高级内核特性</span>
-        <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap">
-          <label class="row" style="font-size:12.5px"><input type="checkbox" id="cl-core-ipv6" ${core?.enable_ipv6 ? "checked" : ""} /> IPv6 双栈路由与 DNS</label>
-          <label class="row" style="font-size:12.5px"><input type="checkbox" id="cl-core-sniffer" ${core?.sniffer_enabled !== false ? "checked" : ""} /> 域名嗅探（Sniffer）</label>
-          <label class="row" style="font-size:12.5px"><input type="checkbox" id="cl-core-unified" ${core?.unified_delay !== false ? "checked" : ""} /> 统一延迟 &amp; TCP 并发</label>
-          <label class="row" style="font-size:12.5px"><input type="checkbox" id="cl-core-allow-lan" ${core?.allow_lan ? "checked" : ""} /> 允许局域网设备连接代理</label>
-        </div>
-      </div>
-      <details class="help" style="margin-top:8px">
-        <summary>高级：替换为自定义 Mihomo 二进制</summary>
-        <div style="display:flex;gap:8px;margin-top:6px">
-          <input type="text" id="cl-core-import-path" placeholder="输入本地 mihomo / mihomo.exe 的绝对路径" style="flex:1" />
-          <button type="button" id="cl-core-import-btn" ${readonly ? "disabled" : ""}>导入并校验</button>
-        </div>
-      </details>
-      ${
-        core?.warnings?.length
-          ? `<div class="warn-text" style="font-size:12px;margin-top:8px">${core.warnings.map((w) => `⚠ ${ui.esc(w)}`).join("<br/>")}</div>`
-          : ""
-      }
-      ${
-        core?.sha256
-          ? `<div class="faint" style="font-family:var(--mono);font-size:11.5px;margin-top:8px">SHA-256: ${ui.esc(core.sha256.slice(0, 24))}… · ${ui.esc(core.version)}</div>`
-          : ""
-      }
-      <div class="actions" style="margin-top:10px">
-        <button type="button" id="cl-core-save" ${readonly ? "disabled" : ""}>保存端口设置</button>
-        ${
-          core?.running
-            ? `<button type="button" class="danger" id="cl-core-stop">停止内置内核</button>`
-            : `<button type="button" class="primary" id="cl-core-start" ${readonly || !core?.installed ? "disabled" : ""}>启动内置内核</button>`
-        }
+      <div class="cl-geo-list">
+        ${(liveGeoAssets.length
+          ? liveGeoAssets
+          : [
+              { id: "geoip_metadb", file_name: "geoip.metadb", label: "GeoIP MetaDB（IP 分流库）", exists: false, size_bytes: 0 },
+              { id: "geosite_dat", file_name: "geosite.dat", label: "GeoSite（域名规则库）", exists: false, size_bytes: 0 },
+              { id: "geoip_dat", file_name: "geoip.dat", label: "GeoIP Dat（兼容 IP 库）", exists: false, size_bytes: 0 },
+              { id: "asn_mmdb", file_name: "GeoLite2-ASN.mmdb", label: "GeoLite2 ASN（自治域库）", exists: false, size_bytes: 0 },
+            ]
+        )
+          .map(
+            (g) => `
+          <div class="cl-geo-row">
+            <div style="min-width:0">
+              <div style="font-size:12.5px;font-weight:600">${ui.esc(g.label)}</div>
+              <div class="faint" style="font-size:11.5px;font-family:var(--mono)">${ui.esc(g.file_name)} · ${
+                g.exists ? `${ui.esc(formatBytes(g.size_bytes))}${g.updated_at ? ` · 更新于 ${ui.esc(g.updated_at)}` : ""}` : "尚未下载"
+              }</div>
+            </div>
+            <button type="button" class="cl-geo-update-one" data-geo-id="${ui.esc(g.id)}" ${readonly ? "disabled" : ""}>更新</button>
+          </div>`,
+          )
+          .join("")}
       </div>
     </div>
+
+    ${gfwlistCardHtml(gfw, pac, readonly)}
 
     <div class="card">
       <div class="row-between" style="margin-bottom:8px;flex-wrap:wrap;gap:8px">
@@ -1173,100 +2054,168 @@ function coreViewHtml(
           : `<div class="muted" style="font-size:12.5px">暂无场景规则。默认在 NAS 离线时仅推送告警通知。</div>`
       }
     </div>
+
+    ${proxyToolsCardHtml(active)}
   `;
 }
 
 export async function renderClash(root: HTMLElement, ctx: TabCtx): Promise<void> {
   needsFullRender = false;
   stopClashTimers();
-  const instances = await api.clashListInstances();
+  const seq = ++renderSeq;
+  const force = forceRefreshNext;
+  forceRefreshNext = false;
+
+  const hasWarmBase = liveInstances !== null && liveOverview !== null && !force;
+  const overviewFresh = hasWarmBase && Date.now() - overviewFetchedAt < OVERVIEW_STALE_MS;
+  // 切换子视图到规则/覆写/内核/诊断时复用缓存，不再被离线的控制器端口卡住 350ms~3s
+  const skipOverview =
+    hasWarmBase &&
+    (editingOpen ||
+      subTab !== "groups" ||
+      overviewFresh);
+  const needOverview = !editingOpen && !skipOverview;
+
+  let overview: ClashOverview | null = liveOverview;
+  let ovView: OverridesView | null = liveOvView;
+  let subs: ClashSubscription[] = liveSubs ?? [];
+  let gfwStatus: GfwListStatusView | null = liveGfwStatus;
+  let pacStatus: PacServerStatus | null = livePacStatus;
+  let coreStatus: CoreStatusView | null = liveCoreStatus;
+  let sceneRules: ClashSceneRule[] = liveSceneRules;
+  let scenePaused = liveScenePaused;
+
+  // 首次冷加载仍一次性并发拉取全部互不依赖的数据（保证 1×RTT 且 overview 只调 1 次）；
+  // 后续子视图切换与热返回优先走 SWR 缓存，瞬时渲染无等待。
+  const instancesP = hasWarmBase && !force ? Promise.resolve(liveInstances!) : api.clashListInstances();
+  const overviewP = needOverview ? api.clashOverview(null) : Promise.resolve(null);
+  const pacP = hasWarmBase && !force ? Promise.resolve(livePacStatus) : api.clashPacStatus().catch(() => null);
+  const probeP = hasWarmBase && !force && probeCfg ? Promise.resolve(probeCfg) : api.clashGetProbeConfig().catch(() => null);
+  const providersP =
+    subTab === "groups" && needOverview
+      ? api.clashProvidersList(null).catch(() => null)
+      : Promise.resolve(subTab === "groups" ? liveProviders : null);
+  const connsP =
+    subTab === "connections" ? api.clashConnections(null).catch(() => null) : Promise.resolve(null);
+  const ovViewP = subTab === "overrides" ? api.clashOverridesGet().catch(() => null) : Promise.resolve(null);
+  const coreP =
+    subTab === "core"
+      ? Promise.all([
+          api.clashSubsList().catch(() => [] as ClashSubscription[]),
+          api.clashGfwlistStatus().catch(() => null),
+          api.clashCoreStatus().catch(() => null),
+          api.clashSceneList().catch(() => [[], false] as [ClashSceneRule[], boolean]),
+          api.clashGeoAssetsStatus().catch(() => [] as GeoAssetItem[]),
+        ])
+      : Promise.resolve(null);
+  const traceP =
+    subTab === "trace" && traceInput && (!lastTrace || lastTrace.domain !== traceInput)
+      ? api.clashTraceDomain(traceInput, null).then(
+          (rep) => ({ ok: rep }) as const,
+          (e) => ({ err: errText(e) }) as const,
+        )
+      : Promise.resolve(null);
+
+  const [instances, ovSettled, pacRes, probeRes, provRes, connsRes, ovViewRes, coreRes, traceRes] =
+    await Promise.all([
+      instancesP,
+      overviewP.then(
+        (o) => ({ ok: o }) as const,
+        (e) => ({ err: errText(e) }) as const,
+      ),
+      pacP,
+      probeP,
+      providersP,
+      connsP,
+      ovViewP,
+      coreP,
+      traceP,
+    ]);
+  if (seq !== renderSeq) return;
+
+  liveInstances = instances;
   const active = instances.find((i) => i.is_active) ?? instances[0];
-  let overview: ClashOverview | null = null;
-  let ovView: OverridesView | null = null;
-  let subs: ClashSubscription[] = [];
-  let gfwStatus: GfwListStatusView | null = null;
-  let pacStatus: PacServerStatus | null = null;
-  let coreStatus: CoreStatusView | null = null;
-  let sceneRules: ClashSceneRule[] = [];
-  let scenePaused = false;
+  pacStatus = pacRes;
+  livePacStatus = pacRes;
+  probeCfg = probeRes;
+  liveProviders = subTab === "groups" ? provRes : liveProviders;
 
   if (active && !editingOpen) {
-    try {
-      overview = await api.clashOverview(active.id);
-      liveOverview = overview;
-      lastTraffic = {
-        up: overview.up_bytes_per_sec,
-        down: overview.down_bytes_per_sec,
-      };
-    } catch (e) {
-      overview = {
-        instance: active,
-        status: "offline",
-        version: null,
-        mode: "rule",
-        groups: [],
-        up_bytes_per_sec: 0,
-        down_bytes_per_sec: 0,
-        message: errText(e),
-      };
+    if (needOverview) {
+      if (ovSettled && "ok" in ovSettled && ovSettled.ok) {
+        overview = ovSettled.ok;
+        liveOverview = overview;
+        overviewFetchedAt = Date.now();
+        lastTraffic = {
+          up: overview.up_bytes_per_sec,
+          down: overview.down_bytes_per_sec,
+        };
+      } else {
+        const msg = ovSettled && "err" in ovSettled ? ovSettled.err : "未获取到概览";
+        if (liveOverview && liveOverview.instance.id === active.id && !force) {
+          overview = liveOverview;
+        } else {
+          overview = {
+            instance: active,
+            status: "offline",
+            version: null,
+            mode: "rule",
+            groups: [],
+            up_bytes_per_sec: 0,
+            down_bytes_per_sec: 0,
+            message: msg,
+          };
+          liveOverview = overview;
+          overviewFetchedAt = Date.now();
+        }
+      }
+    } else if (liveOverview && liveOverview.instance.id === active.id) {
+      overview = liveOverview;
+    } else {
+      overview = null;
     }
   } else if (active && liveOverview && liveOverview.instance.id === active.id) {
     overview = liveOverview;
+  } else {
+    overview = null;
   }
 
-  if (subTab === "trace" && traceInput && (!lastTrace || lastTrace.domain !== traceInput)) {
-    try {
-      lastTrace = await api.clashTraceDomain(traceInput, active?.id ?? null);
-    } catch (e) {
-      ui.toast("error", "诊断失败", errText(e));
-    }
+  if (traceRes && "ok" in traceRes) {
+    lastTrace = traceRes.ok;
+  } else if (traceRes && "err" in traceRes) {
+    ui.toast("error", "诊断失败", traceRes.err);
   }
-  if (subTab === "connections" && active && overview?.status === "online") {
-    try {
-      lastConns = await api.clashConnections(active.id);
-    } catch {
-      lastConns = null;
-    }
+  if (subTab === "connections") {
+    lastConns = overview?.status === "online" ? connsRes : null;
+    if (lastConns) lastConnRates = connRateTracker.sample(lastConns, performance.now());
   }
   if (subTab === "overrides") {
-    try {
-      ovView = await api.clashOverridesGet();
+    ovView = ovViewRes;
+    liveOvView = ovViewRes;
+    if (ovView) {
       editingCustomGroups = (ovView.overrides.custom_groups ?? []).map((g) => ({ ...g }));
-    } catch {
-      ovView = null;
+    } else {
       editingCustomGroups = [];
     }
   }
-  if (subTab === "groups" && active && overview?.status === "online") {
-    liveProviders = await api.clashProvidersList(active.id).catch(() => null);
-  } else if (subTab === "groups") {
-    liveProviders = null;
+  if (overview?.status !== "online") liveProviders = null;
+  if (coreRes) {
+    [subs, gfwStatus, coreStatus] = coreRes;
+    const [rules, paused] = coreRes[3];
+    sceneRules = rules;
+    scenePaused = paused;
+    liveSubs = subs;
+    liveGfwStatus = gfwStatus;
+    liveCoreStatus = coreStatus;
+    liveSceneRules = rules;
+    liveScenePaused = paused;
+    liveGeoAssets = coreRes[4] ?? [];
   }
-  try {
-    [pacStatus, probeCfg] = await Promise.all([
-      api.clashPacStatus().catch(() => null),
-      api.clashGetProbeConfig().catch(() => null),
-    ]);
-  } catch {
-    /* 保持默认值 */
-  }
-  if (subTab === "core") {
-    try {
-      [subs, gfwStatus, coreStatus] = await Promise.all([
-        api.clashSubsList(),
-        api.clashGfwlistStatus(),
-        api.clashCoreStatus(),
-      ]);
-      const [rules, paused] = await api.clashSceneList();
-      sceneRules = rules;
-      scenePaused = paused;
-    } catch {
-      /* 忽略部分读取失败，保留空态 */
-    }
-  }
+  persistClashCache();
 
-  // 控制日志流只在「覆写与日志」子视图激活时运行，离开立即释放
-  void api.clashStreamLogs(subTab === "overrides" && !!active, logLevel).catch(() => undefined);
+  // 在线才订阅实时流量流，离线绝不空转重连死端口；日志流仅在「覆写与日志」子视图运行
+  void api.clashStreamTraffic(overview?.status === "online").catch(() => undefined);
+  void api.clashStreamLogs(subTab === "overrides" && !!active && overview?.status === "online", logLevel).catch(() => undefined);
 
   const editingInst = editingId ? instances.find((i) => i.id === editingId) : undefined;
   const readonly = !!ctx.state.read_only;
@@ -1276,11 +2225,18 @@ export async function renderClash(root: HTMLElement, ctx: TabCtx): Promise<void>
       : ctx.state.clash_health?.status === "starting"
         ? "starting"
         : overview?.status ?? "";
+  const isLocalActive = active?.kind === "local";
+  const showOfflineCard = subTab === "groups" && overview?.status !== "online" && !editingOpen;
+  const bannerCount = countBannerNodes(overview);
+  const hasSubHint = !!liveSubs && liveSubs.length === 0 && isLocalActive;
   renderedSubTab = subTab;
   renderedEditingOpen = editingOpen;
   renderedEditingId = editingId;
   renderedReadOnly = readonly;
   renderedStatus = effectiveHealth;
+  activeShortcutCtx = ctx;
+  activeShortcutRoot = root;
+  ensureClashShortcuts();
 
   // pi-lens-ignore: no-inner-html-js -- 所有动态字段均经 ui.esc 转义
   root.innerHTML = `<div class="cl-scope">
@@ -1292,7 +2248,7 @@ export async function renderClash(root: HTMLElement, ctx: TabCtx): Promise<void>
           <h2 style="margin:0">Clash / Mihomo 控制中心</h2>
           <span class="badge ${ctx.state.clash_module_enabled ? "ok" : "plain"}">${ctx.state.clash_module_enabled ? "模块已启用" : "模块未启用（快捷窗口已隐藏 Clash）"}</span>
         </div>
-        <p class="hint">已内置 Mihomo 内核，可一键启动开箱即用；也支持直连 NAS / 软路由上的 OpenClash / Mihomo External Controller，统一管理模式、策略组、并发测速、自动优选、AI/流媒体规则包、自定义策略组、GFWList 规则端口分流与四层域名透视。</p>
+        <p class="hint">已内置 Mihomo 内核，可一键启动开箱即用；也支持直连 NAS / 软路由上的 OpenClash / Mihomo External Controller，统一管理模式、策略组、并发测速、稳定优选、AI/流媒体规则包、GFWList 规则端口分流与四层域名透视。</p>
         <p class="hint">Secret 密钥仅存放在操作系统凭据库（Windows Credential Manager / macOS Keychain），绝不写入明文配置或日志。</p>
         ${
           subTab !== "core"
@@ -1315,8 +2271,8 @@ export async function renderClash(root: HTMLElement, ctx: TabCtx): Promise<void>
         : `
       <div class="card cl-hero">
         <div class="cl-hero-row">
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <select id="cl-inst-select" aria-label="选择 Clash 实例" style="min-width:190px">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0">
+            <select id="cl-inst-select" aria-label="选择 Clash 实例" style="min-width:180px">
               ${instances
                 .map(
                   (i) =>
@@ -1325,13 +2281,40 @@ export async function renderClash(root: HTMLElement, ctx: TabCtx): Promise<void>
                 .join("")}
             </select>
             <span id="cl-status-slot">${statusBadge(effectiveHealth)}</span>
-            ${overview?.version?.version ? `<span class="badge plain">${ui.esc(overview.version.version)}</span>` : ""}
+            ${(() => {
+              const link = ctx.state.clash_proxy_link;
+              if (link && link.instance_id === active?.id) {
+                return `<span class="badge ok plain" title="当前系统代理已由本实例联动接管：${ui.esc(link.endpoint)}">系统代理已联动 · ${ui.esc(link.mode_label)}</span>`;
+              }
+              if (link) {
+                return `<span class="badge warn plain" title="当前系统代理由另一实例「${ui.esc(link.instance_name)}」接管">代理由 ${ui.esc(link.instance_name)} 接管</span>`;
+              }
+              return `<span class="badge plain" title="当前系统代理未指向 Clash">系统代理未联动</span>`;
+            })()}
+            ${overview?.status === "online" && overview?.version?.version ? `<span class="badge plain">${ui.esc(overview.version.version)}</span>` : ""}
             <label class="cl-module-toggle" title="关闭后快捷窗口与托盘隐藏所有 Clash 信息，并停止内置内核（保留配置）">
               <input type="checkbox" id="cl-module-toggle" ${ctx.state.clash_module_enabled ? "checked" : ""} ${readonly ? "disabled" : ""} /> 启用模块
             </label>
           </div>
           <div class="actions" style="align-items:center">
-            ${sparklineSvgHtml()}
+            ${
+              isLocalActive && effectiveHealth !== "starting"
+                ? effectiveHealth === "online"
+                  ? `<button type="button" id="cl-hero-core-toggle" data-action="stop" ${readonly ? "disabled" : ""} title="停止内置 Mihomo 内核"><span class="cl-btn-ic">${icon.power(13)}</span>停止</button>`
+                  : (() => {
+                      const hung = (overview?.message ?? "").includes("无响应");
+                      return `<button type="button" class="primary" id="cl-hero-core-toggle" data-action="start" ${readonly ? "disabled" : ""} title="${hung ? "控制端口无响应，重启内置 Mihomo 内核" : "立即启动内置 Mihomo 内核"}"><span class="cl-btn-ic">${hung ? icon.refresh(13) : icon.zap(13)}</span>${hung ? "重启" : "启动"}</button>`;
+                    })()
+                : ""
+            }
+            <button type="button" id="cl-refresh" title="重新拉取状态（快捷键 R）"><span class="cl-btn-ic">${icon.refresh(13)}</span>刷新</button>
+            <button type="button" id="cl-edit-active" ${readonly ? "disabled" : ""}>编辑</button>
+            <button type="button" id="cl-add-new" ${readonly ? "disabled" : ""}><span class="cl-btn-ic">${icon.plus(13)}</span>实例</button>
+          </div>
+        </div>
+
+        <div class="cl-hero-row">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
             <div class="segmented" role="group" aria-label="Clash 模式">
               ${(["rule", "global", "direct"] as ClashMode[])
                 .map(
@@ -1340,47 +2323,31 @@ export async function renderClash(root: HTMLElement, ctx: TabCtx): Promise<void>
                 )
                 .join("")}
             </div>
+            <div class="segmented" role="group" aria-label="分流模式" title="切换系统代理联动模式：混合端口 / 规则端口 / 规则端口 + GFWList 本地 PAC 分流">
+              <button type="button" class="cl-route-btn" data-route="mixed" aria-pressed="${(active?.routing_mode ?? "mixed") === "mixed"}" ${readonly ? "disabled" : ""}>混合端口</button>
+              <button type="button" class="cl-route-btn" data-route="rule_port" aria-pressed="${active?.routing_mode === "rule_port"}" ${readonly ? "disabled" : ""}>规则端口${active?.rule_port ? ` :${active.rule_port}` : ""}</button>
+              <button type="button" class="cl-route-btn" data-route="gfwlist_pac" aria-pressed="${active?.routing_mode === "gfwlist_pac"}" ${readonly ? "disabled" : ""}>GFWList 分流</button>
+            </div>
           </div>
+          ${overview?.status === "online" ? sparklineSvgHtml() : ""}
         </div>
 
         <div class="cl-hero-row">
-          <div class="segmented" role="group" aria-label="Clash 子视图">
-            ${(
-              [
-                ["groups", "策略组"],
-                ["trace", "四层诊断"],
-                ["connections", "连接"],
-                ["overrides", "覆写与日志"],
-                ["core", "订阅与内核"],
-              ] as [ClashSubTab, string][]
-            )
-              .map(
-                ([id, label]) =>
-                  `<button type="button" class="cl-subtab-btn" data-subtab="${id}" aria-pressed="${subTab === id}">${label}</button>`,
-              )
-              .join("")}
-          </div>
-          <div class="actions">
-            <button type="button" id="cl-refresh" title="重新拉取状态"><span class="cl-btn-ic">${icon.refresh(13)}</span>刷新</button>
-            <button type="button" id="cl-edit-active" ${readonly ? "disabled" : ""}>编辑</button>
-            <button type="button" id="cl-add-new" ${readonly ? "disabled" : ""}><span class="cl-btn-ic">${icon.plus(13)}</span>实例</button>
-          </div>
-        </div>
-
-        <div class="cl-hero-row">
-          <div class="segmented" role="group" aria-label="分流模式" title="切换系统代理联动模式：混合端口 / 规则端口 / 规则端口 + GFWList 本地 PAC 分流">
-            <button type="button" class="cl-route-btn" data-route="mixed" aria-pressed="${(active?.routing_mode ?? "mixed") === "mixed"}" ${readonly ? "disabled" : ""}>混合端口</button>
-            <button type="button" class="cl-route-btn" data-route="rule_port" aria-pressed="${active?.routing_mode === "rule_port"}" ${readonly ? "disabled" : ""}>规则端口${active?.rule_port ? ` :${active.rule_port}` : ""}</button>
-            <button type="button" class="cl-route-btn" data-route="gfwlist_pac" aria-pressed="${active?.routing_mode === "gfwlist_pac"}" ${readonly ? "disabled" : ""}>GFWList 分流</button>
-          </div>
-          <div class="actions">
-            <button type="button" class="primary" id="cl-sync-proxy" ${readonly ? "disabled" : ""}>联动系统代理</button>
+          <div class="actions" style="flex-wrap:wrap">
+            ${(() => {
+              const link = ctx.state.clash_proxy_link;
+              const curRoute = active?.routing_mode ?? "mixed";
+              const isSyncedHere = !!link && link.instance_id === active?.id && link.routing_mode === curRoute;
+              return `<button type="button" class="${isSyncedHere ? "" : "primary"}" id="cl-sync-proxy" ${readonly ? "disabled" : ""}>${isSyncedHere ? "重新同步系统代理" : "联动系统代理"}</button>`;
+            })()}
             ${
               overview?.prev_proxy_label || ctx.state.clash_prev_proxy_label
                 ? `<button type="button" id="cl-restore-prev" ${readonly ? "disabled" : ""} title="一键切回 Clash 接管前的系统代理：${ui.esc(overview?.prev_proxy_label ?? ctx.state.clash_prev_proxy_label ?? "")}">恢复原代理</button>`
                 : ""
             }
             <button type="button" id="cl-direct-sys" ${readonly ? "disabled" : ""}>切回直连</button>
+          </div>
+          <div class="actions" style="flex-wrap:wrap">
             <div class="cl-env-split">
               <button type="button" id="cl-copy-env" title="复制终端代理环境变量（curl / git / npm / cargo 立即生效）"><span class="cl-btn-ic">${icon.terminal(13)}</span>终端代理</button>
               <select id="cl-env-shell" aria-label="终端类型" title="切换复制命令的终端语法">
@@ -1392,136 +2359,334 @@ export async function renderClash(root: HTMLElement, ctx: TabCtx): Promise<void>
             <button type="button" id="cl-close-conns" ${overview?.status !== "online" ? "disabled" : ""} title="断开旧连接使新规则立即生效">断旧连接</button>
           </div>
         </div>
-        ${
+        <div id="cl-pac-hint-wrap">${
           pacStatus?.running
             ? `<div class="hint ok-text" style="margin-top:8px;font-family:var(--mono);font-size:11.5px">PAC 分流服务运行中：${ui.esc(pacStatus.url ?? "")} → ${ui.esc(pacStatus.target_endpoint)}（${pacStatus.proxy_domain_count} 代理域名 / ${pacStatus.whitelist_domain_count} 白名单）</div>`
             : ""
-        }
+        }</div>
         ${
-          overview?.message
+          overview?.message && !showOfflineCard
             ? `<div class="hint error-text" style="margin-top:8px">${ui.esc(overview.message)}</div>`
             : ""
         }
       </div>
 
+      ${subnavBarHtml(overview, hasSubHint)}
+
       ${editingOpen ? editorHtml(editingInst) : ""}
 
       ${
         subTab === "groups"
-          ? `
-            <div class="cl-filter-bar">
-              <div class="cl-search-wrap">
-                <span class="i faint">${icon.search(14)}</span>
-                <input type="text" id="cl-node-search" value="${ui.esc(nodeQuery)}" placeholder="搜索服务器 / 地区 / 策略组…" />
-                <button type="button" class="icon-btn" id="cl-node-search-clear" title="清空搜索" ${nodeQuery ? "" : "hidden"}>${icon.close(12)}</button>
+          ? overview?.status === "online"
+            ? `
+              ${exitSummaryStripHtml(overview)}
+              <div class="cl-filter-bar">
+                <div class="cl-search-wrap">
+                  <span class="i faint">${icon.search(14)}</span>
+                  <input type="text" id="cl-node-search" value="${ui.esc(nodeQuery)}" placeholder="搜索服务器 / 地区 / 策略组…  [/]" />
+                  <button type="button" class="icon-btn" id="cl-node-search-clear" title="清空搜索" ${nodeQuery ? "" : "hidden"}>${icon.close(12)}</button>
+                </div>
+                <div class="segmented" role="group" aria-label="节点排序">
+                  <button type="button" class="cl-sort-btn" data-sort="default" aria-pressed="${nodeSort === "default"}">默认</button>
+                  <button type="button" class="cl-sort-btn" data-sort="delay" aria-pressed="${nodeSort === "delay"}">按延迟</button>
+                  <button type="button" class="cl-sort-btn" data-sort="stable" aria-pressed="${nodeSort === "stable"}" title="综合近几次延迟均值、抖动和丢包率排序，优先避开抖动大或丢包的节点">稳定优选</button>
+                  <button type="button" class="cl-sort-btn" data-sort="name" aria-pressed="${nodeSort === "name"}">按名称</button>
+                </div>
+                <label class="row" style="font-size:12.5px">
+                  <input type="checkbox" id="cl-hide-timeout" ${hideTimeoutNodes ? "checked" : ""} /> 隐藏超时
+                </label>
+                ${
+                  bannerCount > 0
+                    ? `<label class="row" style="font-size:12.5px" title="自动隐藏机场提示假节点（如剩余流量 / 到期时间 / 官网等），测速时也会自动跳过">
+                        <input type="checkbox" id="cl-hide-banner" ${hideBannerNodes ? "checked" : ""} /> 过滤提示(${bannerCount})
+                      </label>`
+                    : ""
+                }
+                <button type="button" id="cl-test-all" title="并发测试全部真实服务器延迟（自动跳过提示假节点）"><span class="cl-btn-ic">${icon.gauge(13)}</span>全部测速</button>
+                <button type="button" id="cl-auto-select-now" title="自动测速并立即切换到延迟最低的服务器"><span class="cl-btn-ic">${icon.zap(13)}</span>自动选择</button>
+                <button type="button" class="cl-auto-btn" id="cl-auto-select-toggle" aria-pressed="${!!probeCfg?.auto_select_enabled}" ${readonly ? "disabled" : ""} title="每 5 分钟后台自动测速，当前节点变慢或超时自动切换到最快服务器">定期优选：${probeCfg?.auto_select_enabled ? "开" : "关"}</button>
               </div>
-              <div class="segmented" role="group" aria-label="节点排序">
-                <button type="button" class="cl-sort-btn" data-sort="default" aria-pressed="${nodeSort === "default"}">默认</button>
-                <button type="button" class="cl-sort-btn" data-sort="delay" aria-pressed="${nodeSort === "delay"}">按延迟</button>
-                <button type="button" class="cl-sort-btn" data-sort="name" aria-pressed="${nodeSort === "name"}">按名称</button>
-              </div>
-              <label class="row" style="font-size:12.5px">
-                <input type="checkbox" id="cl-hide-timeout" ${hideTimeoutNodes ? "checked" : ""} /> 隐藏超时
-              </label>
-              <button type="button" id="cl-test-all" ${overview?.status !== "online" ? "disabled" : ""} title="并发测试所有策略组延迟"><span class="cl-btn-ic">${icon.gauge(13)}</span>全部测速</button>
-              <button type="button" id="cl-auto-select-now" ${overview?.status !== "online" ? "disabled" : ""} title="自动测速并立即切换到延迟最低的服务器"><span class="cl-btn-ic">${icon.zap(13)}</span>自动选择</button>
-              <button type="button" class="cl-auto-btn" id="cl-auto-select-toggle" aria-pressed="${!!probeCfg?.auto_select_enabled}" ${readonly ? "disabled" : ""} title="每 5 分钟后台自动测速，当前节点变慢或超时自动切换到最快服务器">定期优选：${probeCfg?.auto_select_enabled ? "开" : "关"}</button>
-            </div>
-            <div id="cl-region-wrap">${regionBarHtml(overview)}</div>
-            <div id="cl-providers-wrap">${providersBarHtml(liveProviders)}</div>
-            <div id="cl-groups-wrap">${groupsListHtml(overview, effectiveHealth)}</div>
-          `
+              <div id="cl-region-wrap">${regionBarHtml(overview)}</div>
+              <div id="cl-providers-wrap">${providersBarHtml(liveProviders)}</div>
+              <div id="cl-groups-wrap">${groupsListHtml(overview, effectiveHealth, liveCoreStatus?.auto_start, readonly)}</div>
+            `
+            : `<div id="cl-groups-wrap">${groupsListHtml(overview, effectiveHealth, liveCoreStatus?.auto_start, readonly)}</div>`
           : subTab === "trace"
             ? traceViewHtml(readonly)
-            : subTab === "connections"
-              ? connectionsViewHtml()
-              : subTab === "overrides"
-                ? overridesViewHtml(ovView, readonly)
-                : coreViewHtml(subs, gfwStatus, pacStatus, coreStatus, sceneRules, scenePaused, instances, readonly, active)
+            : subTab === "rules"
+              ? ruleMatchViewHtml()
+              : subTab === "connections"
+                ? connectionsViewHtml()
+                : subTab === "overrides"
+                  ? overridesViewHtml(ovView, readonly)
+                  : coreViewHtml(subs, gfwStatus, pacStatus, coreStatus, sceneRules, scenePaused, instances, readonly, active)
       }
     `
     }
   </div>`;
 
-  // ---------- 策略组就地重绘与事件绑定（零 IPC、零闪屏） ----------
+  // 若用户是从离线卡片点击「导入订阅 / 配置内核」跳进来的，直接聚焦一键粘贴框
+  if (subTab === "core" && pendingFocusCoreImport) {
+    pendingFocusCoreImport = false;
+    window.setTimeout(() => {
+      const inp = root.querySelector<HTMLInputElement>("#cl-qi-url");
+      inp?.focus();
+    }, 20);
+  }
+  // 本机离线卡片异步补拉一次内核状态（纯内存读，不阻塞首帧），呈现「打开软件自动启动」快捷开关
+  if (showOfflineCard && isLocalActive && !liveCoreStatus) {
+    void api
+      .clashCoreStatus()
+      .then((cs) => {
+        if (!cs || !document.contains(root) || subTab !== "groups") return;
+        liveCoreStatus = cs;
+        const slot = root.querySelector<HTMLElement>(".cl-offline-card .actions");
+        if (slot && !slot.querySelector("#cl-local-autostart-quick")) {
+          const lbl = document.createElement("label");
+          lbl.className = "row cl-offline-opt";
+          lbl.title = "下次打开速网 SuNet 时在后台自动拉起内置 Mihomo";
+          const inp = document.createElement("input");
+          inp.type = "checkbox";
+          inp.id = "cl-local-autostart-quick";
+          inp.checked = !!cs.auto_start;
+          inp.disabled = readonly;
+          inp.addEventListener("change", () => {
+            const enable = inp.checked;
+            inp.disabled = true;
+            void api
+              .clashCoreSaveConfig({
+                binary_path: cs.binary_path,
+                expected_sha256: cs.sha256,
+                version: cs.version,
+                mixed_port: cs.mixed_port,
+                controller_port: cs.controller_port,
+                auto_port_fallback: cs.auto_port_fallback,
+                auto_start: enable,
+                active_subscription_id: cs.active_subscription_id,
+                enable_tun: cs.enable_tun,
+                tun_stack: cs.tun_stack,
+                dns_leak_guard: cs.dns_leak_guard,
+                enable_ipv6: cs.enable_ipv6,
+                allow_lan: cs.allow_lan,
+                sniffer_enabled: cs.sniffer_enabled,
+                unified_delay: cs.unified_delay,
+              })
+              .then(
+                (saved) => {
+                  liveCoreStatus = saved;
+                  ui.toast("info", enable ? "已开启打开软件自动启动" : "已关闭自动启动");
+                },
+                (err) => {
+                  inp.checked = !enable;
+                  ui.toast("error", "保存自动启动失败", errText(err));
+                },
+              )
+              .finally(() => {
+                inp.disabled = false;
+              });
+          });
+          lbl.append(inp, document.createTextNode(" 打开软件自动启动"));
+          slot.appendChild(lbl);
+        }
+      })
+      .catch(() => undefined);
+  }
 
-  const bindGroupsDom = () => {
-    const wrap = root.querySelector<HTMLElement>("#cl-groups-wrap");
-    if (!wrap) return;
+  // ---------- 策略组事件委托与流式测速（一次性绑定在常驻容器上，内部 DOM 移动不丢监听、不重建节点） ----------
 
-    wrap.querySelector("#cl-local-start-offline")?.addEventListener("click", async (e) => {
-      const btn = e.currentTarget as HTMLButtonElement;
-      if (btn.disabled) return;
+  const GROUP_TEST_HTML = `<span class="cl-btn-ic">${icon.gauge(13)}</span>测速`;
+  const ALL_TEST_HTML = `<span class="cl-btn-ic">${icon.gauge(13)}</span>全部测速`;
+
+  const runSpeedTest = async (
+    btn: HTMLButtonElement | null,
+    label: string,
+    restoreHtml: string,
+    rawNames: string[],
+  ) => {
+    if (!active || !overview) return;
+    const names = Array.from(new Set(rawNames.filter((n) => !!n && !!n.trim())));
+    if (!names.length) return;
+    if (btn) {
       btn.disabled = true;
-      btn.textContent = "启动中…";
-      try {
-        const view = await api.clashCoreStart();
-        ui.toast("info", "内置 Mihomo 已启动", `PID ${view.pid} · Mixed ${view.mixed_port}`);
-        await requestFullRender(ctx);
-      } catch (err) {
-        ui.toast("error", "启动内置内核失败", errText(err));
-        btn.disabled = false;
-        btn.innerHTML = `<span class="cl-btn-ic">${icon.zap(13)}</span>立即启动内置 Mihomo`;
+      btn.textContent = `${label} 0/${names.length}…`;
+    }
+    const task: SpeedTask = {
+      remaining: new Set(names),
+      total: names.length,
+      done: 0,
+      ok: 0,
+      label,
+      btn,
+      restoreHtml,
+    };
+    activeSpeedTasks.push(task);
+    try {
+      const res = await api.clashTestNodes(names, active.id);
+      const ctrlDead =
+        res.length > 0 && res.every((r) => !r.ok && r.message.includes("控制器无响应"));
+      if (ctrlDead) {
+        ui.toast(
+          "error",
+          "内置 Mihomo 控制端口无响应",
+          "可能 TUN 内核已卡住，请点击顶部「停止 / 重启」或「刷新」恢复后再测速。",
+        );
+        return;
       }
-    });
-    wrap.querySelector("#cl-local-open-core")?.addEventListener("click", () => {
-      subTab = "core";
-      void requestFullRender(ctx);
-    });
+      applyDelaysToModel(overview, res, true);
+      patchDelayDomInPlace(root, overview, new Set(res.map((r) => r.name)));
+      const okCount = res.filter((r) => r.ok).length;
+      ui.toast(
+        "info",
+        label === "全部测速" ? "全部测速完成" : `${label} 测速完成`,
+        `${okCount}/${res.length} 个节点可用`,
+      );
+      // 流式过程中只原地改徽标、不重排卡片；测完若按延迟/稳定排序再一次性排好
+      if (nodeSort === "delay" || nodeSort === "stable") {
+        filterGroupsDomInPlace(root, overview, false);
+      }
+    } catch (err) {
+      ui.toast("error", "测速失败", errText(err));
+    } finally {
+      const idx = activeSpeedTasks.indexOf(task);
+      if (idx >= 0) activeSpeedTasks.splice(idx, 1);
+      if (btn && document.contains(btn)) {
+        btn.disabled = false;
+        btn.innerHTML = restoreHtml;
+      }
+    }
+  };
 
-    wrap.querySelectorAll<HTMLButtonElement>(".cl-fold-group").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const g = btn.dataset.group!;
-        if (collapsedGroups.has(g)) collapsedGroups.delete(g);
-        else collapsedGroups.add(g);
-        rerenderGroupsOnly();
-      });
-    });
+  const pickNode = async (el: HTMLElement) => {
+    if (!active || !overview) return;
+    const groupName = el.dataset.group!;
+    const nodeName = el.dataset.node!;
+    const grp = overview.groups.find((x) => x.name === groupName);
+    const targetGrp =
+      grp?.type === "AllNodes"
+        ? (overview.groups.find(
+            (x) =>
+              x.type === "Selector" &&
+              x.name !== "GLOBAL" &&
+              x.nodes.some((n) => n.name === nodeName),
+          ) ?? overview.groups.find((x) => x.name === "GLOBAL"))
+        : grp;
+    if (!targetGrp) return;
+    const prevNow = targetGrp.now ?? "";
+    if (prevNow === nodeName) return;
+    targetGrp.now = nodeName;
+    applyGroupSelectionDom(root, overview, targetGrp.name);
+    try {
+      await api.clashSelectProxy(targetGrp.name, nodeName, active.id);
+      ui.toast("info", `${targetGrp.name} 已切换`, nodeName);
+    } catch (err) {
+      targetGrp.now = prevNow;
+      applyGroupSelectionDom(root, overview, targetGrp.name);
+      ui.toast("error", "切换节点失败", errText(err));
+    }
+  };
 
-    wrap.querySelectorAll<HTMLButtonElement>(".cl-pin-group").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        if (!active || !overview) return;
-        const gName = btn.dataset.group!;
-        try {
-          const pinned = await api.clashPinGroup(gName, active.id);
+  root.querySelector<HTMLElement>("#cl-groups-wrap")?.addEventListener("click", (ev) => {
+    const target = ev.target as HTMLElement;
+    const localStart = target.closest<HTMLButtonElement>("#cl-local-start-offline");
+    if (localStart) {
+      if (localStart.disabled) return;
+      localStart.disabled = true;
+      localStart.textContent = "启动中…";
+      void api.clashCoreStart().then(
+        async (view) => {
+          ui.toast("info", "内置 Mihomo 已启动", `PID ${view.pid} · Mixed ${view.mixed_port}`);
+          await requestFullRender(ctx);
+        },
+        (err) => {
+          ui.toast("error", "启动内置内核失败", errText(err));
+          localStart.disabled = false;
+          localStart.innerHTML = `<span class="cl-btn-ic">${icon.zap(13)}</span>立即启动内置 Mihomo`;
+        },
+      );
+      return;
+    }
+    if (target.closest("#cl-local-open-core")) {
+      pendingFocusCoreImport = true;
+      void switchSubTab("core", ctx);
+      return;
+    }
+    if (target.closest("#cl-remote-retry")) {
+      void requestFullRender(ctx, true);
+      return;
+    }
+    if (target.closest("#cl-remote-edit")) {
+      if (active) openEditor(active.id);
+      return;
+    }
+
+    const foldBtn = target.closest<HTMLButtonElement>(".cl-fold-group");
+    if (foldBtn) {
+      const g = foldBtn.dataset.group ?? "";
+      const nextCollapsed = !collapsedGroups.has(g);
+      if (nextCollapsed) collapsedGroups.add(g);
+      else collapsedGroups.delete(g);
+      foldBtn.setAttribute("aria-expanded", String(!nextCollapsed));
+      foldBtn.title = nextCollapsed ? "展开策略组" : "折叠策略组";
+      const card = foldBtn.closest<HTMLElement>(".cl-group");
+      card?.classList.toggle("collapsed", nextCollapsed);
+      const foldAllBtn = root.querySelector<HTMLButtonElement>("#cl-fold-all-toggle");
+      if (foldAllBtn && overview) {
+        const allCollapsed =
+          overview.groups.length > 0 && overview.groups.every((x) => collapsedGroups.has(x.name));
+        foldAllBtn.textContent = allCollapsed ? "全部展开" : "全部折叠";
+      }
+      return;
+    }
+
+    const pinGroupBtn = target.closest<HTMLButtonElement>(".cl-pin-group");
+    if (pinGroupBtn) {
+      if (!active || !overview || pinGroupBtn.disabled) return;
+      const gName = pinGroupBtn.dataset.group ?? "";
+      pinGroupBtn.disabled = true;
+      void api.clashPinGroup(gName, active.id).then(
+        (pinned) => {
           const pinSet = new Set(pinned);
           for (const g of overview.groups) g.pinned = pinSet.has(g.name);
           overview.groups.sort((a, b) => Number(b.pinned) - Number(a.pinned));
-          rerenderGroupsOnly();
-        } catch (err) {
+          root.querySelectorAll<HTMLElement>(".cl-group[data-group]").forEach((card) => {
+            const pb = card.querySelector<HTMLButtonElement>(".cl-pin-group");
+            const g = overview.groups.find((x) => x.name === card.dataset.group);
+            if (!pb || !g) return;
+            pb.setAttribute("aria-pressed", String(g.pinned));
+            pb.innerHTML = `<span class="cl-btn-ic">${g.pinned ? icon.starFill(13) : icon.star(13)}</span>${g.pinned ? "已置顶" : "置顶"}`;
+          });
+          filterGroupsDomInPlace(root, overview, true);
+          pinGroupBtn.disabled = false;
+        },
+        (err) => {
+          pinGroupBtn.disabled = false;
           ui.toast("error", "置顶失败", errText(err));
-        }
-      });
-    });
+        },
+      );
+      return;
+    }
 
-    wrap.querySelectorAll<HTMLButtonElement>(".cl-test-group").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        if (!active || !overview) return;
-        const gName = btn.dataset.group!;
-        btn.disabled = true;
-        btn.textContent = "测速中…";
-        try {
-          const res = await api.clashTestGroup(gName, active.id);
-          applyDelaysToOverview(overview, res);
-          const okCount = res.filter((r) => r.ok).length;
-          ui.toast("info", `${gName} 测速完成`, `${okCount}/${res.length} 个节点可用`);
-          rerenderGroupsOnly();
-        } catch (err) {
-          ui.toast("error", "测速失败", errText(err));
-          btn.disabled = false;
-          btn.textContent = "测速";
-        }
-      });
-    });
+    const testGroupBtn = target.closest<HTMLButtonElement>(".cl-test-group");
+    if (testGroupBtn) {
+      if (!active || !overview || testGroupBtn.disabled) return;
+      const gName = testGroupBtn.dataset.group ?? "";
+      const grp = overview.groups.find((x) => x.name === gName);
+      if (!grp) return;
+      const realNames = grp.nodes.filter((n) => !isBannerNode(n.name)).map((n) => n.name);
+      const names = realNames.length ? realNames : grp.nodes.map((n) => n.name);
+      void runSpeedTest(testGroupBtn, "测速", GROUP_TEST_HTML, names);
+      return;
+    }
 
-    wrap.querySelectorAll<HTMLButtonElement>(".cl-best-group").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        if (!active || !overview) return;
-        const gName = btn.dataset.group!;
-        btn.disabled = true;
-        btn.textContent = "优选中…";
-        try {
-          const best = await api.clashSelectBest(gName, active.id);
+    const bestBtn = target.closest<HTMLButtonElement>(".cl-best-group");
+    if (bestBtn) {
+      if (!active || !overview || bestBtn.disabled) return;
+      const gName = bestBtn.dataset.group ?? "";
+      const restoreBest = bestBtn.innerHTML;
+      bestBtn.disabled = true;
+      bestBtn.textContent = "优选中…";
+      void api.clashSelectBest(gName, active.id).then(
+        (best) => {
           const grp = overview.groups.find((x) => x.name === gName);
           if (grp) {
             grp.now = best.selected;
@@ -1530,158 +2695,122 @@ export async function renderClash(root: HTMLElement, ctx: TabCtx): Promise<void>
               node.delay_ms = best.delay_ms;
               node.timed_out = false;
             }
+            applyGroupSelectionDom(root, overview, gName);
+            patchDelayDomInPlace(root, overview, new Set([best.selected]));
           }
+          bestBtn.disabled = false;
+          bestBtn.innerHTML = restoreBest;
           ui.toast("info", `${gName} 已切换最优节点`, `${best.selected}（${best.delay_ms} ms）`);
-          rerenderGroupsOnly();
-        } catch (err) {
+        },
+        (err) => {
           ui.toast("error", "优选失败", errText(err));
-          btn.disabled = false;
-          btn.innerHTML = `<span class="cl-btn-ic">${icon.zap(13)}</span>选最优`;
-        }
-      });
-    });
+          bestBtn.disabled = false;
+          bestBtn.innerHTML = restoreBest;
+        },
+      );
+      return;
+    }
 
-    wrap.querySelectorAll<HTMLButtonElement>(".cl-node-star").forEach((btn) => {
-      btn.addEventListener("click", async (e) => {
-        e.stopPropagation();
-        if (!active || !overview) return;
-        try {
-          const pinned = await api.clashPinNode(btn.dataset.pinNode!, active.id);
+    const starBtn = target.closest<HTMLButtonElement>(".cl-node-star");
+    if (starBtn) {
+      ev.stopPropagation();
+      if (!active || !overview || starBtn.disabled) return;
+      starBtn.disabled = true;
+      void api.clashPinNode(starBtn.dataset.pinNode ?? "", active.id).then(
+        (pinned) => {
           const pinSet = new Set(pinned);
           for (const g of overview.groups) {
             for (const n of g.nodes) n.pinned = pinSet.has(n.name);
             g.nodes.sort((a, b) => Number(b.pinned) - Number(a.pinned));
           }
-          rerenderGroupsOnly();
-        } catch (err) {
+          root.querySelectorAll<HTMLElement>("#cl-groups-wrap .cl-node[data-node]").forEach((el) => {
+            const isPin = pinSet.has(el.dataset.node ?? "");
+            el.classList.toggle("pinned", isPin);
+            const sb = el.querySelector<HTMLElement>(".cl-node-star");
+            if (sb) sb.innerHTML = isPin ? icon.starFill(12) : icon.star(12);
+          });
+          filterGroupsDomInPlace(root, overview, false);
+          starBtn.disabled = false;
+        },
+        (err) => {
+          starBtn.disabled = false;
           ui.toast("error", "收藏失败", errText(err));
-        }
-      });
-    });
+        },
+      );
+      return;
+    }
 
-    // 单节点点击延迟徽章 → 原地单节点测速
-    wrap.querySelectorAll<HTMLButtonElement>(".cl-delay-btn").forEach((btn) => {
-      btn.addEventListener("click", async (e) => {
-        e.stopPropagation();
-        if (!active || !overview) return;
-        const nodeName = btn.dataset.testNode!;
-        btn.disabled = true;
-        btn.textContent = "…";
-        try {
-          const r = await api.clashTestDelay(nodeName, active.id);
-          applyDelaysToOverview(overview, [r]);
-          rerenderGroupsOnly();
-        } catch (err) {
+    const delayBtn = target.closest<HTMLButtonElement>(".cl-delay-btn[data-test-node]");
+    if (delayBtn) {
+      ev.stopPropagation();
+      if (!active || !overview || delayBtn.disabled) return;
+      const nodeName = delayBtn.dataset.testNode ?? "";
+      delayBtn.disabled = true;
+      delayBtn.textContent = "…";
+      void api.clashTestDelay(nodeName, active.id).then(
+        (r) => {
+          applyDelaysToModel(overview, [r], true);
+          delayBtn.disabled = false;
+          patchDelayDomInPlace(root, overview, new Set([nodeName]));
+        },
+        (err) => {
+          delayBtn.disabled = false;
+          patchDelayDomInPlace(root, overview, new Set([nodeName]));
           ui.toast("error", "测速失败", errText(err));
-          rerenderGroupsOnly();
-        }
-      });
-    });
-
-    // 节点乐观切换：<5ms 即时高亮，失败再回滚（非可选组不触发）
-    wrap.querySelectorAll<HTMLElement>(".cl-node").forEach((el) => {
-      if (el.dataset.selectable !== "1") return;
-      const pick = async () => {
-        if (!active || !overview) return;
-        const groupName = el.dataset.group!;
-        const nodeName = el.dataset.node!;
-        const grp = overview.groups.find((x) => x.name === groupName);
-        // 若用户在只读汇总视图「全部服务器」中点击节点，自动找到包含它的主 Selector 组执行切换
-        const targetGrp =
-          grp?.type === "AllNodes"
-            ? overview.groups.find(
-                (x) =>
-                  x.type === "Selector" &&
-                  x.name !== "GLOBAL" &&
-                  x.nodes.some((n) => n.name === nodeName),
-              ) ?? overview.groups.find((x) => x.name === "GLOBAL")
-            : grp;
-        if (!targetGrp) return;
-        const prevNow = targetGrp.now ?? "";
-        if (prevNow === nodeName) return;
-        targetGrp.now = nodeName;
-        rerenderGroupsOnly();
-        try {
-          await api.clashSelectProxy(targetGrp.name, nodeName, active.id);
-          ui.toast("info", `${targetGrp.name} 已切换`, nodeName);
-        } catch (err) {
-          targetGrp.now = prevNow;
-          rerenderGroupsOnly();
-          ui.toast("error", "切换节点失败", errText(err));
-        }
-      };
-      el.addEventListener("click", () => void pick());
-      el.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          void pick();
-        }
-      });
-    });
-  };
-
-  const bindRegionBar = () => {
-    root.querySelectorAll<HTMLButtonElement>(".cl-region-pill").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        nodeRegion = btn.dataset.region ?? "all";
-        rerenderGroupsOnly();
-      });
-    });
-  };
-
-  const bindProvidersBar = () => {
-    root.querySelectorAll<HTMLButtonElement>(".cl-prov-update").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        if (!active) return;
-        const kind = (btn.dataset.provKind === "rule" ? "rule" : "proxy") as "proxy" | "rule";
-        const name = btn.dataset.provName!;
-        btn.disabled = true;
-        btn.textContent = "更新中…";
-        try {
-          await api.clashProviderUpdate(kind, name, active.id);
-          ui.toast("info", "Provider 已更新", name);
-          await requestFullRender(ctx);
-        } catch (err) {
-          ui.toast("error", "更新失败", errText(err));
-          btn.disabled = false;
-          btn.textContent = "更新";
-        }
-      });
-    });
-  };
-
-  const rerenderGroupsOnly = () => {
-    const wrap = root.querySelector<HTMLElement>("#cl-groups-wrap");
-    if (!wrap) return;
-    const regionWrap = root.querySelector<HTMLElement>("#cl-region-wrap");
-    if (regionWrap) {
-      // pi-lens-ignore: no-inner-html-js -- 所有动态字段经 ui.esc 转义
-      regionWrap.innerHTML = regionBarHtml(overview);
-      bindRegionBar();
+        },
+      );
+      return;
     }
-    // pi-lens-ignore: no-inner-html-js -- 所有动态字段经 ui.esc 转义
-    wrap.innerHTML = groupsListHtml(overview, effectiveHealth);
-    bindGroupsDom();
-  };
 
-  const applyDelaysToOverview = (
-    ov: ClashOverview,
-    results: { name: string; delay_ms?: number | null; ok: boolean }[],
-  ) => {
-    const map = new Map(results.map((r) => [r.name, r]));
-    for (const g of ov.groups) {
-      for (const n of g.nodes) {
-        const hit = map.get(n.name);
-        if (!hit) continue;
-        n.delay_ms = hit.ok && hit.delay_ms ? hit.delay_ms : null;
-        n.timed_out = !hit.ok;
-      }
+    const nodeEl = target.closest<HTMLElement>(".cl-node[data-selectable='1']");
+    if (nodeEl) {
+      if ((ev.target as HTMLElement).closest("button")) return;
+      void pickNode(nodeEl);
     }
-  };
+  });
 
-  bindGroupsDom();
-  bindRegionBar();
-  bindProvidersBar();
+  root.querySelector<HTMLElement>("#cl-groups-wrap")?.addEventListener("keydown", (ev) => {
+    const ke = ev as KeyboardEvent;
+    if (ke.key !== "Enter" && ke.key !== " ") return;
+    const el = (ev.target as HTMLElement).closest?.<HTMLElement>(".cl-node[data-selectable='1']");
+    if (el && ev.target === el) {
+      ke.preventDefault();
+      void pickNode(el);
+    }
+  });
+
+  // 初始渲染后按当前持久筛选/排序/折叠状态对齐一次（复用 DOM 节点）
+  if (overview && overview.status === "online") {
+    filterGroupsDomInPlace(root, overview, false);
+  }
+
+  root.querySelector<HTMLElement>("#cl-region-wrap")?.addEventListener("click", (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>(".cl-region-pill");
+    if (!btn) return;
+    nodeRegion = btn.dataset.region ?? "all";
+    filterGroupsDomInPlace(root, overview);
+  });
+
+  root.querySelector<HTMLElement>("#cl-providers-wrap")?.addEventListener("click", (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>(".cl-prov-update");
+    if (!btn || !active || btn.disabled) return;
+    const kind = (btn.dataset.provKind === "rule" ? "rule" : "proxy") as "proxy" | "rule";
+    const name = btn.dataset.provName ?? "";
+    const restore = btn.innerHTML;
+    btn.disabled = true;
+    btn.textContent = "更新中…";
+    void api.clashProviderUpdate(kind, name, active.id).then(
+      async () => {
+        ui.toast("info", "Provider 已更新", name);
+        await requestFullRender(ctx);
+      },
+      (err) => {
+        ui.toast("error", "更新失败", errText(err));
+        btn.disabled = false;
+        btn.innerHTML = restore;
+      },
+    );
+  });
 
   root.querySelector("#cl-module-toggle")?.addEventListener("change", async (e) => {
     const box = e.currentTarget as HTMLInputElement;
@@ -1700,13 +2829,13 @@ export async function renderClash(root: HTMLElement, ctx: TabCtx): Promise<void>
     }
   });
 
-  // ---------- 策略组筛选 / 排序 / 全部测速 / 自动选择 ----------
+  // ---------- 策略组筛选 / 排序 / 全部测速 / 自动选择（全部原地增量更新） ----------
 
   const searchClearBtn = root.querySelector<HTMLButtonElement>("#cl-node-search-clear");
   root.querySelector("#cl-node-search")?.addEventListener("input", (e) => {
     nodeQuery = (e.currentTarget as HTMLInputElement).value;
     if (searchClearBtn) searchClearBtn.hidden = !nodeQuery;
-    rerenderGroupsOnly();
+    filterGroupsDomInPlace(root, overview);
   });
   searchClearBtn?.addEventListener("click", () => {
     nodeQuery = "";
@@ -1716,7 +2845,7 @@ export async function renderClash(root: HTMLElement, ctx: TabCtx): Promise<void>
       inp.value = "";
       inp.focus();
     }
-    rerenderGroupsOnly();
+    filterGroupsDomInPlace(root, overview);
   });
   root.querySelectorAll<HTMLButtonElement>(".cl-sort-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -1724,42 +2853,121 @@ export async function renderClash(root: HTMLElement, ctx: TabCtx): Promise<void>
       root.querySelectorAll<HTMLButtonElement>(".cl-sort-btn").forEach((b) => {
         b.setAttribute("aria-pressed", String(b === btn));
       });
-      rerenderGroupsOnly();
+      filterGroupsDomInPlace(root, overview);
     });
   });
+  root.querySelector("#cl-local-autostart-quick")?.addEventListener("change", async (e) => {
+    const box = e.currentTarget as HTMLInputElement;
+    const enable = box.checked;
+    box.disabled = true;
+    try {
+      const cur = liveCoreStatus ?? (await api.clashCoreStatus());
+      const saved = await api.clashCoreSaveConfig({
+        binary_path: cur.binary_path,
+        expected_sha256: cur.sha256,
+        version: cur.version,
+        mixed_port: cur.mixed_port,
+        controller_port: cur.controller_port,
+        auto_port_fallback: cur.auto_port_fallback,
+        auto_start: enable,
+        active_subscription_id: cur.active_subscription_id,
+        enable_tun: cur.enable_tun,
+        tun_stack: cur.tun_stack,
+        dns_leak_guard: cur.dns_leak_guard,
+        enable_ipv6: cur.enable_ipv6,
+        allow_lan: cur.allow_lan,
+        sniffer_enabled: cur.sniffer_enabled,
+        unified_delay: cur.unified_delay,
+      });
+      liveCoreStatus = saved;
+      ui.toast("info", enable ? "已开启打开软件自动启动" : "已关闭自动启动");
+    } catch (err) {
+      box.checked = !enable;
+      ui.toast("error", "保存自动启动失败", errText(err));
+    } finally {
+      box.disabled = false;
+    }
+  });
+
+  root.querySelector("#cl-hero-core-toggle")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget as HTMLButtonElement;
+    if (btn.disabled) return;
+    const act = btn.dataset.action;
+    btn.disabled = true;
+    btn.textContent = act === "stop" ? "停止中…" : "启动中…";
+    try {
+      if (act === "stop") {
+        await api.clashCoreStop();
+        ui.toast("info", "内置 Mihomo 已停止");
+      } else {
+        const view = await api.clashCoreStart();
+        ui.toast("info", "内置 Mihomo 已启动", `PID ${view.pid} · Mixed ${view.mixed_port}`);
+      }
+      await requestFullRender(ctx, true);
+    } catch (err) {
+      ui.toast("error", act === "stop" ? "停止失败" : "启动失败", errText(err));
+      await requestFullRender(ctx, true);
+    }
+  });
+
+  root.querySelector("#cl-test-current")?.addEventListener("click", (e) => {
+    const main = pickPrimaryExitGroup(overview);
+    if (!main || !main.now || !active) return;
+    const btn = e.currentTarget as HTMLButtonElement;
+    const restore = btn.innerHTML;
+    void runSpeedTest(btn, "测当前", restore, [main.now]);
+  });
+
+  root.querySelector("#cl-fold-all-toggle")?.addEventListener("click", () => {
+    if (!overview || overview.status !== "online") return;
+    const allCollapsed =
+      overview.groups.length > 0 && overview.groups.every((g) => collapsedGroups.has(g.name));
+    if (allCollapsed) collapsedGroups.clear();
+    else {
+      for (const g of overview.groups) collapsedGroups.add(g.name);
+    }
+    filterGroupsDomInPlace(root, overview, false);
+  });
+
+  root.querySelectorAll<HTMLButtonElement>(".cl-jump-pill[data-jump-group]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const name = btn.dataset.jumpGroup ?? "";
+      if (!name) return;
+      collapsedGroups.delete(name);
+      const card = Array.from(root.querySelectorAll<HTMLElement>(".cl-group[data-group]")).find(
+        (el) => el.dataset.group === name,
+      );
+      if (card) {
+        card.classList.remove("collapsed");
+        card.hidden = false;
+        card.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    });
+  });
+
+  root.querySelector("#cl-hide-banner")?.addEventListener("change", (e) => {
+    hideBannerNodes = (e.currentTarget as HTMLInputElement).checked;
+    const regWrap = root.querySelector<HTMLElement>("#cl-region-wrap");
+    if (regWrap) {
+      // pi-lens-ignore: no-inner-html-js -- regionBarHtml 内部全部经 ui.esc 转义
+      regWrap.innerHTML = regionBarHtml(overview);
+    }
+    filterGroupsDomInPlace(root, overview);
+  });
+
   root.querySelector("#cl-hide-timeout")?.addEventListener("change", (e) => {
     hideTimeoutNodes = (e.currentTarget as HTMLInputElement).checked;
-    rerenderGroupsOnly();
+    filterGroupsDomInPlace(root, overview);
   });
-  root.querySelector("#cl-test-all")?.addEventListener("click", async (e) => {
+  root.querySelector("#cl-test-all")?.addEventListener("click", (e) => {
     if (!active || !overview || !overview.groups.length) return;
     const btn = e.currentTarget as HTMLButtonElement;
-    btn.disabled = true;
-    btn.textContent = "全部测速中…";
-    try {
-      const targets = overview.groups.filter(
-        (g) => g.type === "Selector" || g.type === "URLTest" || g.type === "Fallback",
-      );
-      let okTotal = 0;
-      let total = 0;
-      await Promise.all(
-        targets.map(async (g) => {
-          try {
-            const res = await api.clashTestGroup(g.name, active.id);
-            applyDelaysToOverview(overview!, res);
-            okTotal += res.filter((r) => r.ok).length;
-            total += res.length;
-            rerenderGroupsOnly();
-          } catch {
-            /* 单个组失败不阻断其它组 */
-          }
-        }),
-      );
-      ui.toast("info", "全部测速完成", `${okTotal}/${total} 个节点可用`);
-    } finally {
-      btn.disabled = false;
-      btn.innerHTML = `<span class="cl-btn-ic">${icon.gauge(13)}</span>全部测速`;
-    }
+    if (btn.disabled) return;
+    // 跨策略组按节点名去重并跳过机场信息假节点（剩余流量/到期等）后流式测速，更快更准
+    const allNames = overview.groups.flatMap((g) =>
+      g.nodes.filter((n) => !isBannerNode(n.name)).map((n) => n.name),
+    );
+    void runSpeedTest(btn, "全部测速", ALL_TEST_HTML, allNames);
   });
 
   // 一键自动测速并切换到延迟最低服务器
@@ -1874,8 +3082,7 @@ export async function renderClash(root: HTMLElement, ctx: TabCtx): Promise<void>
 
   root.querySelectorAll<HTMLButtonElement>(".cl-subtab-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      subTab = btn.dataset.subtab as ClashSubTab;
-      void requestFullRender(ctx);
+      void switchSubTab(btn.dataset.subtab as ClashSubTab, ctx);
     });
   });
 
@@ -2238,44 +3445,93 @@ export async function renderClash(root: HTMLElement, ctx: TabCtx): Promise<void>
     }
   });
 
+  // ---------- 规则速查（本地离线规则命中预演） ----------
+
+  const runRuleMatch = async (presetQuery?: string) => {
+    if (presetQuery !== undefined) ruleQuery = presetQuery;
+    const qEl = root.querySelector<HTMLInputElement>("#cl-rule-query");
+    const pEl = root.querySelector<HTMLInputElement>("#cl-rule-process");
+    const query = (qEl?.value ?? ruleQuery).trim();
+    const process = (pEl?.value ?? ruleProcess).trim();
+    ruleQuery = query;
+    ruleProcess = process;
+    if (!query) {
+      ui.toast("warn", "请输入域名、URL 或 IP", "例如 github.com 或 1.1.1.1:443");
+      return;
+    }
+    const btn = root.querySelector<HTMLButtonElement>("#cl-rule-run");
+    const box = root.querySelector<HTMLElement>("#cl-rule-result");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "匹配中…";
+    }
+    try {
+      lastRuleMatch = await api.clashMatchRule(query, process, active?.id ?? null);
+      if (box) {
+        // pi-lens-ignore: no-inner-html-js -- ruleMatchResultHtml 内部全部经 ui.esc 转义
+        box.innerHTML = ruleMatchResultHtml(lastRuleMatch);
+      }
+    } catch (err) {
+      if (box) box.innerHTML = ruleMatchResultHtml(null, errText(err));
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "测试规则";
+      }
+    }
+  };
+  root.querySelector("#cl-rule-run")?.addEventListener("click", () => void runRuleMatch());
+  root.querySelector("#cl-rule-query")?.addEventListener("keydown", (e) => {
+    if ((e as KeyboardEvent).key === "Enter") void runRuleMatch();
+  });
+  root.querySelector("#cl-rule-process")?.addEventListener("keydown", (e) => {
+    if ((e as KeyboardEvent).key === "Enter") void runRuleMatch();
+  });
+  root.querySelector<HTMLElement>("#cl-rule-result")?.addEventListener("click", (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>(".cl-rule-verify[data-host]");
+    if (!btn) return;
+    const host = btn.dataset.host ?? "";
+    if (!host) return;
+    setPendingTraceDomain(host);
+    void requestFullRender(ctx);
+  });
+  root.querySelectorAll<HTMLButtonElement>(".cl-rule-preset[data-q]").forEach((btn) => {
+    btn.addEventListener("click", () => void runRuleMatch(btn.dataset.q ?? ""));
+  });
+
   // ---------- 实时连接（原地更新，不丢搜索焦点 + 点击域名直达四层诊断） ----------
 
-  const bindConnRows = () => {
-    const bodyEl = root.querySelector<HTMLElement>("#cl-conn-body");
-    if (!bodyEl) return;
-    bodyEl.querySelectorAll<HTMLButtonElement>(".cl-close-one").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        if (!active) return;
-        const cid = btn.dataset.connId!;
-        try {
-          await api.clashCloseConnection(cid, active.id);
-          if (lastConns) {
-            lastConns.connections = lastConns.connections.filter((c) => c.id !== cid);
-          }
-          rerenderConnectionsOnly();
-        } catch (err) {
-          ui.toast("error", "断开失败", errText(err));
+  // 委托绑定在常驻容器 #cl-conn-body 上一次：行级 replaceChildren/innerHTML 更新不会丢失任何行按钮监听
+  root.querySelector<HTMLElement>("#cl-conn-body")?.addEventListener("click", async (ev) => {
+    const target = ev.target as HTMLElement;
+    const closeBtn = target.closest<HTMLButtonElement>(".cl-close-one");
+    if (closeBtn) {
+      if (!active) return;
+      const cid = closeBtn.dataset.connId ?? "";
+      try {
+        await api.clashCloseConnection(cid, active.id);
+        if (lastConns) {
+          lastConns.connections = lastConns.connections.filter((c) => c.id !== cid);
         }
-      });
-    });
-    bodyEl.querySelectorAll<HTMLButtonElement>(".cl-conn-trace").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const host = btn.dataset.host!;
-        setPendingTraceDomain(host);
-        void requestFullRender(ctx);
-      });
-    });
-  };
+        applyConnDomInPlace();
+      } catch (err) {
+        ui.toast("error", "断开失败", errText(err));
+      }
+      return;
+    }
+    const traceBtn = target.closest<HTMLButtonElement>(".cl-conn-trace");
+    if (traceBtn) {
+      const host = traceBtn.dataset.host ?? "";
+      if (!host) return;
+      setPendingTraceDomain(host);
+      void requestFullRender(ctx);
+    }
+  });
 
-  const rerenderConnectionsOnly = () => {
+  const applyConnDomInPlace = () => {
     const bodyEl = root.querySelector<HTMLElement>("#cl-conn-body");
-    const sumEl = root.querySelector<HTMLElement>("#cl-conn-summary");
     if (!bodyEl) return;
-    const { summary, body } = connectionsTableHtml();
-    if (sumEl) sumEl.textContent = summary;
-    // pi-lens-ignore: no-inner-html-js -- 所有动态字段经 ui.esc 转义
-    bodyEl.innerHTML = body;
-    bindConnRows();
+    applyConnectionModelInPlace(bodyEl, buildConnectionModel());
   };
 
   const pullConnectionsInPlace = async () => {
@@ -2285,20 +3541,21 @@ export async function renderClash(root: HTMLElement, ctx: TabCtx): Promise<void>
     }
     try {
       lastConns = await api.clashConnections(active.id);
-      rerenderConnectionsOnly();
+      lastConnRates = connRateTracker.sample(lastConns, performance.now());
+      applyConnDomInPlace();
     } catch {
       /* 忽略瞬态拉取失败 */
     }
   };
 
-  bindConnRows();
+  const CONN_POLL_MS = 1500;
   if (subTab === "connections" && connAutoRefresh && active) {
-    connTimer = window.setInterval(() => void pullConnectionsInPlace(), 2000);
+    connTimer = window.setInterval(() => void pullConnectionsInPlace(), CONN_POLL_MS);
   }
 
   root.querySelector("#cl-conn-search")?.addEventListener("input", (e) => {
     connQuery = (e.currentTarget as HTMLInputElement).value;
-    rerenderConnectionsOnly();
+    applyConnDomInPlace();
   });
   root.querySelectorAll<HTMLButtonElement>(".cl-conn-agg").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -2306,14 +3563,23 @@ export async function renderClash(root: HTMLElement, ctx: TabCtx): Promise<void>
       root.querySelectorAll<HTMLButtonElement>(".cl-conn-agg").forEach((b) => {
         b.setAttribute("aria-pressed", String(b === btn));
       });
-      rerenderConnectionsOnly();
+      applyConnDomInPlace();
+    });
+  });
+  root.querySelectorAll<HTMLButtonElement>(".cl-conn-filter").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      connFilter = btn.dataset.filter as "all" | "proxy" | "direct" | "active";
+      root.querySelectorAll<HTMLButtonElement>(".cl-conn-filter").forEach((b) => {
+        b.setAttribute("aria-pressed", String(b === btn));
+      });
+      applyConnDomInPlace();
     });
   });
   root.querySelector("#cl-conn-auto")?.addEventListener("change", (e) => {
     connAutoRefresh = (e.currentTarget as HTMLInputElement).checked;
     stopClashTimers();
     if (connAutoRefresh && active) {
-      connTimer = window.setInterval(() => void pullConnectionsInPlace(), 2000);
+      connTimer = window.setInterval(() => void pullConnectionsInPlace(), CONN_POLL_MS);
     }
   });
   root.querySelector("#cl-conn-refresh")?.addEventListener("click", () => void pullConnectionsInPlace());
@@ -2322,7 +3588,8 @@ export async function renderClash(root: HTMLElement, ctx: TabCtx): Promise<void>
     try {
       await api.clashCloseConnections(active.id);
       lastConns = { download_total: 0, upload_total: 0, connections: [] };
-      rerenderConnectionsOnly();
+      lastConnRates = connRateTracker.sample(lastConns, performance.now());
+      applyConnDomInPlace();
     } catch (err) {
       ui.toast("error", "断开失败", errText(err));
     }
@@ -2607,7 +3874,7 @@ export async function renderClash(root: HTMLElement, ctx: TabCtx): Promise<void>
   root.querySelector("#cl-core-import-btn")?.addEventListener("click", async () => {
     const path = root.querySelector<HTMLInputElement>("#cl-core-import-path")?.value.trim() ?? "";
     if (!path) {
-      ui.toast("warn", "请输入内核文件路径", "例如 C:\\Tools\\mihomo.exe");
+      ui.toast("warn", "请输入内核文件路径", os.IS_MACOS ? "例如 /usr/local/bin/mihomo" : "例如 C:\\Tools\\mihomo.exe");
       return;
     }
     try {
@@ -2643,6 +3910,74 @@ export async function renderClash(root: HTMLElement, ctx: TabCtx): Promise<void>
       ui.toast("error", "保存失败", errText(err));
     }
   });
+  root.querySelector("#cl-core-check-update")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget as HTMLButtonElement;
+    if (btn.disabled) return;
+    btn.disabled = true;
+    btn.textContent = "检查中…";
+    try {
+      const info = await api.clashCoreCheckUpdate();
+      lastCoreUpdateCheck = info;
+      ui.toast("info", info.has_update ? "发现 Mihomo 新版本" : "内核已是最新", info.message);
+      await requestFullRender(ctx, false);
+    } catch (err) {
+      ui.toast("error", "检查内核更新失败", errText(err));
+      btn.disabled = false;
+      btn.textContent = "检查更新";
+    }
+  });
+  root.querySelector("#cl-core-online-update")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget as HTMLButtonElement;
+    if (btn.disabled) return;
+    const restore = btn.textContent ?? "更新内核";
+    btn.disabled = true;
+    btn.textContent = "下载校验中…";
+    try {
+      const res = await api.clashCoreOnlineUpdate();
+      lastCoreUpdateCheck = null;
+      ui.toast("info", "Mihomo 内核更新完成", res.message);
+      await requestFullRender(ctx, true);
+    } catch (err) {
+      ui.toast("error", "内核在线更新失败", errText(err));
+      btn.disabled = false;
+      btn.textContent = restore;
+    }
+  });
+  root.querySelector("#cl-geo-update-all")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget as HTMLButtonElement;
+    if (btn.disabled) return;
+    btn.disabled = true;
+    btn.textContent = "更新中…";
+    try {
+      const rep = await api.clashGeoUpdate(null);
+      liveGeoAssets = rep.assets;
+      ui.toast(rep.ok ? "info" : "warn", rep.ok ? "Geo 数据库已更新" : "Geo 更新未全部成功", rep.message);
+      await requestFullRender(ctx, false);
+    } catch (err) {
+      ui.toast("error", "Geo 更新失败", errText(err));
+      btn.disabled = false;
+      btn.textContent = "全部在线更新";
+    }
+  });
+  root.querySelectorAll<HTMLButtonElement>(".cl-geo-update-one").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (btn.disabled) return;
+      const id = btn.dataset.geoId ?? "";
+      btn.disabled = true;
+      btn.textContent = "下载中…";
+      try {
+        const rep = await api.clashGeoUpdate(id);
+        liveGeoAssets = rep.assets;
+        ui.toast(rep.ok ? "info" : "error", rep.ok ? "更新成功" : "更新失败", rep.message);
+        await requestFullRender(ctx, false);
+      } catch (err) {
+        ui.toast("error", "更新失败", errText(err));
+        btn.disabled = false;
+        btn.textContent = "更新";
+      }
+    });
+  });
+
   root.querySelector("#cl-core-start")?.addEventListener("click", async (e) => {
     const btn = e.currentTarget as HTMLButtonElement;
     if (btn.disabled) return;

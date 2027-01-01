@@ -28,10 +28,10 @@ fn rest_client() -> Result<&'static Client> {
     let cell = REST_CLIENT.get_or_init(|| {
         Client::builder()
             .no_proxy()
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_millis(1500))
+            .timeout(Duration::from_secs(6))
             .pool_idle_timeout(Duration::from_secs(60))
-            .pool_max_idle_per_host(8)
+            .pool_max_idle_per_host(32)
             .user_agent("SuNet-Clash/1.0")
             .build()
             .map_err(|e| e.to_string())
@@ -69,6 +69,44 @@ impl ControllerClient {
         }
     }
 
+    pub fn endpoint(&self) -> Option<(String, u16)> {
+        super::parse_controller_url(&self.base_url)
+            .ok()
+            .map(|(_, h, p)| (h, p))
+    }
+
+    /// 控制器端口连通性快检超时：本机 350ms 快速失败，局域网 900ms，远端 2s。
+    /// 避免 Mihomo 未启动时在 Windows 上触发 3 路并发 2~3 秒的 TCP SYN 重试拖慢整个页面。
+    pub fn reach_timeout_for(host: &str) -> Duration {
+        if crate::probe::is_loopback_host(host) {
+            return Duration::from_millis(350);
+        }
+        let h = crate::os::proxy_addr::strip_brackets(host);
+        if h.to_ascii_lowercase().ends_with(".local") {
+            return Duration::from_millis(900);
+        }
+        if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+            let is_lan = match ip {
+                std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+                std::net::IpAddr::V6(v6) => {
+                    (v6.segments()[0] & 0xfe00) == 0xfc00
+                        || (v6.segments()[0] & 0xffc0) == 0xfe80
+                }
+            };
+            if is_lan {
+                return Duration::from_millis(900);
+            }
+        }
+        Duration::from_millis(2000)
+    }
+
+    pub fn is_reachable(&self) -> bool {
+        let Some((host, port)) = self.endpoint() else {
+            return false;
+        };
+        crate::probe::tcp_probe(&host, port, Self::reach_timeout_for(&host))
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.base_url, path)
     }
@@ -93,10 +131,22 @@ impl ControllerClient {
     }
 
     pub fn version(&self) -> Result<ClashVersion> {
+        self.ping_version(Duration::from_secs(4))
+    }
+
+    /// 带显式超时的 `/version` 探活：准确区分「TCP 有监听但 HTTP 无响应（内核卡死）」与「正常运行」。
+    pub fn ping_version(&self, timeout: Duration) -> Result<ClashVersion> {
         let resp = self
-            .auth(rest_client()?.get(self.url("/version")))
+            .auth(rest_client()?.get(self.url("/version")).timeout(timeout))
             .send()
-            .map_err(|e| AppError::coded(E8001).with_detail(format!("连接失败：{e}")))?;
+            .map_err(|e| {
+                let kind = if e.is_timeout() {
+                    "控制器响应超时"
+                } else {
+                    "连接失败"
+                };
+                AppError::coded(E8001).with_detail(format!("{kind}：{e}"))
+            })?;
         let status = resp.status();
         let text = resp.text().unwrap_or_default();
         if !status.is_success() {
@@ -104,6 +154,24 @@ impl ControllerClient {
         }
         serde_json::from_str(&text)
             .map_err(|e| AppError::coded(E8001).with_detail(format!("解析 /version 失败：{e}")))
+    }
+
+    /// 调用控制器 `POST /upgrade/geo` 热更新在线运行的 Mihomo GeoIP / GeoSite 数据库。
+    pub fn upgrade_geo(&self) -> Result<()> {
+        let resp = self
+            .auth(
+                rest_client()?
+                    .post(self.url("/upgrade/geo"))
+                    .timeout(Duration::from_secs(60)),
+            )
+            .send()
+            .map_err(|e| AppError::coded(E8001).with_detail(format!("触发 Geo 数据库热更新失败：{e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().unwrap_or_default();
+            return Err(Self::map_status(status, &text));
+        }
+        Ok(())
     }
 
     pub fn get_mode(&self) -> Result<ClashMode> {
@@ -138,9 +206,16 @@ impl ControllerClient {
     }
 
     pub fn list_providers(&self) -> Result<ClashProvidersSnapshot> {
+        if !self.is_reachable() {
+            return Err(AppError::coded(E8001).with_detail("Controller 端口未监听"));
+        }
         let (p_res, r_res) = std::thread::scope(|s| {
             let tp = s.spawn(|| {
-                self.auth(rest_client()?.get(self.url("/providers/proxies")))
+                self.auth(
+                    rest_client()?
+                        .get(self.url("/providers/proxies"))
+                        .timeout(Duration::from_secs(3)),
+                )
                     .send()
                     .map_err(|e| AppError::coded(E8001).with_detail(format!("读取代理集合失败：{e}")))
                     .and_then(|resp| {
@@ -154,7 +229,11 @@ impl ControllerClient {
                     })
             });
             let tr = s.spawn(|| {
-                self.auth(rest_client()?.get(self.url("/providers/rules")))
+                self.auth(
+                    rest_client()?
+                        .get(self.url("/providers/rules"))
+                        .timeout(Duration::from_secs(3)),
+                )
                     .send()
                     .map_err(|e| AppError::coded(E8001).with_detail(format!("读取规则集合失败：{e}")))
                     .and_then(|resp| {
@@ -238,12 +317,9 @@ impl ControllerClient {
             percent_encode(name),
             percent_encode(test_url)
         );
-        let client = match Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_millis(timeout_ms as u64 + 2000))
-            .build()
-        {
+        // 复用全局 keep-alive 连接池（不再为每个节点重建 TLS/TCP 客户端），
+        // 仅通过 RequestBuilder::timeout 覆盖单次请求超时。
+        let client = match rest_client() {
             Ok(c) => c,
             Err(e) => {
                 return DelayResult {
@@ -254,14 +330,23 @@ impl ControllerClient {
                 };
             }
         };
-        let resp = match self.auth(client.get(self.url(&path))).send() {
+        let req = client
+            .get(self.url(&path))
+            .timeout(Duration::from_millis(timeout_ms as u64 + 2000));
+        let resp = match self.auth(req).send() {
             Ok(r) => r,
             Err(e) => {
+                // 区分「控制器无响应（如 TUN 内核卡死）」与「单个服务器节点超时」，避免误导用户
+                let msg = if e.is_connect() || e.is_timeout() {
+                    format!("控制器无响应（请检查或重启内核）：{e}")
+                } else {
+                    format!("超时或连接异常：{e}")
+                };
                 return DelayResult {
                     name: name.to_string(),
                     delay_ms: None,
                     ok: false,
-                    message: format!("超时或连接异常：{e}"),
+                    message: msg,
                 };
             }
         };
@@ -296,7 +381,7 @@ impl ControllerClient {
         }
     }
 
-    /// 并发测速一个策略组下所有节点（按 `concurrency` 限并发，避免打爆 NAS 小 CPU）。
+    /// 并发测速一组节点（原子索引工作队列 + 共享连接池，无批次木桶等待，保持输入顺序）。
     pub fn delay_group(
         &self,
         names: &[String],
@@ -304,34 +389,58 @@ impl ControllerClient {
         timeout_ms: u32,
         concurrency: usize,
     ) -> Vec<DelayResult> {
-        let workers = concurrency.clamp(1, 16);
-        let mut out: Vec<DelayResult> = Vec::with_capacity(names.len());
-        for chunk in names.chunks(workers) {
-            let chunk_res: Vec<DelayResult> = std::thread::scope(|scope| {
-                let handles: Vec<_> = chunk
-                    .iter()
-                    .map(|name| {
-                        let this = self;
-                        let name = name.as_str();
-                        scope.spawn(move || this.delay_proxy(name, test_url, timeout_ms))
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, h)| {
-                        h.join().unwrap_or_else(|_| DelayResult {
-                            name: chunk[i].clone(),
-                            delay_ms: None,
-                            ok: false,
-                            message: "测速线程异常".into(),
-                        })
-                    })
-                    .collect()
-            });
-            out.extend(chunk_res);
+        self.delay_group_with(names, test_url, timeout_ms, concurrency, |_| {})
+    }
+
+    /// 同上，并在每完成一个节点时回调（调用方负责节流聚合后推送前端）。
+    pub fn delay_group_with<F>(
+        &self,
+        names: &[String],
+        test_url: &str,
+        timeout_ms: u32,
+        concurrency: usize,
+        on_item: F,
+    ) -> Vec<DelayResult>
+    where
+        F: Fn(&DelayResult) + Sync,
+    {
+        if names.is_empty() {
+            return Vec::new();
         }
-        out
+        let workers = concurrency.clamp(1, 32).min(names.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<std::sync::Mutex<Option<DelayResult>>> =
+            (0..names.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let next = &next;
+                let slots = &slots;
+                let on_item = &on_item;
+                scope.spawn(move || loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= names.len() {
+                        break;
+                    }
+                    let r = self.delay_proxy(&names[i], test_url, timeout_ms);
+                    on_item(&r);
+                    if let Ok(mut slot) = slots[i].lock() {
+                        *slot = Some(r);
+                    }
+                });
+            }
+        });
+        names
+            .iter()
+            .zip(slots.iter())
+            .map(|(name, slot)| {
+                slot.lock().ok().and_then(|g| g.clone()).unwrap_or_else(|| DelayResult {
+                    name: name.clone(),
+                    delay_ms: None,
+                    ok: false,
+                    message: "测速线程异常".into(),
+                })
+            })
+            .collect()
     }
 
     pub fn close_all_connections(&self) -> Result<()> {
@@ -397,6 +506,43 @@ impl ControllerClient {
             })
             .unwrap_or_default();
         Ok(rules)
+    }
+
+    /// 读取 `/providers/rules` 中各规则集内嵌的 payload 明细（供本地离线规则命中模拟）。
+    pub fn list_rule_set_payloads(&self) -> std::collections::HashMap<String, Vec<String>> {
+        let mut out = std::collections::HashMap::new();
+        let Ok(client) = rest_client() else {
+            return out;
+        };
+        let req = client
+            .get(self.url("/providers/rules"))
+            .timeout(Duration::from_millis(2500));
+        let Ok(resp) = self.auth(req).send() else {
+            return out;
+        };
+        if !resp.status().is_success() {
+            return out;
+        }
+        let Ok(text) = resp.text() else {
+            return out;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&text) else {
+            return out;
+        };
+        if let Some(map) = v.get("providers").and_then(|p| p.as_object()) {
+            for (name, obj) in map {
+                if let Some(arr) = obj.get("payload").and_then(|p| p.as_array()) {
+                    let items: Vec<String> = arr
+                        .iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect();
+                    if !items.is_empty() {
+                        out.insert(name.clone(), items);
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// 订阅 `/logs?level=...` 实时日志流，强制经 `logging::redact_text` 脱敏。
@@ -609,6 +755,23 @@ pub fn parse_connections_json(v: &Value) -> ClashConnectionsSnapshot {
     }
 }
 
+/// 提取 mihomo `/proxies` 节点最近延迟历史（正序最多 8 条；0 保留用于计算丢包率）
+fn history_ms_list(node_obj: Option<&Value>) -> Vec<u32> {
+    let mut list: Vec<u32> = node_obj
+        .and_then(|n| n["history"].as_array())
+        .map(|h| {
+            h.iter()
+                .filter_map(|v| v["delay"].as_u64())
+                .map(|ms| ms.min(u32::MAX as u64) as u32)
+                .collect()
+        })
+        .unwrap_or_default();
+    if list.len() > 8 {
+        list.drain(0..list.len() - 8);
+    }
+    list
+}
+
 /// 纯函数：解析 Mihomo `/proxies` JSON → 策略组列表（便于单测）
 pub fn parse_groups_json(
     v: &Value,
@@ -678,6 +841,7 @@ pub fn parse_groups_json(
                     timed_out,
                     pinned: pinned_n.contains(node_name),
                     udp,
+                    history_ms: history_ms_list(node_obj),
                 }
             })
             .collect();
@@ -754,6 +918,7 @@ pub fn parse_groups_json(
                 timed_out,
                 pinned: pinned_n.contains(name),
                 udp,
+                history_ms: history_ms_list(Some(obj)),
             })
         })
         .collect();
@@ -992,5 +1157,79 @@ mod tests {
 
         c.set_mode(ClashMode::Global).unwrap();
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn parses_history_ms_for_groups_and_virtual_all_group() {
+        let data = json!({
+            "proxies": {
+                "PROXY": { "type": "Selector", "now": "A", "all": ["A", "B"] },
+                "A": { "type": "Vmess", "history": [{ "delay": 150 }, { "delay": 0 }, { "delay": 132 }] },
+                "B": { "type": "Trojan", "history": [{ "delay": 88 }] }
+            }
+        });
+        let groups = parse_groups_json(&data, &[], &[], &HashMap::new());
+        let pa = groups.iter().find(|g| g.name == "PROXY").unwrap();
+        let node_a = pa.nodes.iter().find(|n| n.name == "A").unwrap();
+        assert_eq!(node_a.history_ms, vec![150, 0, 132], "history 保留 0 延迟供前端算丢包并维持顺序");
+        let all_group = groups.iter().find(|g| g.name == "全部服务器").unwrap();
+        let real_b = all_group.nodes.iter().find(|n| n.name == "B").unwrap();
+        assert_eq!(real_b.history_ms, vec![88]);
+    }
+
+    #[test]
+    fn delay_group_with_concurrent_and_order_preserving() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let total = 6usize;
+        let handled = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handled_srv = handled.clone();
+        let srv = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while handled_srv.load(Ordering::SeqCst) < total
+                && std::time::Instant::now() < deadline
+            {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let h = handled_srv.clone();
+                        workers.push(std::thread::spawn(move || {
+                            let mut buf = [0u8; 4096];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                            // 慢节点排前面：验证并发执行与按输入顺序回收结果
+                            let sleep_ms = if req.contains("slow-0") || req.contains("slow-1") { 120 } else { 15 };
+                            std::thread::sleep(Duration::from_millis(sleep_ms));
+                            let body = r#"{"delay":66}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            h.fetch_add(1, Ordering::SeqCst);
+                        }));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let c = ControllerClient::new(format!("http://127.0.0.1:{}", addr.port()), None);
+        let names: Vec<String> = (0..total).map(|i| format!("slow-{i}")).collect();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_cb = hits.clone();
+        let results = c.delay_group_with(&names, "http://www.gstatic.com/generate_204", 2000, 6, move |_| {
+            hits_cb.fetch_add(1, Ordering::SeqCst);
+        });
+        srv.join().unwrap();
+        assert_eq!(results.len(), total);
+        assert_eq!(hits.load(Ordering::SeqCst), total, "每个节点完成时都流式回调");
+        for (i, r) in results.iter().enumerate() {
+            assert_eq!(r.name, format!("slow-{i}"), "结果顺序与输入顺序一致");
+        }
     }
 }

@@ -77,6 +77,104 @@ export interface ProxyEndpoint {
   port: number;
 }
 
+/** 系统代理当前是否由某个 Clash 实例（混合 / 规则 / SuNet GFWList PAC）联动接管 */
+export interface ClashProxyLink {
+  instance_id: string;
+  instance_name: string;
+  routing_mode: ClashRoutingMode;
+  mode_label: string;
+  endpoint: string;
+  is_pac: boolean;
+}
+
+export function isSunetPacUrl(url: string | null | undefined): boolean {
+  const u = (url ?? "").trim().toLowerCase();
+  return u.startsWith("http://127.0.0.1:") && u.includes("/sunet-gfwlist.pac");
+}
+
+export interface SystemProxySummary {
+  /** 是否处于真实生效状态（含 Clash GFWList PAC） */
+  active: boolean;
+  /** 是否由 Clash 联动接管 */
+  byClash: boolean;
+  /** 是否为外部/第三方 PAC */
+  externalPac: boolean;
+  /** 底栏短文本 */
+  barText: string;
+  /** hover 提示 */
+  title: string;
+  /** 样式状态 */
+  tone: "on" | "warn" | "faint";
+}
+
+/** 统一描述当前系统代理归属与状态，供底栏、快捷小窗、方案总览与代理页共用 */
+export function describeSystemProxy(
+  st: ProxyState,
+  link?: ClashProxyLink | null,
+): SystemProxySummary {
+  if (link) {
+    const shortMode =
+      link.routing_mode === "gfwlist_pac"
+        ? "GFWList"
+        : link.routing_mode === "rule_port"
+          ? "规则"
+          : "混合";
+    return {
+      active: true,
+      byClash: true,
+      externalPac: false,
+      barText: link.is_pac
+        ? `代理 Clash · ${shortMode}`
+        : `代理 Clash · ${shortMode} ${link.endpoint}`,
+      title: `由 Clash「${link.instance_name}」联动接管（${link.mode_label} → ${link.endpoint}）`,
+      tone: "on",
+    };
+  }
+  if (st.pac_present) {
+    if (isSunetPacUrl(st.autoconfig_url)) {
+      return {
+        active: true,
+        byClash: true,
+        externalPac: false,
+        barText: "代理 GFWList PAC",
+        title: "SuNet GFWList 分流 PAC 接管中",
+        tone: "on",
+      };
+    }
+    return {
+      active: false,
+      byClash: false,
+      externalPac: true,
+      barText: "代理 外部 PAC 接管",
+      title: st.autoconfig_url ? `外部 PAC：${st.autoconfig_url}` : "外部 PAC 接管中，手动代理不生效",
+      tone: "warn",
+    };
+  }
+  if (st.enable) {
+    const endpoints = proxyEndpoints(st);
+    const summary =
+      endpoints.length === 1 && endpoints[0].addr.length <= 48
+        ? `${endpoints[0].label} ${endpoints[0].addr}`
+        : endpoints.map((e) => e.label).join(" / ") || "已开启";
+    return {
+      active: true,
+      byClash: false,
+      externalPac: false,
+      barText: `代理 ${summary}`,
+      title: endpoints.map((e) => `${e.label} ${e.addr}`).join("\n") || "系统代理已开启",
+      tone: "on",
+    };
+  }
+  return {
+    active: false,
+    byClash: false,
+    externalPac: false,
+    barText: "代理 关闭",
+    title: "去代理页",
+    tone: "faint",
+  };
+}
+
 /**
  * 开着的协议 → `{label, addr}`，顺序固定 HTTP → HTTPS → SOCKS（与系统设置一致）。
  *
@@ -236,62 +334,6 @@ export interface DnsTestResult {
   ok: boolean;
   latency_ms: number;
   message: string;
-}
-
-// ---------------- 网络优化（内嵌 netopt） ----------------
-
-/** netopt 的发现项；`code` 是稳定的机器可读标识，`message` 只用于展示 */
-export interface NetoptFinding {
-  code: string;
-  level: "info" | "warn" | "fail";
-  message: string;
-  server?: string | null;
-}
-
-/** 一条待执行的变更（`argv` 是即将执行的命令数组，界面只展示 desc） */
-export interface NetoptPlanItem {
-  desc: string;
-  argv: string[];
-  needs_admin: boolean;
-  /** 是否有可执行的 undo；false 时界面必须明确提示无法自动回滚 */
-  restorable: boolean;
-}
-
-export interface NetoptSection {
-  id: string;
-  title: string;
-  supported: boolean;
-  status: "ok" | "warn" | "fail" | "unsupported";
-  findings: NetoptFinding[];
-  plan: NetoptPlanItem[];
-  unsupported_reason?: string | null;
-}
-
-export interface NetoptSummary {
-  ok: number;
-  warn: number;
-  fail: number;
-  unsupported: number;
-}
-
-/**
- * 巡检结果。`available === false` 时 `error` 一定非空 —— 界面据此给出可见原因
- * （最常见的是本机没有 Python 3），而不是让入口点了没反应。
- */
-export interface NetoptView {
-  available: boolean;
-  version: string;
-  generated_at: string;
-  mode: string;
-  summary: NetoptSummary;
-  sections: NetoptSection[];
-  exit_code: number;
-  /** 本次巡检计划的规范化 SHA-256；执行时必须原样带回 */
-  plan_fingerprint: string;
-  /** 是否存在需要管理员权限的计划项 */
-  needs_admin: boolean;
-  python?: string | null;
-  error?: string | null;
 }
 
 export interface ProfileHosts {
@@ -475,6 +517,7 @@ export interface AppStateView {
   clash_enabled?: boolean;
   clash_has_instance?: boolean;
   clash_prev_proxy_label?: string | null;
+  clash_proxy_link?: ClashProxyLink | null;
   clash_health?: ClashHealthSnapshot;
 }
 
@@ -514,6 +557,7 @@ export interface ProxyNodeView {
   timed_out: boolean;
   pinned: boolean;
   udp: boolean;
+  history_ms?: number[];
 }
 
 export interface ProxyGroupView {
@@ -624,6 +668,30 @@ export interface ClashRuleItem {
   type: string;
   payload: string;
   proxy: string;
+}
+
+export interface RuleMatchUncertain {
+  index: number;
+  type: string;
+  payload: string;
+  proxy: string;
+  reason: string;
+}
+
+export interface RuleMatchPreview {
+  query: string;
+  normalized_host: string;
+  is_ip: boolean;
+  port?: number | null;
+  process: string;
+  matched: boolean;
+  matched_index?: number | null;
+  type: string;
+  payload: string;
+  target: string;
+  uncertain: RuleMatchUncertain[];
+  rule_total: number;
+  elapsed_us: number;
 }
 
 export interface ClashConnectionItem {
@@ -870,6 +938,43 @@ export interface PacServerStatus {
   whitelist_domain_count: number;
 }
 
+export interface GeoAssetItem {
+  id: string;
+  file_name: string;
+  label: string;
+  exists: boolean;
+  size_bytes: number;
+  updated_at?: string | null;
+}
+
+export interface CoreUpdateCheck {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  asset_name: string;
+  download_url: string;
+  asset_size: number;
+  expected_sha256?: string | null;
+  message: string;
+}
+
+export interface GeoUpdateReport {
+  ok: boolean;
+  method: string;
+  updated: string[];
+  failed: string[];
+  message: string;
+  assets: GeoAssetItem[];
+}
+
+export interface CoreUpdateResult {
+  ok: boolean;
+  version: string;
+  sha256: string;
+  restarted: boolean;
+  message: string;
+}
+
 export function formatBytes(bytes: number): string {
   if (!bytes || bytes < 1024) return `${Math.max(0, Math.round(bytes || 0))} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -1013,6 +1118,14 @@ export const api = {
     call<DelayResult>("clash_test_delay", { instanceId: instanceId ?? null, name }),
   clashTestGroup: (group: string, instanceId?: string | null) =>
     call<DelayResult[]>("clash_test_group", { instanceId: instanceId ?? null, group }),
+  clashTestNodes: (names: string[], instanceId?: string | null) =>
+    call<DelayResult[]>("clash_test_nodes", { instanceId: instanceId ?? null, names }),
+  clashMatchRule: (query: string, process?: string, instanceId?: string | null) =>
+    call<RuleMatchPreview>("clash_match_rule", {
+      instanceId: instanceId ?? null,
+      query,
+      process: process ?? null,
+    }),
   clashSelectBest: (group: string, instanceId?: string | null) =>
     call<BestNodeResult>("clash_select_best", { instanceId: instanceId ?? null, group }),
   clashCloseConnections: (instanceId?: string | null) =>
@@ -1052,6 +1165,11 @@ export const api = {
     call<CoreStatusView>("clash_core_save_config", { core }),
   clashCoreStart: () => call<CoreStatusView>("clash_core_start"),
   clashCoreStop: () => call<CoreStatusView>("clash_core_stop"),
+  clashGeoAssetsStatus: () => call<GeoAssetItem[]>("clash_geo_assets_status"),
+  clashGeoUpdate: (targetId?: string | null) =>
+    call<GeoUpdateReport>("clash_geo_update", { targetId: targetId ?? null }),
+  clashCoreCheckUpdate: () => call<CoreUpdateCheck>("clash_core_check_update"),
+  clashCoreOnlineUpdate: () => call<CoreUpdateResult>("clash_core_online_update"),
   clashSceneList: () => call<[ClashSceneRule[], boolean]>("clash_scene_list"),
   clashSceneSave: (rule: ClashSceneRule) => call<ClashSceneRule[]>("clash_scene_save", { rule }),
   clashSceneDelete: (id: string) => call<ClashSceneRule[]>("clash_scene_delete", { id }),
@@ -1092,15 +1210,6 @@ export const api = {
   dnsCustomDelete: (id: string) => call<DnsPreset[]>("dns_custom_delete", { id }),
   dnsV6Ready: (alias: string) => call<boolean>("dns_v6_ready", { alias }),
   dnsTest: (servers: string[]) => call<DnsTestResult[]>("dns_test", { servers }),
-
-  // 网络优化（内嵌 netopt）
-  netoptAudit: (only?: string | null) =>
-    call<NetoptView>("netopt_audit", { only: only ?? null }),
-  /** [需提权] 按巡检建议执行修复；没有可执行项时不会要求授权 */
-  netoptOptimize: (only: string | null, fingerprint: string) =>
-    call<ApplyReport>("netopt_optimize", { only, fingerprint }),
-  netoptRollback: (to: "latest" | "baseline" = "latest") =>
-    call<ApplyReport>("netopt_rollback", { to }),
 
   // profile / 事务
   profileList: () => call<Profile[]>("profile_list"),

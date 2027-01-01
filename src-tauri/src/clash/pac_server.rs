@@ -91,8 +91,10 @@ pub fn start_or_update(
 
     let stop = Arc::new(AtomicBool::new(false));
     let pac_body = Arc::new(RwLock::new(pac_script));
+    let active_workers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let stop_bg = Arc::clone(&stop);
     let body_bg = Arc::clone(&pac_body);
+    let workers_bg = Arc::clone(&active_workers);
 
     std::thread::Builder::new()
         .name("sunet-pac".into())
@@ -101,38 +103,63 @@ pub fn start_or_update(
                 if stop_bg.load(Ordering::Relaxed) {
                     break;
                 }
-                let Ok(mut stream) = conn else {
+                let Ok(stream) = conn else {
                     continue;
                 };
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                let mut req_buf = [0u8; 1024];
-                let n = stream.read(&mut req_buf).unwrap_or(0);
-                if n == 0 {
+                // 并发处理每个连接（上限 16）：防止浏览器/WinHTTP 的单个空闲 keep-alive 套接字
+                // 阻塞整个回环 PAC 服务，导致系统代理卡顿或页面假死。
+                if workers_bg.load(Ordering::Relaxed) >= 16 {
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+                    let mut s = stream;
+                    let _ = s.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
                     continue;
                 }
-                let req = String::from_utf8_lossy(&req_buf[..n]);
-                let first_line = req.lines().next().unwrap_or("");
-                let is_pac_get = first_line.starts_with("GET ")
-                    && first_line.contains(PAC_PATH);
-                if is_pac_get {
-                    let body = body_bg
-                        .read()
-                        .map(|g| g.clone())
-                        .unwrap_or_else(|_| "function FindProxyForURL(u,h){return \"DIRECT\";}".into());
-                    let bytes = body.as_bytes();
-                    let header = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        bytes.len()
-                    );
-                    let _ = stream.write_all(header.as_bytes());
-                    let _ = stream.write_all(bytes);
-                } else {
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
-                }
-                let _ = stream.flush();
+                workers_bg.fetch_add(1, Ordering::Relaxed);
+                let body_c = Arc::clone(&body_bg);
+                let workers_c = Arc::clone(&workers_bg);
+                std::thread::spawn(move || {
+                    struct Guard(Arc<std::sync::atomic::AtomicUsize>);
+                    impl Drop for Guard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::Relaxed);
+                        }
+                    }
+                    let _guard = Guard(workers_c);
+                    let mut stream = stream;
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(1200)));
+                    let mut req_buf = [0u8; 1024];
+                    let n = stream.read(&mut req_buf).unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let is_pac_get = first_line.starts_with("GET ")
+                        && first_line.contains(PAC_PATH);
+                    if is_pac_get {
+                        let body = body_c
+                            .read()
+                            .map(|g| g.clone())
+                            .unwrap_or_else(|_| {
+                                "function FindProxyForURL(u,h){return \"DIRECT\";}".into()
+                            });
+                        let bytes = body.as_bytes();
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bytes.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(bytes);
+                    } else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    let _ = stream.flush();
+                });
             }
         })
         .map_err(|e| AppError::internal(format!("启动本地 PAC 线程失败：{e}")))?;

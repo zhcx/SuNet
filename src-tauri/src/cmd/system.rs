@@ -74,6 +74,8 @@ pub struct AppStateView {
     pub clash_has_instance: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clash_prev_proxy_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clash_proxy_link: Option<crate::clash::manager::ClashProxyLink>,
     pub clash_health: crate::state::ClashHealthSnapshot,
 }
 
@@ -126,6 +128,9 @@ pub async fn get_app_state(app: AppHandle) -> Result<AppStateView> {
         let (hosts_stats, block_entries) = crate::os::hosts_file::snapshot()?;
         // 代理状态这里读一次：托盘聚合与下面返回给前端的 proxy 字段共用，少读一次
         let proxy = crate::os::system_proxy::read().ok();
+        let clash_proxy_link = proxy
+            .as_ref()
+            .and_then(|p| crate::clash::manager::active_clash_proxy_link(&cfg, p));
         let tray = crate::tray::status_with(&a, hosts_stats.enabled_entries, proxy.clone());
         Ok(AppStateView {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -193,6 +198,7 @@ pub async fn get_app_state(app: AppHandle) -> Result<AppStateView> {
             clash_enabled: cfg.clash.is_enabled() && !cfg.clash.instances.is_empty(),
             clash_has_instance: !cfg.clash.instances.is_empty(),
             clash_prev_proxy_label: crate::clash::manager::pre_clash_proxy_label(&cfg),
+            clash_proxy_link,
             clash_health: state
                 .clash
                 .lock()

@@ -171,8 +171,33 @@ pub fn build_targets(cfg: &Config, p: &Profile) -> ApplyTargets {
         } else {
             Vec::new()
         };
+        let mut alias = p.dns.interface_alias.clone();
+        // 切换方案时，若保存的网卡已断开（如旧「以太网」已拔线）或误绑定到虚拟 TUN 网卡（如「Meta」），
+        // 自动落点到当前在用物理网卡，防止静默把 DNS 写进离线/虚拟网卡导致目标 DNS 没生效。
+        if !alias.trim().is_empty() {
+            if let Ok(list) = crate::os::dns_client::list_interfaces() {
+                let bound_bad = list
+                    .iter()
+                    .find(|i| i.alias == alias)
+                    .is_some_and(|i| !i.status.eq_ignore_ascii_case("Up") || !i.is_physical);
+                if bound_bad {
+                    if let Some(live) = crate::os::dns_client::pick_in_use(&list) {
+                        if live.is_physical && live.status.eq_ignore_ascii_case("Up") && live.alias != alias {
+                            log::info!(
+                                target: "apply",
+                                "方案「{}」原绑定网卡「{}」未连接或为虚拟网卡，已自动改用当前在用网卡「{}」",
+                                p.name,
+                                alias,
+                                live.alias
+                            );
+                            alias = live.alias;
+                        }
+                    }
+                }
+            }
+        }
         Some(DnsTarget {
-            alias: p.dns.interface_alias.clone(),
+            alias,
             v4: Some(v4),
             v6: Some(v6),
         })

@@ -11,10 +11,12 @@ pub mod gfwlist;
 pub mod manager;
 pub mod overrides;
 pub mod pac_server;
+pub mod rule_match;
 pub mod secrets;
 pub mod subscription;
 pub mod supervisor;
 pub mod trace;
+pub mod updater;
 pub mod watcher;
 
 use crate::error::{AppError, Result, E8005};
@@ -75,6 +77,9 @@ pub struct ProxyNodeView {
     pub timed_out: bool,
     pub pinned: bool,
     pub udp: bool,
+    /// 服务端最近若干次有效延迟历史（ms，升序追加，最多 8 条），用于计算抖动/稳定性
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history_ms: Vec<u32>,
 }
 
 #[derive(Serialize, Clone, Debug)]

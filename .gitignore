@@ -9,9 +9,8 @@ src-tauri/gen/
 .DS_Store
 .pi/
 
-# Python 工具（netopt）的字节码缓存
-__pycache__/
-*.pyc
-
 # 内置 Mihomo sidecar（由 scripts/fetch-mihomo.mjs 自动拉取并校验 SHA-256，不进 Git 仓库）
 src-tauri/binaries/mihomo-*
+
+# Python 构建缓存（已移除的 netopt 遗留产物）
+__pycache__/

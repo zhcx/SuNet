@@ -1,6 +1,13 @@
 // 代理标签页（设计方案 §3）
 
-import { api, errText, paintProxyEndpoints, proxyEndpoints, type ProxyView } from "../api";
+import {
+  api,
+  errText,
+  isSunetPacUrl,
+  paintProxyEndpoints,
+  proxyEndpoints,
+  type ProxyView,
+} from "../api";
 import type { TabCtx } from "../main";
 import * as ui from "../ui";
 import * as os from "../platform";
@@ -46,11 +53,22 @@ export async function renderProxy(root: HTMLElement, ctx: TabCtx): Promise<void>
   const bypass = last.bypass ?? st.bypass;
   const readonly = !!ctx.state.read_only;
 
+  const cl = ctx.state.clash_proxy_link;
+
   // pi-lens-ignore: no-inner-html-js -- 动态内容均经 esc/ui.esc 转义后拼接（项目统一模板写法）
   root.innerHTML = `
     <div class="card">
       <h2>${os.PROXY_TITLE}</h2>
       <p class="hint">${os.PROXY_HINT}</p>
+
+      ${
+        cl
+          ? `<div class="banner info" style="margin-bottom:12px">
+              <span class="grow">当前系统代理已由 Clash「<b>${ui.esc(cl.instance_name)}</b>」（${ui.esc(cl.mode_label)} → <code>${ui.esc(cl.endpoint)}</code>）联动接管。</span>
+              <button type="button" class="sm" id="px-go-clash">前往 Clash 页</button>
+            </div>`
+          : ""
+      }
 
       <div class="row-between" style="margin-bottom:12px">
         <div>
@@ -65,20 +83,20 @@ export async function renderProxy(root: HTMLElement, ctx: TabCtx): Promise<void>
 
       <div class="field-grid">
         <span>HTTP 代理</span>
-        <div style="display:flex;gap:8px">
+        <div class="proxy-addr-row">
           <input type="text" id="px-host" value="${ui.esc(host)}" placeholder="留空 = 不启用；IPv6 写 ::1 或 [::1]" />
-          <input type="number" id="px-port" min="1" max="65535" value="${ui.esc(port)}" placeholder="7890" style="width:120px" />
-          <button type="button" class="ghost" id="px-sync-http" title="适合 NAS 混合端口：把 HTTP 的地址和端口同步到 HTTPS 与 SOCKS">同 HTTP</button>
+          <input type="number" id="px-port" min="1" max="65535" value="${ui.esc(port)}" placeholder="7890" />
+          <button type="button" class="sm" id="px-sync-http" title="适合 NAS 混合端口：把 HTTP 的地址和端口同步到 HTTPS 与 SOCKS">同步到 HTTPS/SOCKS</button>
         </div>
         <span>HTTPS 代理</span>
-        <div style="display:flex;gap:8px">
+        <div class="proxy-addr-row">
           <input type="text" id="px-https-host" value="${ui.esc(httpsHost)}" placeholder="留空 = 不启用" />
-          <input type="number" id="px-https-port" min="1" max="65535" value="${ui.esc(httpsPort)}" placeholder="7891" style="width:120px" />
+          <input type="number" id="px-https-port" min="1" max="65535" value="${ui.esc(httpsPort)}" placeholder="7891" />
         </div>
         <span>SOCKS 代理</span>
-        <div style="display:flex;gap:8px">
+        <div class="proxy-addr-row">
           <input type="text" id="px-socks-host" value="${ui.esc(socksHost)}" placeholder="留空 = 不启用" />
-          <input type="number" id="px-socks-port" min="1" max="65535" value="${ui.esc(socksPort)}" placeholder="1080" style="width:120px" />
+          <input type="number" id="px-socks-port" min="1" max="65535" value="${ui.esc(socksPort)}" placeholder="1080" />
         </div>
         <span>绕过列表</span>
         <input type="text" id="px-bypass" value="${ui.esc(bypass)}" />
@@ -134,18 +152,44 @@ export async function renderProxy(root: HTMLElement, ctx: TabCtx): Promise<void>
   const epsEl = root.querySelector("#px-eps")!;
   const pacEl = root.querySelector("#px-pac")!;
   const renderState = (s: ProxyView) => {
-    stateEl.textContent = s.state.enable
-      ? `已开启（${proxyEndpoints(s.state).length} 个协议）`
-      : "已关闭";
-    (stateEl as HTMLElement).className = s.state.enable ? "ok-text" : "muted";
+    const link = ctx.state.clash_proxy_link;
+    const isOurPac = s.state.pac_present && (!!link?.is_pac || isSunetPacUrl(s.state.autoconfig_url));
+    if (link) {
+      stateEl.textContent = link.is_pac
+        ? `已开启（Clash「${link.instance_name}」· ${link.mode_label}）`
+        : `已开启（Clash「${link.instance_name}」· ${link.mode_label} · ${proxyEndpoints(s.state).length} 个协议）`;
+      (stateEl as HTMLElement).className = "ok-text";
+    } else if (isOurPac) {
+      stateEl.textContent = "已开启（SuNet GFWList 分流 PAC）";
+      (stateEl as HTMLElement).className = "ok-text";
+    } else if (s.state.pac_present) {
+      stateEl.textContent = "外部 PAC 接管中（手动代理不生效）";
+      (stateEl as HTMLElement).className = "warn-text";
+    } else {
+      stateEl.textContent = s.state.enable
+        ? `已开启（${proxyEndpoints(s.state).length} 个协议）`
+        : "已关闭";
+      (stateEl as HTMLElement).className = s.state.enable ? "ok-text" : "muted";
+    }
     // 落点逐协议列出：macOS 三个开关互相独立，只报一个地址会让人以为只走了一个代理
-    paintProxyEndpoints(epsEl, s.state);
-    pacEl.textContent = s.state.pac_present
-      ? "存在（PAC 优先级高于手动代理，会使「关闭代理」失效）"
-      : "无";
-    (pacEl as HTMLElement).className = s.state.pac_present ? "warn-text" : "muted";
+    if (link?.is_pac) {
+      epsEl.textContent = `${link.endpoint}（GFWList PAC 分流）`;
+    } else {
+      paintProxyEndpoints(epsEl, s.state);
+    }
+    if (isOurPac) {
+      pacEl.textContent = "SuNet GFWList 分流 PAC（运行中）";
+      (pacEl as HTMLElement).className = "ok-text";
+    } else if (s.state.pac_present) {
+      pacEl.textContent = "存在外部 PAC（优先级高于手动代理，会使「关闭代理」失效）";
+      (pacEl as HTMLElement).className = "warn-text";
+    } else {
+      pacEl.textContent = "无";
+      (pacEl as HTMLElement).className = "muted";
+    }
   };
   renderState(view);
+  root.querySelector("#px-go-clash")?.addEventListener("click", () => ctx.navigate("clash"));
 
   const showReport = (report: import("../api").ApplyReport) => {
     lastReport = report;

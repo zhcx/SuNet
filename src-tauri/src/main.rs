@@ -23,7 +23,6 @@ mod helper;
 mod ipc;
 mod logging;
 mod migrate;
-mod netopt;
 mod notify;
 mod os;
 mod paths;
@@ -453,6 +452,8 @@ fn run_gui() {
             cmd::clash::clash_select_proxy,
             cmd::clash::clash_test_delay,
             cmd::clash::clash_test_group,
+            cmd::clash::clash_test_nodes,
+            cmd::clash::clash_match_rule,
             cmd::clash::clash_select_best,
             cmd::clash::clash_close_connections,
             cmd::clash::clash_close_connection,
@@ -478,6 +479,10 @@ fn run_gui() {
             cmd::clash::clash_core_save_config,
             cmd::clash::clash_core_start,
             cmd::clash::clash_core_stop,
+            cmd::clash::clash_geo_assets_status,
+            cmd::clash::clash_geo_update,
+            cmd::clash::clash_core_check_update,
+            cmd::clash::clash_core_online_update,
             cmd::clash::clash_scene_list,
             cmd::clash::clash_scene_save,
             cmd::clash::clash_scene_delete,
@@ -508,10 +513,6 @@ fn run_gui() {
             cmd::dns::dns_custom_delete,
             cmd::dns::dns_v6_ready,
             cmd::dns::dns_test,
-            // 网络优化（内嵌 netopt）
-            cmd::netopt::netopt_audit,
-            cmd::netopt::netopt_optimize,
-            cmd::netopt::netopt_rollback,
             // profile / 事务 / 快照
             cmd::profile::profile_list,
             cmd::profile::profile_save,

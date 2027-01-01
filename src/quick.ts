@@ -13,8 +13,10 @@
 import { listen } from "@tauri-apps/api/event";
 import {
   api,
+  describeSystemProxy,
   errText,
   formatBytesRate,
+  isSunetPacUrl,
   proxyEndpoints,
   type AppStateView,
   type ClashMode,
@@ -25,7 +27,6 @@ import {
 } from "./api";
 import { initAccent, initTheme, onThemeChange, cycleTheme, currentMode } from "./theme";
 import { icon, type IconName } from "./icons";
-import { isPlanChanged, planPreview, summarize } from "./netopt";
 import { buildTerminalProxyCmd } from "./proxy-env";
 import * as ui from "./ui";
 import * as os from "./platform";
@@ -37,6 +38,33 @@ let state: AppStateView | null = null;
 let clashOverview: ClashOverview | null = null;
 let clashTraffic: ClashTraffic = { up: 0, down: 0 };
 let busy = false;
+/** 本会话内已手动忽略的快捷面板提示 key（条件变化时 key 改变，新告警仍会出现） */
+const DISMISSED_NOTES_KEY = "sunet:quick:dismissed-notes";
+const dismissedNotes = loadDismissedNotes();
+
+function loadDismissedNotes(): Set<string> {
+  try {
+    const raw = window.sessionStorage.getItem(DISMISSED_NOTES_KEY);
+    if (!raw) return new Set();
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? new Set(arr.filter((x) => typeof x === "string")) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function saveDismissedNotes(): void {
+  try {
+    window.sessionStorage.setItem(DISMISSED_NOTES_KEY, JSON.stringify(Array.from(dismissedNotes)));
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+function dismissNote(key: string): void {
+  dismissedNotes.add(key);
+  saveDismissedNotes();
+}
 /** 面板本次显示的时刻：blur 收起要忽略弹出瞬间的加载/激活抖动 */
 let shownAt = Date.now();
 
@@ -102,7 +130,20 @@ export async function bootQuick(): Promise<void> {
   });
 
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") void api.quickHide();
+    if (e.key !== "Escape") return;
+    // 先关闭顶部临时提示 / 内联确认条或 toast，再按一次 Esc 才收起整个快捷面板
+    const activeConfirm = document.querySelector(".inline-confirm");
+    if (activeConfirm) {
+      activeConfirm.remove();
+      fitHeight();
+      return;
+    }
+    const activeToast = document.querySelector(".toast");
+    if (activeToast) {
+      activeToast.remove();
+      return;
+    }
+    void api.quickHide();
   });
 
   // 新开的面板不该继承上一次操作遗留的"钉住"状态；同时这也是面板就绪的信号
@@ -165,10 +206,14 @@ function renderFatal(msg: string): void {
       <div class="flyout-body">
         <div class="flyout-note danger">
           <span class="grow">${esc(msg)}</span>
+          <button type="button" class="sm" id="q-fatal-retry">重试</button>
+          <button type="button" class="icon-btn sm note-close" id="q-fatal-dismiss" title="关闭" aria-label="关闭">${ic("close", 12)}</button>
         </div>
       </div>
     </div>`;
   document.getElementById("q-close")?.addEventListener("click", () => void api.quickHide());
+  document.getElementById("q-fatal-retry")?.addEventListener("click", () => void refresh());
+  document.getElementById("q-fatal-dismiss")?.addEventListener("click", () => void api.quickHide());
 }
 
 // ---------------------------------------------------------------------------
@@ -187,9 +232,10 @@ interface View {
 function view(): View {
   const s = state!;
   const active = s.profiles.find((p) => p.id === s.active_profile_id);
+  const pxSummary = describeSystemProxy(s.proxy, s.clash_proxy_link);
   return {
     ro: !!s.read_only,
-    proxyOn: s.proxy.enable && !s.proxy.pac_present,
+    proxyOn: pxSummary.active,
     hostsOn: s.hosts.block_present && s.hosts.enabled_entries > 0,
     hostsNeedsWrite: !s.hosts.block_present || s.hosts_pending,
     dnsManual: !s.tray.dns_v4.includes("自动") || !s.tray.dns_v6.includes("自动"),
@@ -197,8 +243,12 @@ function view(): View {
   };
 }
 
-/** 生效状态标题：口径与主界面 / 托盘一致 —— 没有活动方案时按真实生效状态显示 */
+/** 生效状态标题：Clash 接管系统代理时优先直接展示 Clash 实例与分流模式，避免误显为「默认 · 直连」 */
 function effectiveHeadline(v: View): string {
+  const cl = state!.clash_proxy_link;
+  if (cl && (!v.active || v.active.is_builtin)) {
+    return `${cl.instance_name} · ${cl.mode_label}`;
+  }
   if (v.active) return v.active.name;
   return v.proxyOn || v.hostsOn || v.dnsManual ? "自定义设置" : "默认 · 直连";
 }
@@ -234,7 +284,6 @@ function render(): void {
       ${tileClash()}
       ${tileProxy(v)}
       <div class="tiles">${tileHosts(v)}${tileDns(v)}</div>
-      ${tileOptimize(v)}
       ${tileClear(v)}
       ${undoStrip()}
       <div class="flyout-section">${ic("profile", 13)}快速切换方案<span class="spacer"></span>${
@@ -299,25 +348,48 @@ function themeIcon(): string {
   return m === "light" ? ic("sun", 14) : m === "dark" ? ic("moon", 14) : ic("auto", 14);
 }
 
+function noteCloseBtn(key: string, label = "忽略此提示"): string {
+  return `<button type="button" class="icon-btn sm note-close" data-dismiss-note="${esc(key)}" title="${esc(label)}" aria-label="${esc(label)}">${ic("close", 12)}</button>`;
+}
+
 function notes(): string {
   const s = state!;
   const out: string[] = [];
   if (s.read_only) {
-    out.push(`<div class="flyout-note danger">
-      <span class="grow">只读模式 ${esc(s.read_only.code)}：${esc(s.read_only.message)}</span>
-    </div>`);
+    const key = `ro:${s.read_only.code}:${s.read_only.message}`;
+    if (!dismissedNotes.has(key)) {
+      out.push(`<div class="flyout-note danger" data-note-key="${esc(key)}">
+        <span class="grow">只读模式 ${esc(s.read_only.code)}：${esc(s.read_only.message)}</span>
+        ${noteCloseBtn(key)}
+      </div>`);
+    }
   }
   if (s.runtime.crash_recovery) {
-    out.push(`<div class="flyout-note warn">
-      <span class="grow">上次异常退出，有未回滚的变更</span>
-      <button class="sm" id="q-crash">处理</button>
-    </div>`);
+    const cr = s.runtime.crash_recovery;
+    const key = `crash:${cr.detected_at}:${cr.snapshot_id ?? ""}`;
+    if (!dismissedNotes.has(key)) {
+      out.push(`<div class="flyout-note warn" data-note-key="${esc(key)}">
+        <span class="grow">上次异常退出，有未回滚的变更</span>
+        <button type="button" class="sm" id="q-crash">处理</button>
+        ${noteCloseBtn(key)}
+      </div>`);
+    }
   }
   if (s.proxy.pac_present) {
-    out.push(`<div class="flyout-note warn">
-      <span class="grow">系统存在 PAC（AutoConfigURL），手动代理不生效</span>
-      <button class="sm" id="q-pac">详情</button>
-    </div>`);
+    const pacUrl = s.proxy.autoconfig_url ?? "";
+    const isOurs = isSunetPacUrl(pacUrl) || !!s.clash_proxy_link?.is_pac;
+    // SuNet 自身的 Clash GFWList PAC 已在 Clash / 系统代理瓦片上清晰展示，不再弹冗余提示；
+    // 只有外部/第三方 PAC 才在这里提醒（且仍可一键忽略）
+    if (!isOurs) {
+      const key = `pac:${pacUrl}`;
+      if (!dismissedNotes.has(key)) {
+        out.push(`<div class="flyout-note warn" data-note-key="${esc(key)}">
+          <span class="grow">系统存在外部 PAC（AutoConfigURL），手动代理不生效</span>
+          <button type="button" class="sm" id="q-pac">详情</button>
+          ${noteCloseBtn(key)}
+        </div>`);
+      }
+    }
   }
   return out.join("");
 }
@@ -370,15 +442,19 @@ function tileClash(): string {
     ov?.groups.find((g) => g.type === "Selector") ??
     ov?.groups[0];
 
+  const linkedHere =
+    !!state.clash_proxy_link &&
+    (!ov || state.clash_proxy_link.instance_id === ov.instance.id);
   return `<div class="tile wide cl-quick-tile ${online ? "on" : ""}">
     <div class="tile-top">
       <span class="tile-icon">${ic("zap", 15)}</span>
       <span class="tile-name">${esc(name)}</span>
       <span class="badge plain ${online ? "ok" : "err"}" style="font-size:10.5px">${online ? "在线" : ov?.status === "auth_error" ? "Secret错" : "离线"}</span>
+      ${linkedHere ? `<span class="badge ok plain" style="font-size:10.5px">已联动</span>` : ""}
       <span class="spacer"></span>
       ${
         ov
-          ? `<button class="icon-btn sm" id="q-cl-copy" title="复制终端代理命令（PowerShell / Shell）">${ic("terminal", 13)}</button>`
+          ? `<button class="icon-btn sm" id="q-cl-copy" title="${os.IS_MACOS ? "复制终端代理命令（Shell）" : "复制终端代理命令（PowerShell / Shell）"}">${ic("terminal", 13)}</button>`
           : ""
       }
       ${
@@ -455,16 +531,22 @@ function tileClash(): string {
 
 /** 代理瓦片：面板里的头号操作，用大号开关 + 一个通栏 */
 function tileProxy(v: View): string {
-  const rows = proxyRows(v);
-  const stateText = v.proxyOn
-    ? "所有遵循系统代理的应用都会走它"
-    : state!.proxy.pac_present
-      ? "当前由 PAC 接管"
-      : "应用直连，不经过代理";
+  const cl = state!.clash_proxy_link;
+  const rows = cl ? [] : proxyRows(v);
+  const stateText = cl
+    ? `由 Clash「${esc(cl.instance_name)}」联动（${esc(cl.mode_label)}）`
+    : v.proxyOn
+      ? "所有遵循系统代理的应用都会走它"
+      : state!.proxy.pac_present
+        ? isSunetPacUrl(state!.proxy.autoconfig_url)
+          ? "当前由 SuNet GFWList 分流 PAC 接管"
+          : "当前由外部 PAC 接管（手动代理不生效）"
+        : "应用直连，不经过代理";
   return `<div class="tile wide ${v.proxyOn ? "on" : ""}">
     <div class="tile-top">
       <span class="tile-icon">${ic("proxy", 15)}</span>
       <span class="tile-name">系统代理</span>
+      ${cl ? `<span class="badge ok plain" style="font-size:10.5px">Clash 联动</span>` : ""}
       <span class="spacer"></span>
       <label class="switch switch-lg" title="${os.PROXY_SWITCH_NOTICE}">
         <input type="checkbox" id="q-proxy" ${v.proxyOn ? "checked" : ""} ${
@@ -474,16 +556,21 @@ function tileProxy(v: View): string {
       </label>
     </div>
     ${
-      rows.length
-        ? rows
-            .map(
-              (r) =>
-                `<div class="tile-addr">${
-                  r.label ? `<span class="proto-tag">${esc(r.label)}</span>` : ""
-                }${esc(r.addr)}</div>`,
-            )
-            .join("")
-        : `<div class="tile-state">${stateText}</div>`
+      cl
+        ? `<div class="tile-addr"><span class="proto-tag">${esc(
+            cl.is_pac ? "GFWList" : cl.routing_mode === "rule_port" ? "规则" : "混合",
+          )}</span>${esc(cl.endpoint)}</div>
+          <div class="tile-state">${stateText}</div>`
+        : rows.length
+          ? rows
+              .map(
+                (r) =>
+                  `<div class="tile-addr">${
+                    r.label ? `<span class="proto-tag">${esc(r.label)}</span>` : ""
+                  }${esc(r.addr)}</div>`,
+              )
+              .join("")
+          : `<div class="tile-state">${stateText}</div>`
     }
   </div>`;
 }
@@ -532,22 +619,6 @@ function tileDns(v: View): string {
   </div>`;
 }
 
-/**
- * 一键优化网络（内嵌 netopt）：
- * 巡检是只读的，能不能改、改什么先摆出来，用户点了才申请提权。
- */
-function tileOptimize(v: View): string {
-  return `<div class="tile wide">
-    <div class="tile-top">
-      <span class="tile-icon">${ic("zap", 15)}</span>
-      <span class="tile-name">一键优化网络</span>
-      <span class="spacer"></span>
-      <button class="sm" id="q-netopt" ${v.ro ? "disabled" : ""}>优化</button>
-    </div>
-    <div class="tile-state">巡检 DNS / IPv6 / 代理 / 防火墙，按建议修复</div>
-  </div>`;
-}
-
 function tileClear(v: View): string {
   return `<div class="tile wide">
     <div class="tile-top">
@@ -563,10 +634,16 @@ function tileClear(v: View): string {
 }
 
 function undoStrip(): string {
-  if (!state?.can_undo_clear) return "";
-  return `<div class="flyout-note warn">
+  if (!state?.can_undo_clear) {
+    dismissedNotes.delete("undo");
+    saveDismissedNotes();
+    return "";
+  }
+  if (dismissedNotes.has("undo")) return "";
+  return `<div class="flyout-note warn" data-note-key="undo">
     <span class="grow">刚刚清除了系统代理</span>
-    <button class="sm" id="q-undo">${ic("undo", 13)}撤销</button>
+    <button type="button" class="sm" id="q-undo">${ic("undo", 13)}撤销</button>
+    ${noteCloseBtn("undo", "关闭提示")}
   </div>`;
 }
 
@@ -603,14 +680,21 @@ function inlineConfirm(
   // pi-lens-ignore: no-inner-html-js -- 动态内容均经 esc/ui.esc 转义后拼接（项目统一模板写法）
   strip.innerHTML = `
     <span class="grow">${esc(text)}</span>
-    <button class="sm" id="ic-cancel">取消</button>
-    <button class="sm ${danger ? "danger" : "primary"}" id="ic-ok">${esc(
-      confirmLabel,
-    )}</button>`;
+    <div class="inline-actions">
+      <button type="button" class="sm" id="ic-cancel">取消</button>
+      <button type="button" class="sm ${danger ? "danger" : "primary"}" id="ic-ok">${esc(
+        confirmLabel,
+      )}</button>
+    </div>`;
   holder.prepend(strip);
-  strip.querySelector("#ic-cancel")?.addEventListener("click", () => strip.remove());
+  fitHeight();
+  strip.querySelector("#ic-cancel")?.addEventListener("click", () => {
+    strip.remove();
+    fitHeight();
+  });
   strip.querySelector("#ic-ok")?.addEventListener("click", async () => {
     strip.remove();
+    fitHeight();
     await onOk();
   });
 }
@@ -623,12 +707,19 @@ function flash(text: string, danger = false, retry?: () => void): void {
   strip.className = `inline-confirm ${danger ? "danger" : "warn"}`;
   // pi-lens-ignore: no-inner-html-js -- 动态内容均经 esc/ui.esc 转义后拼接（项目统一模板写法）
   strip.innerHTML = `<span class="grow">${esc(text)}</span>
-    ${retry ? `<button class="sm danger" id="fc-retry">仍然开启</button>` : ""}
-    <button class="sm" id="fc-close">知道了</button>`;
+    <div class="inline-actions">
+      ${retry ? `<button type="button" class="sm danger" id="fc-retry">仍然开启</button>` : ""}
+      <button type="button" class="sm" id="fc-close">知道了</button>
+    </div>`;
   holder.prepend(strip);
-  strip.querySelector("#fc-close")?.addEventListener("click", () => strip.remove());
+  fitHeight();
+  strip.querySelector("#fc-close")?.addEventListener("click", () => {
+    strip.remove();
+    fitHeight();
+  });
   strip.querySelector("#fc-retry")?.addEventListener("click", () => {
     strip.remove();
+    fitHeight();
     retry?.();
   });
 }
@@ -728,6 +819,15 @@ function bind(): void {
   $("#q-pac")?.addEventListener("click", () => void api.quickOpenMain("proxy"));
   $("#q-new")?.addEventListener("click", () => void api.quickOpenMain("profiles"));
   $("#q-new2")?.addEventListener("click", () => void api.quickOpenMain("profiles"));
+  document.querySelectorAll<HTMLButtonElement>("[data-dismiss-note]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.dataset.dismissNote;
+      if (!key) return;
+      dismissNote(key);
+      btn.closest(".flyout-note")?.remove();
+      fitHeight();
+    });
+  });
 
   // ---- 代理开关：一步到位，不需要提权，因此不预先确认 ----
   $("#q-proxy")?.addEventListener("change", (e) => {
@@ -735,10 +835,13 @@ function bind(): void {
     const wantOn = box.checked;
     if (!wantOn) {
       void run(box, async () => {
-        const r = await api.proxySet(
-          { enable: false, host: "", port: 0, bypass: "", force: false },
-          false,
-        );
+        const isClashLinked = !!state?.clash_proxy_link || isSunetPacUrl(state?.proxy.autoconfig_url);
+        const r = isClashLinked
+          ? await api.clashSyncSystemProxy(false)
+          : await api.proxySet(
+              { enable: false, host: "", port: 0, bypass: "", force: false },
+              false,
+            );
         if (r.ok) ui.toast("info", "系统代理已关闭", r.message);
         else flash(r.message, true);
       });
@@ -812,11 +915,6 @@ function bind(): void {
         else ui.showReport(r, "DNS 还原失败");
       }),
     );
-  });
-
-  // ---- 一键优化网络：巡检只读，改动要用户确认 ----
-  $("#q-netopt")?.addEventListener("click", (e) => {
-    void auditThenConfirm(e.currentTarget as HTMLButtonElement);
   });
 
   // ---- 彻底清除：破坏性，必须确认 ----
@@ -910,72 +1008,6 @@ function activeProxy(): {
 function activeAlias(): string | null {
   const p = activeProfile();
   return p && p.dns_alias.trim() ? p.dns_alias : null;
-}
-
-/**
- * 一键优化网络：巡检 → 把计划摆出来 → 用户确认后才申请提权执行。
- *
- * 巡检本身不快（要探 DNS / IPv6 可达性），期间钉住面板并把按钮置忙 ——
- * 否则授权框还没出现，面板就先因为失焦收起了。
- *
- * 单独成函数而不复用 `run()`：`run()` 结束时会 `refresh()` 重绘整块面板，
- * 内联确认条会被冲掉，用户看到的"确认"一眨眼就没了。
- */
-async function auditThenConfirm(btn: HTMLButtonElement | null): Promise<void> {
-  if (busy) {
-    flash("上一步操作还在执行，请稍候…");
-    return;
-  }
-  busy = true;
-  await api.quickSetPinned(true).catch(() => undefined);
-  if (btn) {
-    btn.setAttribute("aria-busy", "true");
-    btn.disabled = true;
-  }
-  try {
-    const view = await api.netoptAudit();
-    if (!view.available) {
-      flash(view.error ?? "网络优化组件不可用", true);
-      return;
-    }
-    const s = summarize(view);
-    if (!s.actionable) {
-      ui.toast("info", "网络配置已是最优", `${s.headline}，没有需要修复的项`);
-      return;
-    }
-    if (!view.plan_fingerprint) {
-      flash("巡检结果缺少计划指纹，已拒绝执行", true);
-      return;
-    }
-    const permission = view.needs_admin ? "需要管理员权限" : "将以普通权限本地执行";
-    inlineConfirm(
-      `${s.headline}，将执行：${planPreview(s)}。${permission}`,
-      "优化",
-      () => {
-        void run(btn, async () => api.netoptOptimize(null, view.plan_fingerprint)).then((r) => {
-          if (!r) return;
-          if (isPlanChanged(r)) {
-            inlineConfirm("系统状态已变化，旧计划未执行。需要重新巡检并确认", "重新巡检", () =>
-              auditThenConfirm(document.querySelector("#q-netopt")),
-            );
-          } else if (r.ok) {
-            ui.toast("info", "网络优化完成", r.message);
-          } else {
-            ui.showReport(r, "网络优化结果");
-          }
-        });
-      },
-    );
-  } catch (e) {
-    flash(errText(e), true);
-  } finally {
-    busy = false;
-    if (btn) {
-      btn.removeAttribute("aria-busy");
-      btn.disabled = false;
-    }
-    await api.quickSetPinned(false).catch(() => undefined);
-  }
 }
 
 async function run<T>(el: HTMLElement | null, fn: () => Promise<T>): Promise<T | undefined> {

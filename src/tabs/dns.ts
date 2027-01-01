@@ -169,11 +169,18 @@ export async function renderDns(root: HTMLElement, ctx: TabCtx): Promise<void> {
     }
     const iface = interfaces.find((i) => i.alias === aliasSel.value);
     const warn = $<HTMLElement>("#dn-v6-warn");
-    if (iface && !iface.has_v6_global && $<HTMLInputElement>("#dn-v6-en").checked) {
-      warn.innerHTML = `<div class="warn-text" style="font-size:13px">当前网卡无 IPv6 通路（[E4004]），写入 IPv6 DNS 只会让部分域名解析变慢。</div>`;
-    } else {
-      warn.innerHTML = "";
+    const warns: string[] = [];
+    if (iface && !iface.is_physical) {
+      warns.push(
+        `<div class="warn-text" style="font-size:13px;margin-bottom:4px">当前选择的是虚拟网卡「${ui.esc(iface.alias)}」（如 Mihomo TUN 上的 198.18.0.2 / fdfe:dcba:9876::2 为内核 Fake-IP DNS），修改它会破坏代理分流，建议切换到物理网卡。</div>`,
+      );
     }
+    if (iface && !iface.has_v6_global && $<HTMLInputElement>("#dn-v6-en").checked) {
+      warns.push(
+        `<div class="warn-text" style="font-size:13px">当前网卡无 IPv6 通路（[E4004]），写入 IPv6 DNS 只会让部分域名解析变慢。</div>`,
+      );
+    }
+    warn.innerHTML = warns.join("");
   };
 
   const renderPresets = (list: DnsPreset[]) => {
