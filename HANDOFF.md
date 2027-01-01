@@ -857,3 +857,16 @@ WinHTTP 代理、PAC 编辑器 / 自动代理模式配置、TUN/虚拟网卡、h
   - 新增 `is_virtual_tunnel()` 与单测 `pick_in_use_skips_virtual_tunnel_services`（`cargo test` 198 → **199 passed**）。
 - 验证：`cargo test --locked` 199 passed；`npm run tauri -- build --target aarch64-apple-darwin --bundles dmg` 成功（`SuNet_0.1.0_aarch64.dmg`，24.71 MiB）。
 - 仍未做：macOS 真机 TUN 联调（需人工过提权弹窗）。
+
+### 10.7 2027-01-01 Windows：Geo / 内核在线更新可靠性优化（用户反馈「geoip 更新经常无法使用」）
+
+根因与修复（`src-tauri/src/clash/updater.rs`，175 insertions；`src-tauri/src/cmd/clash.rs` 11 处）：
+
+1. **下载源单一且顺序不利**：原 GEO_SPECS 只有 GitHub 直连 + fastly/cdn jsDelivr，国内直连 GitHub Releases 常失败。现扩为 5 源并重排：fastly → testingcf → cdn → gcore jsDelivr → GitHub 直连（四个 jsDelivr 节点 2027-01-01 实测均可达，geoip.metadb 8.6MB 约 2-4s；gh-proxy.com / ghfast.top 实测不可达，未纳入）。
+2. **无本地代理兜底**：`update_geo_assets` 与 `download_and_install_core` 新增 `local_proxy: Option<u16>` 参数——直连全失败后，自动经 `http://127.0.0.1:{运行中实例 mixed_port}` 出网重试（cmd 层用 `manager::resolve_instance(&s, None).ok().map(|i| i.mixed_port).filter(|p| *p > 0)` 取值）。内核只要能出网，更新就能成功。
+3. **超时过短**：dl_client 总超时 90s → 300s（geoip.metadb 大文件在国内网络易超时）。
+4. **无内容合法性校验**：新增 `GEO_MIN_BYTES = 256 * 1024`，下载内容小于下限（疑似镜像错误页 HTML）直接丢弃重试下一源。
+5. **Windows 原子替换易被运行中内核锁文件卡死**：`replace_atomic` rename 失败时退化为就地覆写拷贝（`std::fs::copy`）兜底。
+6. **错误信息只有最后一个源**：逐源收集错误（`host_of` + `brief_err` 截断 96 字符），失败报告列出每个源的失败原因。
+
+新增单测 `geo_specs_use_multi_source_https_and_host_of_works`；**验证基线：`cargo test --locked` 175 passed（Windows），clippy 对改动文件零告警**（5 条非 dead_code 告警均在 apply.rs / backup.rs / rule_match.rs，属遗留）。未做：真机端到端更新实测（需装包后在真实内核环境点「全部在线更新」）；Git 未提交。

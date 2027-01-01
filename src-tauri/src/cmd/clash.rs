@@ -1071,6 +1071,10 @@ pub async fn clash_geo_update(
             .lock()
             .map(|rt| rt.health.status == "online")
             .unwrap_or(false);
+        let local_proxy = manager::resolve_instance(&s, None)
+            .ok()
+            .map(|inst| inst.mixed_port)
+            .filter(|p| *p > 0);
         let report = crate::clash::updater::update_geo_assets(
             target_id.as_deref().filter(|x| !x.trim().is_empty()),
             online,
@@ -1079,6 +1083,7 @@ pub async fn clash_geo_update(
                 let client = manager::client_for(&inst)?;
                 client.upgrade_geo()
             },
+            local_proxy,
         );
         Ok(report)
     })
@@ -1117,7 +1122,11 @@ pub async fn clash_core_online_update(
                 message: check.message,
             });
         }
-        let (bin_path, sha, ver) = crate::clash::updater::download_and_install_core(&check)?;
+        let local_proxy = manager::resolve_instance(&s, None)
+            .ok()
+            .map(|inst| inst.mixed_port)
+            .filter(|p| *p > 0);
+        let (bin_path, sha, ver) = crate::clash::updater::download_and_install_core(&check, local_proxy)?;
         s.with_cfg_mut(|c| {
             c.clash.core.binary_path = bin_path;
             c.clash.core.expected_sha256 = sha.clone();

@@ -18,6 +18,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 const MAX_DOWNLOAD_BYTES: u64 = 200 * 1024 * 1024;
+/// Geo 数据库最小合法体积：镜像源偶发对缺失文件返回错误页（HTML，远小于此值）
+const GEO_MIN_BYTES: u64 = 256 * 1024;
 const MIHOMO_LATEST_API: &str = "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest";
 
 #[derive(Serialize, Clone, Debug)]
@@ -74,9 +76,11 @@ const GEO_SPECS: &[GeoSpec] = &[
         file_name: "geoip.metadb",
         label: "GeoIP MetaDB（IP 分流库）",
         urls: &[
-            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb",
             "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb",
             "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb",
+            "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb",
+            "https://gcore.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb",
+            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb",
         ],
     },
     GeoSpec {
@@ -84,9 +88,11 @@ const GEO_SPECS: &[GeoSpec] = &[
         file_name: "geosite.dat",
         label: "GeoSite（域名规则库）",
         urls: &[
-            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat",
             "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat",
             "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat",
+            "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat",
+            "https://gcore.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat",
+            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat",
         ],
     },
     GeoSpec {
@@ -94,9 +100,11 @@ const GEO_SPECS: &[GeoSpec] = &[
         file_name: "geoip.dat",
         label: "GeoIP Dat（兼容 IP 库）",
         urls: &[
-            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat",
             "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.dat",
             "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.dat",
+            "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.dat",
+            "https://gcore.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.dat",
+            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat",
         ],
     },
     GeoSpec {
@@ -104,9 +112,11 @@ const GEO_SPECS: &[GeoSpec] = &[
         file_name: "GeoLite2-ASN.mmdb",
         label: "GeoLite2 ASN（自治域库）",
         urls: &[
-            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb",
             "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/GeoLite2-ASN.mmdb",
             "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/GeoLite2-ASN.mmdb",
+            "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/GeoLite2-ASN.mmdb",
+            "https://gcore.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/GeoLite2-ASN.mmdb",
+            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb",
         ],
     },
 ];
@@ -116,7 +126,7 @@ fn dl_client() -> Result<&'static Client> {
     let cell = CLIENT.get_or_init(|| {
         Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(90))
+            .timeout(Duration::from_secs(300))
             .redirect(reqwest::redirect::Policy::limited(6))
             .user_agent("SuNet-Updater/1.0")
             .build()
@@ -124,6 +134,34 @@ fn dl_client() -> Result<&'static Client> {
     });
     cell.as_ref()
         .map_err(|e| AppError::internal(format!("构建更新下载客户端失败：{e}")))
+}
+
+/// 经由本地 Mihomo 代理端口下载（兜底：直连 GitHub / jsDelivr 失败时让内核代为出网）
+fn proxy_client(port: u16) -> Result<Client> {
+    let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))
+        .map_err(|e| AppError::coded(E8006).with_detail(format!("构建本地代理下载客户端失败：{e}")))?;
+    Client::builder()
+        .proxy(proxy)
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(300))
+        .redirect(reqwest::redirect::Policy::limited(6))
+        .user_agent("SuNet-Updater/1.0")
+        .build()
+        .map_err(|e| AppError::coded(E8006).with_detail(format!("构建本地代理下载客户端失败：{e}")))
+}
+
+fn host_of(url: &str) -> &str {
+    let rest = url.strip_prefix("https://").unwrap_or(url);
+    rest.split(['/', ':']).next().unwrap_or(rest)
+}
+
+fn brief_err(e: &AppError) -> String {
+    let s = e.to_string();
+    let mut out: String = s.chars().take(96).collect();
+    if s.chars().count() > 96 {
+        out.push('…');
+    }
+    out
 }
 
 fn api_client() -> Result<&'static Client> {
@@ -167,11 +205,17 @@ pub fn geo_assets_status() -> Vec<GeoAssetItem> {
         .collect()
 }
 
-fn download_to_file(url: &str, dest: &Path, expected_sha256: Option<&str>) -> Result<u64> {
+fn download_to_file(
+    url: &str,
+    dest: &Path,
+    expected_sha256: Option<&str>,
+    client: &Client,
+    min_bytes: u64,
+) -> Result<u64> {
     if !url.trim().to_ascii_lowercase().starts_with("https://") {
         return Err(AppError::coded(E8006).with_detail("在线更新仅允许 https:// 下载地址"));
     }
-    let resp = dl_client()?
+    let resp = client
         .get(url)
         .send()
         .map_err(|e| AppError::coded(E8006).with_detail(format!("下载失败：{e}")))?;
@@ -213,6 +257,12 @@ fn download_to_file(url: &str, dest: &Path, expected_sha256: Option<&str>) -> Re
         let _ = std::fs::remove_file(dest);
         return Err(AppError::coded(E8006).with_detail("下载文件内容为空"));
     }
+    if total < min_bytes {
+        let _ = std::fs::remove_file(dest);
+        return Err(AppError::coded(E8006).with_detail(format!(
+            "下载内容仅 {total} 字节，低于 {min_bytes} 字节合法下限（疑似错误页）"
+        )));
+    }
     if let Some(want) = expected_sha256.filter(|s| !s.trim().is_empty()) {
         let got = crate::util::sha256_file_hex(dest)
             .map_err(|e| AppError::coded(E8003).with_detail(format!("校验 SHA-256 失败：{e}")))?;
@@ -233,12 +283,22 @@ fn replace_atomic(tmp: &Path, dst: &Path) -> Result<()> {
         // Windows 上 rename 无法覆盖已存在目标，先移除旧文件（已有下载好的 tmp）
         let _ = std::fs::remove_file(dst);
     }
-    std::fs::rename(tmp, dst)?;
+    if std::fs::rename(tmp, dst).is_ok() {
+        return Ok(());
+    }
+    // 兜底：目标文件可能被运行中的内核占用导致 rename 失败，退化为就地覆写拷贝
+    std::fs::copy(tmp, dst)?;
+    let _ = std::fs::remove_file(tmp);
     Ok(())
 }
 
 /// 在线更新 GeoIP / GeoSite / MMDB / ASN 数据库（支持仅更新单个 id，为空则更新全部）。
-pub fn update_geo_assets(target_id: Option<&str>, controller_online: bool, controller_upgrade: impl FnOnce() -> Result<()>) -> GeoUpdateReport {
+pub fn update_geo_assets(
+    target_id: Option<&str>,
+    controller_online: bool,
+    controller_upgrade: impl FnOnce() -> Result<()>,
+    local_proxy: Option<u16>,
+) -> GeoUpdateReport {
     // 若用户触发「全部更新」且本机控制器在线，优先尝试 Mihomo 原生 `/upgrade/geo` 热更新（不打断连接）
     if target_id.is_none() && controller_online {
         if controller_upgrade().is_ok() {
@@ -258,6 +318,25 @@ pub fn update_geo_assets(target_id: Option<&str>, controller_online: bool, contr
     let dir = paths::clash_dir();
     let mut updated = Vec::new();
     let mut failed = Vec::new();
+    let direct = match dl_client() {
+        Ok(c) => c,
+        Err(e) => {
+            let failed: Vec<String> = GEO_SPECS
+                .iter()
+                .map(|s| format!("{}（{}）", s.file_name, brief_err(&e)))
+                .collect();
+            let msg = format!("Geo 数据库更新失败：{}", failed.join("；"));
+            log::info!(target: "clash", "{msg}");
+            return GeoUpdateReport {
+                ok: false,
+                method: "direct".into(),
+                updated: Vec::new(),
+                failed,
+                message: msg,
+                assets: geo_assets_status(),
+            };
+        }
+    };
     let specs: Vec<&GeoSpec> = GEO_SPECS
         .iter()
         .filter(|s| target_id.is_none_or(|id| id == s.id || id == s.file_name))
@@ -266,10 +345,10 @@ pub fn update_geo_assets(target_id: Option<&str>, controller_online: bool, contr
     for spec in specs {
         let dst = dir.join(spec.file_name);
         let tmp = dir.join(format!(".{}.tmp", spec.file_name));
-        let mut last_err = String::new();
+        let mut errs: Vec<String> = Vec::new();
         let mut ok = false;
         for url in spec.urls {
-            match download_to_file(url, &tmp, None) {
+            match download_to_file(url, &tmp, None, direct, GEO_MIN_BYTES) {
                 Ok(_) => match replace_atomic(&tmp, &dst) {
                     Ok(()) => {
                         updated.push(spec.file_name.to_string());
@@ -277,18 +356,44 @@ pub fn update_geo_assets(target_id: Option<&str>, controller_online: bool, contr
                         break;
                     }
                     Err(e) => {
-                        last_err = e.to_string();
+                        errs.push(format!("{} 替换失败：{}", host_of(url), brief_err(&e)));
                         let _ = std::fs::remove_file(&tmp);
                     }
                 },
                 Err(e) => {
-                    last_err = e.to_string();
+                    errs.push(format!("{}：{}", host_of(url), brief_err(&e)));
                     let _ = std::fs::remove_file(&tmp);
                 }
             }
         }
         if !ok {
-            failed.push(format!("{}（{last_err}）", spec.file_name));
+            // 直连全部失败时兜底：经由本机运行中的 Mihomo 代理端口出网重试
+            if let Some(port) = local_proxy {
+                if let Ok(via) = proxy_client(port) {
+                    for url in spec.urls {
+                        match download_to_file(url, &tmp, None, &via, GEO_MIN_BYTES) {
+                            Ok(_) => match replace_atomic(&tmp, &dst) {
+                                Ok(()) => {
+                                    updated.push(spec.file_name.to_string());
+                                    ok = true;
+                                    break;
+                                }
+                                Err(e) => {
+                                    errs.push(format!("经本地代理替换失败：{}", brief_err(&e)));
+                                    let _ = std::fs::remove_file(&tmp);
+                                }
+                            },
+                            Err(e) => {
+                                errs.push(format!("经本地代理 {}：{}", host_of(url), brief_err(&e)));
+                                let _ = std::fs::remove_file(&tmp);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !ok {
+            failed.push(format!("{}（{}）", spec.file_name, errs.join("；")));
         }
     }
 
@@ -510,16 +615,33 @@ fn extract_mihomo_archive(archive: &Path, out_dir: &Path) -> Result<PathBuf> {
 }
 
 /// 在线下载并安装最新 Mihomo 内核至托管目录（校验 SHA-256 与 `-v` 可执行性；失败绝不破坏旧内核）
-pub fn download_and_install_core(check: &CoreUpdateCheck) -> Result<(String, String, String)> {
+pub fn download_and_install_core(
+    check: &CoreUpdateCheck,
+    local_proxy: Option<u16>,
+) -> Result<(String, String, String)> {
     let stage = paths::clash_core_dir().join(format!(".update-{}", &uuid::Uuid::new_v4().to_string()[..8]));
     std::fs::create_dir_all(&stage)?;
     let archive = stage.join(&check.asset_name);
     let res = (|| {
-        download_to_file(
+        if let Err(e) = download_to_file(
             &check.download_url,
             &archive,
             check.expected_sha256.as_deref(),
-        )?;
+            dl_client()?,
+            1,
+        ) {
+            // 直连 GitHub Releases 失败时兜底：经由本机 Mihomo 代理端口出网重试
+            let via = local_proxy
+                .and_then(|p| proxy_client(p).ok())
+                .ok_or(e)?;
+            download_to_file(
+                &check.download_url,
+                &archive,
+                check.expected_sha256.as_deref(),
+                &via,
+                1,
+            )?;
+        }
         let extracted = extract_mihomo_archive(&archive, &stage.join("extract"))?;
         #[cfg(unix)]
         {
@@ -609,6 +731,25 @@ mod tests {
         assert!(is_newer_version("v1.19.36", "v1.20.0"));
         assert!(!is_newer_version("Mihomo Meta v1.19.36", "v1.19.36"));
         assert!(!is_newer_version("v1.20.0", "v1.19.36"));
+    }
+
+    #[test]
+    fn geo_specs_use_multi_source_https_and_host_of_works() {
+        for spec in GEO_SPECS {
+            assert!(spec.urls.len() >= 5, "{} 应有至少 5 个下载源", spec.file_name);
+            for u in spec.urls {
+                assert!(u.starts_with("https://"), "{} 非法地址 {u}", spec.file_name);
+            }
+        }
+        assert_eq!(
+            host_of("https://fastly.jsdelivr.net/gh/x/y@release/f"),
+            "fastly.jsdelivr.net"
+        );
+        assert_eq!(
+            host_of("https://github.com/a/b/releases/download/latest/f"),
+            "github.com"
+        );
+        assert!(GEO_MIN_BYTES > 100 * 1024);
     }
 
     #[test]
