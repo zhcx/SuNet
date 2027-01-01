@@ -51,19 +51,8 @@ async function openApp(t, path = "/") {
       }];
       proxy.enable = false;
     }
-    const netoptView = {
-      available: true, version: "test", generated_at: "2026-11-24T00:00:00Z", mode: "audit",
-      summary: { ok: 1, warn: 1, fail: 0, unsupported: 0 },
-      sections: [{
-        id: "dns", title: "DNS", supported: true, status: "warn",
-        findings: [{ code: "dns_slow", level: "warn", message: "DNS 待优化" }],
-        plan: [{ desc: "更新 DNS", argv: ["netsh"], needs_admin: false, restorable: true }],
-      }],
-      exit_code: 0, plan_fingerprint: "a".repeat(64), needs_admin: false,
-    };
     window.__test = {
-      proxy, profile, state, calls: [], delayHosts: false, delayNetopt: false, proxyResult: null,
-      netoptView, netoptAudits: [], netoptOptimizeResult: null, netoptRollbackResult: null,
+      proxy, profile, state, calls: [], delayHosts: false, proxyResult: null,
       clashInstances: [],
       clashGroups: [
         {
@@ -155,13 +144,6 @@ async function openApp(t, path = "/") {
         if (cmd === "shortcut_status") return { binding: "Ctrl+Alt+S", enabled: true, registered: true, reserved_combinations: [] };
         if (cmd === "profile_save") { Object.assign(profile, args.profile); return [profile]; }
         if (cmd === "proxy_set") return window.__test.proxyResult || { ok: true, steps: [], message: "切换完成" };
-        if (cmd === "netopt_audit") {
-          window.__test.netoptAudits.push(window.__test.netoptView.plan_fingerprint);
-          if (window.__test.delayNetopt) await new Promise((resolve) => setTimeout(resolve, 1000));
-          return window.__test.netoptView;
-        }
-        if (cmd === "netopt_optimize") return window.__test.netoptOptimizeResult || { ok: true, steps: [], rolled_back: false, recovery_required: false, message: "优化完成", prompted: false };
-        if (cmd === "netopt_rollback") return window.__test.netoptRollbackResult || { ok: true, steps: [], rolled_back: true, recovery_required: false, message: "回滚完成", prompted: false };
         if (cmd === "logs_recent") return Array.from({ length: 100 }, (_, i) => ({ ts: `12:00:${i}`, level: "info", target: "test", message: `日志 ${i}` }));
         if (cmd === "clash_list_instances") return window.__test.clashInstances;
         if (cmd === "clash_save_instance") {
@@ -619,86 +601,42 @@ test("quick panel keeps PAC confirmation inline and only retries after approval"
   assert.equal(retry.args.cfg.host, "127.0.0.1");
 });
 
-test("netopt confirms the audited fingerprint without unnecessary elevation", async (t) => {
-  const page = await openApp(t);
-  await page.click("#btn-netopt");
-  const modal = page.locator(".modal").filter({ hasText: "网络优化" });
-  await modal.getByRole("button", { name: "一键优化", exact: true }).waitFor();
-  assert.match(await modal.innerText(), /将以普通权限本地执行/);
-  assert.doesNotMatch(await modal.innerText(), /需要一次管理员授权/);
-  await modal.getByRole("button", { name: "一键优化", exact: true }).click();
-  await page.waitForFunction(() => window.__test.calls.some((c) => c.cmd === "netopt_optimize"));
-  const call = await page.evaluate(() => window.__test.calls.find((c) => c.cmd === "netopt_optimize"));
-  assert.equal(call.args.fingerprint, "a".repeat(64));
-  assert.equal(call.args.only, null);
-});
-
-test("netopt plan drift requires a fresh audit and new confirmation", async (t) => {
-  const page = await openApp(t);
+test("quick window notes can be dismissed and stay ignored across refresh", async (t) => {
+  const page = await openApp(t, "/quick.html");
   await page.evaluate(() => {
-    window.__test.netoptOptimizeResult = {
-      ok: false, steps: [{ kind: "netopt", applied: false, verified: false, message: "[E4005] 网络优化计划已变化" }],
-      rolled_back: false, recovery_required: false, message: "计划已变化，未执行任何写入", prompted: false,
+    window.__test.state.read_only = { code: "E9001", message: "只读测试" };
+    window.__test.state.runtime.crash_recovery = {
+      detected_at: "2027-01-01T00:00:00Z",
+      marker: "crash",
+      snapshot_id: "snap-1",
     };
+    window.__test.proxy.pac_present = true;
+    window.__test.proxy.autoconfig_url = "https://corp.example.com/proxy.pac";
+    window.__test.state.can_undo_clear = true;
+    window.__test.emit("sunet://refresh", null);
   });
-  await page.click("#btn-netopt");
-  await page.getByRole("button", { name: "一键优化", exact: true }).waitFor();
-  await page.evaluate(() => {
-    window.__test.netoptView = { ...window.__test.netoptView, plan_fingerprint: "b".repeat(64) };
-  });
-  await page.getByRole("button", { name: "一键优化", exact: true }).click();
-  await page.waitForFunction(() => window.__test.netoptAudits.length === 2);
-  assert.deepEqual(await page.evaluate(() => window.__test.netoptAudits), ["a".repeat(64), "b".repeat(64)]);
-  assert.equal(await page.evaluate(() => window.__test.calls.filter((c) => c.cmd === "netopt_optimize").length), 1);
-  await page.getByRole("button", { name: "一键优化", exact: true }).click();
-  await page.waitForFunction(() => window.__test.calls.filter((c) => c.cmd === "netopt_optimize").length === 2);
-  const fingerprints = await page.evaluate(() => window.__test.calls.filter((c) => c.cmd === "netopt_optimize").map((c) => c.args.fingerprint));
-  assert.deepEqual(fingerprints, ["a".repeat(64), "b".repeat(64)]);
+  await page.waitForFunction(() => document.querySelectorAll(".flyout-note").length === 4);
+  assert.equal(await page.locator("#q-netopt").count(), 0);
+  // 逐条忽略：每一条提示都有关闭按钮且立即移除
+  for (let remaining = 4; remaining >= 1; remaining--) {
+    await page.locator(".flyout-note .note-close").first().click();
+    assert.equal(await page.locator(".flyout-note").count(), remaining - 1);
+  }
+  // 触发后台刷新后不应重新弹出已忽略的同一批提示
+  await page.evaluate(() => window.__test.emit("sunet://refresh", null));
+  await page.waitForTimeout(150);
+  assert.equal(await page.locator(".flyout-note").count(), 0);
 });
 
-test("netopt rollback controls require confirmation and preserve their targets", async (t) => {
-  const page = await openApp(t);
-  await page.click("#btn-netopt");
-  await page.getByRole("button", { name: "回滚最近一次", exact: true }).click();
-  await page.getByRole("button", { name: "确认回滚", exact: true }).click();
-  await page.waitForFunction(() => window.__test.calls.some((c) => c.cmd === "netopt_rollback"));
-  assert.equal(await page.evaluate(() => window.__test.calls.find((c) => c.cmd === "netopt_rollback").args.to), "latest");
-  await page.getByRole("button", { name: "关闭", exact: true }).click();
-
-  await page.click("#btn-netopt");
-  await page.getByRole("button", { name: "回滚到基线", exact: true }).click();
-  await page.getByRole("button", { name: "确认回滚", exact: true }).click();
-  await page.waitForFunction(() => window.__test.calls.filter((c) => c.cmd === "netopt_rollback").length === 2);
-  assert.equal(await page.evaluate(() => window.__test.calls.filter((c) => c.cmd === "netopt_rollback")[1].args.to), "baseline");
-});
-
-test("quick netopt carries fingerprint and only re-audits after user request", async (t) => {
+test("quick window Escape dismisses inline confirm before hiding window", async (t) => {
   const page = await openApp(t, "/quick.html");
-  await page.click("#q-netopt");
-  await page.locator("#ic-ok").waitFor();
-  assert.match(await page.locator(".inline-confirm").innerText(), /将以普通权限本地执行/);
-  await page.click("#ic-ok");
-  await page.waitForFunction(() => window.__test.calls.some((c) => c.cmd === "netopt_optimize"));
-  assert.equal(await page.evaluate(() => window.__test.calls.find((c) => c.cmd === "netopt_optimize").args.fingerprint), "a".repeat(64));
-  await page.evaluate(() => {
-    window.__test.netoptOptimizeResult = { ok: false, steps: [], rolled_back: false, recovery_required: false, message: "[E4005] 网络优化计划已变化", prompted: false };
-  });
-  await page.click("#q-netopt");
-  await page.click("#ic-ok");
-  await page.locator("#ic-ok").filter({ hasText: "重新巡检" }).waitFor();
-  assert.equal(await page.evaluate(() => window.__test.netoptAudits.length), 2);
-  await page.locator("#ic-ok").filter({ hasText: "重新巡检" }).click();
-  await page.waitForFunction(() => window.__test.netoptAudits.length === 3);
-});
-
-test("quick delayed refresh does not erase a pending netopt confirmation", async (t) => {
-  const page = await openApp(t, "/quick.html");
-  await page.evaluate(() => { window.__test.delayNetopt = true; });
-  await page.click("#q-netopt");
-  await page.locator("#ic-ok").waitFor();
-  await page.waitForTimeout(800); // 跨过 bootQuick 的 1600ms 延迟刷新
-  assert.equal(await page.locator(".inline-confirm").count(), 1);
-  assert.match(await page.locator(".inline-confirm").innerText(), /将以普通权限本地执行/);
+  await page.click("#q-clear");
+  await page.locator(".inline-confirm").waitFor();
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator(".inline-confirm").count(), 0);
+  assert.equal(await page.evaluate(() => window.__test.calls.filter((c) => c.cmd === "quick_hide").length), 0);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => window.__test.calls.some((c) => c.cmd === "quick_hide"));
 });
 
 test("logs scroll to latest rows after tab mounts", async (t) => {

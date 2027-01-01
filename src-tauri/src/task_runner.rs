@@ -28,9 +28,6 @@ pub(crate) const KNOWN_TASKS: &[&str] = &[
     "proxy_clear",
     "proxy_pac_set",
     "probe",
-    // 网络优化（内嵌 netopt）：写 DNS / IPv6 前缀 / 防火墙，只能以管理员身份执行
-    "netopt_apply",
-    "netopt_rollback",
     // 登录自启计划任务（任务库只有管理员可写 → 只能在提权进程里做）
     "autostart_set",
     // 批处理外壳：内部只允许上面这些子任务，且不允许嵌套自己
@@ -155,9 +152,6 @@ pub fn execute(task: &str, data: &Value) -> TaskOutput {
         }),
         "hosts_apply" => hosts_apply(data),
         "hosts_restore" => hosts_restore(data),
-        // ── 网络优化（内嵌 netopt）：一次性改 DNS / IPv6 / 防火墙，必须 root ──
-        "netopt_apply" => crate::netopt::apply_elevated(data),
-        "netopt_rollback" => crate::netopt::rollback_elevated(data),
         "dns_set" => dns_set(data),
         "dns_reset" => dns_reset(data),
         "dns_flush" => {
@@ -334,14 +328,72 @@ fn clash_tun_stop(data: &Value) -> TaskOutput {
                     .output();
             }
             #[cfg(unix)]
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGTERM);
-            }
+            stop_unix_tun_pid(pid);
         }
         let _ = std::fs::remove_file(&pid_file);
     }
     let _ = crate::critsec::with_critical_section(dns_client::flush);
     TaskOutput::ok().with_step(ok_step("clash_tun", "已停止 TUN 内核并刷新 DNS 缓存"))
+}
+
+#[cfg(unix)]
+fn is_mihomo_comm(comm_output: &str) -> bool {
+    let trimmed = comm_output.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| name == "mihomo")
+}
+
+/// 停止记录在 `tun.pid` 中的 Unix Mihomo 进程：
+///   1) 先校验 PID 确实对应 `mihomo` 可执行文件，防止 PID 复用或被篡改导致 root 误杀任意进程；
+///   2) 发送 SIGTERM 后短轮询等待退出，超时再补 SIGKILL，避免重启时端口/`utun*` 仍被占用。
+#[cfg(unix)]
+fn stop_unix_tun_pid(pid: u32) {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return;
+    }
+    let cpid = pid as libc::pid_t;
+    let alive = unsafe { libc::kill(cpid, 0) } == 0;
+    if !alive {
+        return;
+    }
+    let ps_ok = std::process::Command::new("/bin/ps")
+        .args(["-o", "comm=", "-p", &pid.to_string()])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| is_mihomo_comm(&String::from_utf8_lossy(&o.stdout)));
+    if !ps_ok {
+        log::warn!(
+            target: "task",
+            "tun.pid 记录的 PID {pid} 不是 mihomo 进程（可能已退出或 PID 被复用），跳过发送信号"
+        );
+        return;
+    }
+    unsafe {
+        libc::kill(cpid, libc::SIGTERM);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
+    while std::time::Instant::now() < deadline {
+        if unsafe { libc::kill(cpid, 0) } != 0 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    unsafe {
+        libc::kill(cpid, libc::SIGKILL);
+    }
+    let kill_deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while std::time::Instant::now() < kill_deadline {
+        if unsafe { libc::kill(cpid, 0) } != 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 /// 静默提权通道（Windows 计划任务）的安装 / 卸载。
@@ -923,5 +975,17 @@ mod tests {
         );
         assert!(!bad_name.ok);
         assert_eq!(bad_name.error.unwrap().code, E1004);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_tun_pid_verification_matches_only_mihomo_binary() {
+        assert!(is_mihomo_comm("mihomo\n"));
+        assert!(is_mihomo_comm("/Applications/SuNet.app/Contents/MacOS/mihomo\n"));
+        assert!(is_mihomo_comm("/Users/dev/Library/Application Support/SuNet/clash/core/mihomo\n"));
+        assert!(!is_mihomo_comm(""));
+        assert!(!is_mihomo_comm("/usr/bin/ssh\n"));
+        assert!(!is_mihomo_comm("/tmp/mihomo-fake\n"));
+        assert!(!is_mihomo_comm("/bin/sh -c mihomo\n"));
     }
 }

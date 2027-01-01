@@ -8,7 +8,6 @@
 pub mod clash;
 pub mod dns;
 pub mod hosts;
-pub mod netopt;
 pub mod profile;
 pub mod proxy;
 pub mod system;

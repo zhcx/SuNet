@@ -25,7 +25,6 @@ import { renderDns } from "./tabs/dns";
 import { renderProfiles } from "./tabs/profiles";
 import { renderLogs } from "./tabs/logs";
 import { openSettingsModal } from "./settings";
-import { openOptimizeModal } from "./netopt";
 import * as os from "./platform";
 
 // 主窗口入口；快捷面板走 src/quick-main.ts（独立 HTML 入口）
@@ -556,10 +555,6 @@ async function boot(): Promise<void> {
   h("btn-hide").addEventListener("click", () => void api.windowHide());
   h("btn-settings").addEventListener("click", openSettings);
   h("btn-global-restore").addEventListener("click", () => void globalRestore());
-  // 一键优化网络：弹层里先巡检，再由用户确认执行（见 src/netopt.ts）
-  h("btn-netopt").addEventListener("click", () =>
-    void openOptimizeModal(() => refreshState(true)),
-  );
 
   await listen<{ level: string; title: string; body: string; sticky?: boolean; actions: { label: string; action: string; args?: unknown }[] }>(
     "sunet://notify",
@@ -660,7 +655,7 @@ async function boot(): Promise<void> {
               ? [
                   {
                     id: "clash:copy-env",
-                    label: "复制终端代理命令（PowerShell / Shell）",
+                    label: os.IS_MACOS ? "复制终端代理命令（Shell）" : "复制终端代理命令（PowerShell / Shell）",
                     hint: `${cachedOv.instance.host}:${cachedOv.instance.mixed_port || cachedOv.instance.http_port || cachedOv.instance.socks_port}`,
                     keywords: "export env terminal curl git npm powershell",
                     run: () => copyClashTerminalEnv(cachedOv.instance),

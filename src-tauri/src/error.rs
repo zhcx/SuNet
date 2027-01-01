@@ -24,7 +24,6 @@ pub const E4001: &str = "E4001";
 pub const E4002: &str = "E4002";
 pub const E4003: &str = "E4003";
 pub const E4004: &str = "E4004";
-pub const E4005: &str = "E4005";
 pub const E5001: &str = "E5001";
 pub const E5002: &str = "E5002";
 pub const E5003: &str = "E5003";
@@ -32,8 +31,6 @@ pub const E5004: &str = "E5004";
 pub const E6001: &str = "E6001";
 pub const E6002: &str = "E6002";
 pub const E6003: &str = "E6003";
-/// 网络优化组件不可用（内嵌 netopt 需要本机有 Python 3）
-pub const E7001: &str = "E7001";
 /// Clash / Mihomo 远端或本机控制相关错误码（E8xxx）
 pub const E8001: &str = "E8001";
 pub const E8002: &str = "E8002";
@@ -68,7 +65,6 @@ pub fn text(code: &str) -> &'static str {
         E4002 => "地址格式非法",
         E4003 => "DNS 写入后回读不一致（可能被组策略限制）",
         E4004 => "当前网卡无 IPv6 通路",
-        E4005 => "网络优化计划已变化，请重新巡检并确认",
         E5001 => "该组合已被其他程序占用",
         E5002 => "该组合被系统保留",
         E5003 => "全局热键被安全软件拦截",
@@ -76,7 +72,6 @@ pub fn text(code: &str) -> &'static str {
         E6001 => "订阅主源与镜像均不可达（已保留本地内容，未清空）",
         E6002 => "订阅内容校验失败",
         E6003 => "订阅条目数超上限",
-        E7001 => "网络优化组件不可用（需要本机安装 Python 3）",
         E8001 => "Clash Controller 不可达（请检查 NAS 地址、端口或服务状态）",
         E8002 => "Clash Controller 鉴权失败（Secret 不匹配）",
         E8003 => "本机 Mihomo 内核缺失或校验失败",

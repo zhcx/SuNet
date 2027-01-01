@@ -456,7 +456,12 @@ fn extract_mihomo_archive(archive: &Path, out_dir: &Path) -> Result<PathBuf> {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let out = Command::new("unzip")
+            let unzip_bin = if cfg!(target_os = "macos") {
+                "/usr/bin/unzip"
+            } else {
+                "unzip"
+            };
+            let out = Command::new(unzip_bin)
                 .args(["-o"])
                 .arg(archive)
                 .arg("-d")
@@ -482,7 +487,12 @@ fn extract_mihomo_archive(archive: &Path, out_dir: &Path) -> Result<PathBuf> {
     if name_lower.ends_with(".gz") {
         let out_bin = out_dir.join(if cfg!(target_os = "windows") { "mihomo.exe" } else { "mihomo" });
         let out_file = std::fs::File::create(&out_bin)?;
-        let out = Command::new("gzip")
+        let gzip_bin = if cfg!(target_os = "macos") {
+            "/usr/bin/gzip"
+        } else {
+            "gzip"
+        };
+        let out = Command::new(gzip_bin)
             .args(["-dc"])
             .arg(archive)
             .stdin(Stdio::null())
@@ -544,13 +554,38 @@ pub fn download_and_install_core(check: &CoreUpdateCheck) -> Result<(String, Str
     match res {
         Ok((extracted, sha, ver_line)) => {
             let dst = supervisor::managed_binary_path();
-            supervisor::stop();
-            std::fs::copy(&extracted, &dst)
-                .map_err(|e| AppError::coded(E8003).with_detail(format!("替换内核文件失败：{e}")))?;
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let tmp_dst = dst.with_file_name(format!(
+                ".mihomo.new-{}",
+                &uuid::Uuid::new_v4().to_string()[..8]
+            ));
+            // 先拷到目标同目录的新文件再原子 rename：
+            // macOS arm64 上原地覆盖已执行过的 Mach-O 会使内核签名页缓存失效，触发 SIGKILL；
+            // 用新 inode 原子替换可彻底规避该问题。
+            if let Err(e) = std::fs::copy(&extracted, &tmp_dst) {
+                let _ = std::fs::remove_file(&tmp_dst);
+                let _ = std::fs::remove_dir_all(&stage);
+                return Err(AppError::coded(E8003).with_detail(format!("准备新内核文件失败：{e}")));
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755));
+                if let Err(e) =
+                    std::fs::set_permissions(&tmp_dst, std::fs::Permissions::from_mode(0o755))
+                {
+                    let _ = std::fs::remove_file(&tmp_dst);
+                    let _ = std::fs::remove_dir_all(&stage);
+                    return Err(AppError::coded(E8003)
+                        .with_detail(format!("设置新内核执行权限失败：{e}")));
+                }
+            }
+            supervisor::stop();
+            if let Err(e) = replace_atomic(&tmp_dst, &dst) {
+                let _ = std::fs::remove_file(&tmp_dst);
+                let _ = std::fs::remove_dir_all(&stage);
+                return Err(AppError::coded(E8003).with_detail(format!("替换内核文件失败：{e}")));
             }
             let _ = std::fs::remove_dir_all(&stage);
             Ok((dst.to_string_lossy().to_string(), sha, ver_line))
@@ -585,5 +620,24 @@ mod tests {
         assert_eq!(pick_mihomo_asset(&assets, "windows", "x86_64", "v1.20.0").unwrap().name, "mihomo-windows-amd64-compatible-v1.20.0.zip");
         assert_eq!(pick_mihomo_asset(&assets, "macos", "aarch64", "v1.20.0").unwrap().name, "mihomo-darwin-arm64-v1.20.0.gz");
         assert_eq!(strip_sha256_prefix(assets[0].digest.as_deref()).unwrap().len(), 64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_atomic_creates_fresh_inode_on_unix() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("sunet-upd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dst = dir.join("mihomo");
+        let tmp = dir.join(".mihomo.new");
+        std::fs::write(&dst, b"old").unwrap();
+        let old_ino = std::fs::metadata(&dst).unwrap().ino();
+        std::fs::write(&tmp, b"new").unwrap();
+        replace_atomic(&tmp, &dst).unwrap();
+        let new_ino = std::fs::metadata(&dst).unwrap().ino();
+        assert_ne!(old_ino, new_ino);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+        assert!(!tmp.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

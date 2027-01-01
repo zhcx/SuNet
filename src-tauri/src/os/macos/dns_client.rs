@@ -143,7 +143,17 @@ pub fn pick_in_use(list: &[NetInterface]) -> Option<NetInterface> {
     fn score(i: &NetInterface) -> u8 {
         (i.is_physical as u8) * 4 + (i.is_up() as u8) * 2 + (i.has_default_gateway as u8)
     }
-    let mut viable: Vec<&NetInterface> = list.iter().filter(|i| i.status != "Disabled").collect();
+    // 虚拟隧道（utun* 的 TUN、第三方 VPN 服务）不是「当前在用物理网卡」的落点
+    let non_virt = |i: &NetInterface| {
+        !is_virtual_device(&i.guid) && !is_virtual_tunnel(&i.alias, &i.description)
+    };
+    let mut viable: Vec<&NetInterface> = list
+        .iter()
+        .filter(|i| i.status != "Disabled" && non_virt(i))
+        .collect();
+    if viable.is_empty() {
+        viable = list.iter().filter(|i| non_virt(i)).collect();
+    }
     if viable.is_empty() {
         viable = list.iter().collect();
     }
@@ -177,7 +187,9 @@ fn enumerate() -> Result<Vec<NetInterface>> {
     let mut out = Vec::with_capacity(services.len());
     let mut primary_taken = false;
     // 主服务判定：优先按真实默认路由（`route -n get default`），而非"第一个未停用服务"
-    let default_dev = default_route_device();
+    // TUN 开启后 auto-route 会把默认路由改成 utun*（虚拟隧道）——不能拿它当「真实默认路由」，
+    // 否则所有服务的 has_default_gateway 都是 false，pick_in_use 只剩 is_physical+is_up 的平手。
+    let default_dev = default_route_device().filter(|d| !is_virtual_device(d));
     for s in &services {
         if s.name.is_empty() {
             continue;
@@ -185,7 +197,8 @@ fn enumerate() -> Result<Vec<NetInterface>> {
         let info = ifconfig_info(&s.device).unwrap_or_default();
         let physical = !s.device.is_empty()
             && physical_devices.iter().any(|d| d == &s.device)
-            && !is_virtual_device(&s.device);
+            && !is_virtual_device(&s.device)
+            && !is_virtual_tunnel(&s.name, &s.hardware_port);
         let status = if s.disabled {
             "Disabled"
         } else if info.up {
@@ -302,8 +315,40 @@ fn parse_hardware_ports(text: &str) -> Vec<String> {
 fn is_virtual_device(dev: &str) -> bool {
     const VIRTUAL: &[&str] = &[
         "utun", "ipsec", "ppp", "awdl", "llw", "gif", "stf", "anpi", "ap", "tap", "tun", "lo",
+        "vmenet", "feth",
     ];
     VIRTUAL.iter().any(|p| dev.starts_with(p))
+}
+
+/// 识别虚拟 TUN / VPN 隧道网卡（对齐 Windows 侧 `is_virtual_tunnel`）。
+/// macOS 的 alias/description 是网络服务名/硬件端口名（如 Wi-Fi），不像 Windows 有
+/// 适配器别名；第三方 VPN 可能以服务名出现在 `networksetup` 列表里，设备名又未必是
+/// utun*，所以这里按名字再兜一层，避免把隧道服务当作「当前在用物理网卡」写 DNS。
+pub fn is_virtual_tunnel(alias: &str, description: &str) -> bool {
+    let a = alias.trim().to_ascii_lowercase();
+    let d = description.trim().to_ascii_lowercase();
+    if a == "meta" || a == "clash" || a == "mihomo" || a == "tun" {
+        return true;
+    }
+    const PATTERNS: &[&str] = &[
+        "meta tunnel",
+        "wintun",
+        "sing-tun",
+        "sing-box",
+        "mihomo",
+        "clash",
+        "tailscale",
+        "wireguard",
+        "tap-windows",
+        "openvpn",
+        "zerotier",
+        "npcap",
+        "vmware",
+        "virtualbox",
+        "hyper-v",
+        "vethernet",
+    ];
+    PATTERNS.iter().any(|p| a.contains(p) || d.contains(p))
 }
 
 fn if_index_of(device: &str) -> u32 {
@@ -713,6 +758,30 @@ Device: en1
         assert!(is_virtual_device("awdl0"));
         assert!(!is_virtual_device("en0"));
         assert!(!is_virtual_device("bridge0"));
+    }
+
+    #[test]
+    fn pick_in_use_skips_virtual_tunnel_services() {
+        // TUN 的 utun* 设备被 is_virtual_device 挡住；VPN 服务名再按 is_virtual_tunnel 兜一层。
+        // 即使它被误标 has_default_gateway，也不能当选「当前在用网卡」。
+        assert!(is_virtual_tunnel("Meta Tunnel", "Meta Tunnel"));
+        assert!(is_virtual_tunnel("WireGuard", "WireGuard"));
+        assert!(!is_virtual_tunnel("Wi-Fi", "Wi-Fi"));
+
+        let mk = |alias: &str, desc: &str, dev: &str, physical: bool, gw: bool| NetInterface {
+            alias: alias.to_string(),
+            description: desc.to_string(),
+            guid: dev.to_string(),
+            status: "Up".to_string(),
+            is_physical: physical,
+            has_default_gateway: gw,
+            ..Default::default()
+        };
+        let list = vec![
+            mk("Meta Tunnel", "Meta Tunnel", "utun9", false, true),
+            mk("Wi-Fi", "Wi-Fi", "en0", true, false),
+        ];
+        assert_eq!(pick_in_use(&list).unwrap().alias, "Wi-Fi");
     }
 
     /// 读取三态：自动 / 静态 / 读取失败（未知），未知绝不当自动获取。

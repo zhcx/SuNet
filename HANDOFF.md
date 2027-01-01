@@ -848,3 +848,12 @@ WinHTTP 代理、PAC 编辑器 / 自动代理模式配置、TUN/虚拟网卡、h
 1. **真机内核联调（Windows）**：安装 `SuNet_0.1.0_x64-setup.exe`，在真实 mihomo 内核上核对 `clash_test_nodes` 并发/节流推送、延迟历史 `history_ms` 解析、规则速查 `uncertain` 提示与内核实际分流是否一致、连接页速率与内核 `/traffic` 是否吻合。当前所有新后端命令与事件仅经过单测与 UI 边界 mock，未做真机端到端实测。
 2. **提交前自检**：`cargo fmt --check` + `npm run test:py` 本轮未跑（如需提交或发版补跑）；同时核对 `src/workbench.css` 这一未跟踪文件的归属与用途。
 3. **Git 纪律**：未经用户明确要求，不要执行 `git commit`、`git tag` 或 `git push`。
+
+### 10.6 2027-01-01 macOS 支线同步（本机 macOS arm64）
+
+- `src-tauri/src/os/macos/dns_client.rs` 对齐 Windows 侧 TUN 虚拟网卡防护（同款 `is_virtual_tunnel`）：
+  - `enumerate()` 的 `default_route_device()` 结果先过滤 `is_virtual_device` —— TUN `auto-route` 后 `route -n get default` 指到 `utun*`，不滤会让所有服务 `has_default_gateway=false`，`pick_in_use` 退化成 `is_physical+is_up` 的平手。
+  - `pick_in_use()` 先排除虚拟隧道（`is_virtual_device(guid)` / `is_virtual_tunnel(alias, description)`）；`is_physical` 也排除按名字命中的虚拟隧道服务。
+  - 新增 `is_virtual_tunnel()` 与单测 `pick_in_use_skips_virtual_tunnel_services`（`cargo test` 198 → **199 passed**）。
+- 验证：`cargo test --locked` 199 passed；`npm run tauri -- build --target aarch64-apple-darwin --bundles dmg` 成功（`SuNet_0.1.0_aarch64.dmg`，24.71 MiB）。
+- 仍未做：macOS 真机 TUN 联调（需人工过提权弹窗）。

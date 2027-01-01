@@ -1096,6 +1096,12 @@ html:not([data-win="quick"]) .statusbar {
   font-weight: 600;
 }
 
+.toast-close {
+  align-self: start;
+  flex-shrink: 0;
+  pointer-events: auto;
+}
+
 .backdrop {
   background: var(--bg-overlay);
   backdrop-filter: blur(6px);
@@ -1383,13 +1389,43 @@ html:not([data-win="quick"]) .statusbar {
   border-color: var(--danger-line);
 }
 
+.flyout-note .grow {
+  min-width: 0;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.flyout-note .note-close {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  flex-shrink: 0;
+}
+
 .inline-confirm {
   gap: 8px;
   padding: 8px 10px;
   border-radius: var(--r-md);
   background: var(--warning-soft);
   border: 1px solid var(--warning-line);
+  flex-wrap: wrap;
+  align-items: flex-start;
   font-size: var(--fs-sm);
+}
+
+.inline-confirm .grow {
+  flex: 1 1 160px;
+  min-width: 0;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.inline-confirm .inline-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex-shrink: 0;
 }
 
 .inline-confirm.danger {

@@ -1885,7 +1885,7 @@ function coreViewHtml(
           </div>
           <span>自定义内核</span>
           <div style="display:flex;gap:8px;width:100%">
-            <input type="text" id="cl-core-import-path" placeholder="输入本地 mihomo / mihomo.exe 的绝对路径" style="flex:1" />
+            <input type="text" id="cl-core-import-path" placeholder="${os.IS_MACOS ? "输入本地 mihomo 的绝对路径" : "输入本地 mihomo / mihomo.exe 的绝对路径"}" style="flex:1" />
             <button type="button" id="cl-core-import-btn" ${readonly ? "disabled" : ""}>导入并校验</button>
           </div>
         </div>
@@ -3859,7 +3859,7 @@ export async function renderClash(root: HTMLElement, ctx: TabCtx): Promise<void>
   root.querySelector("#cl-core-import-btn")?.addEventListener("click", async () => {
     const path = root.querySelector<HTMLInputElement>("#cl-core-import-path")?.value.trim() ?? "";
     if (!path) {
-      ui.toast("warn", "请输入内核文件路径", "例如 C:\\Tools\\mihomo.exe");
+      ui.toast("warn", "请输入内核文件路径", os.IS_MACOS ? "例如 /usr/local/bin/mihomo" : "例如 C:\\Tools\\mihomo.exe");
       return;
     }
     try {
