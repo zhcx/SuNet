@@ -1705,3 +1705,55 @@ html[data-os="macos"]:not([data-win="quick"]) .tabs {
     grid-template-columns: 1fr;
   }
 }
+
+/* ---- 快捷面板溢出防护（quick.html 专用，data-win="quick"） ----
+   面板仅 372px 宽，瓦片顶行要同时容纳 长实例名 + 状态徽标 + 多个操作按钮，
+   历史上「内置 Mihomo（本机）」会把「详情」挤出容器。统一收紧：
+   名称可收缩省略、徽标与按钮不收缩、行内文本不撑破 flex。 */
+html[data-win="quick"] .tile-top {
+  /* 允许换行：操作按钮包成 tile-top-actions 组，空间不够时整组落到第二行
+     右对齐，实例名保持可读，任何按钮都不会溢出面板 */
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+html[data-win="quick"] .tile-top .tile-top-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex: 0 0 auto;
+}
+
+html[data-win="quick"] .tile-top .tile-name {
+  flex: 0 1 auto;
+  /* 保留最小可读宽度：最坏情形（离线+已联动+终端+原代理+详情 挤满一行）
+     名称也不至于被压没，最多缩到约两个字宽加省略号 */
+  min-width: 3em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+html[data-win="quick"] .tile-top .badge,
+html[data-win="quick"] .tile-top .sm,
+html[data-win="quick"] .tile-top .icon-btn,
+html[data-win="quick"] .tile-top .switch {
+  flex: 0 0 auto;
+}
+
+html[data-win="quick"] .cl-quick-row > span {
+  min-width: 0;
+}
+
+/* 节点分组名等 .faint 文本：超长时省略而不是把下拉框/按钮顶出面板 */
+html[data-win="quick"] .cl-quick-row > span.faint {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 离线兜底行的提示文案：允许收缩换行，不把「切直连」顶出 */
+html[data-win="quick"] .cl-quick-row > .muted {
+  flex: 1 1 auto;
+}

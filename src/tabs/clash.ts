@@ -2291,6 +2291,7 @@ export async function renderClash(root: HTMLElement, ctx: TabCtx): Promise<void>
               }
               return `<span class="badge plain" title="当前系统代理未指向 Clash">系统代理未联动</span>`;
             })()}
+            ${liveCoreStatus?.enable_tun ? `<span class="badge ok plain" title="TUN 全局接管模式已开启（内置内核虚拟网卡接管全部流量，无需应用单独设置代理）">TUN 接管中</span>` : ""}
             ${overview?.status === "online" && overview?.version?.version ? `<span class="badge plain">${ui.esc(overview.version.version)}</span>` : ""}
             <label class="cl-module-toggle" title="关闭后快捷窗口与托盘隐藏所有 Clash 信息，并停止内置内核（保留配置）">
               <input type="checkbox" id="cl-module-toggle" ${ctx.state.clash_module_enabled ? "checked" : ""} ${readonly ? "disabled" : ""} /> 启用模块
@@ -2328,6 +2329,13 @@ export async function renderClash(root: HTMLElement, ctx: TabCtx): Promise<void>
               <button type="button" class="cl-route-btn" data-route="rule_port" aria-pressed="${active?.routing_mode === "rule_port"}" ${readonly ? "disabled" : ""}>规则端口${active?.rule_port ? ` :${active.rule_port}` : ""}</button>
               <button type="button" class="cl-route-btn" data-route="gfwlist_pac" aria-pressed="${active?.routing_mode === "gfwlist_pac"}" ${readonly ? "disabled" : ""}>GFWList 分流</button>
             </div>
+            <button type="button" class="cl-auto-btn" id="cl-hero-tun" aria-pressed="${!!liveCoreStatus?.enable_tun}" ${
+              readonly || !isLocalActive || !liveCoreStatus?.installed
+                ? "disabled"
+                : ""
+            } title="TUN 全局接管模式：虚拟网卡接管全部流量，无需逐个应用设置代理（开关后自动重启内置内核生效，约需几秒；开启 TUN 后通常无需再联动系统代理）${
+              isLocalActive ? "" : "（仅内置本机内核支持 TUN，远端实例不可用）"
+            }">TUN 接管：${liveCoreStatus?.enable_tun ? "开" : "关"}</button>
           </div>
           ${overview?.status === "online" ? sparklineSvgHtml() : ""}
         </div>
@@ -3248,6 +3256,46 @@ export async function renderClash(root: HTMLElement, ctx: TabCtx): Promise<void>
         btn.disabled = false;
       }
     });
+  });
+
+  // TUN 一键开关（首屏常用操作：复用内核设置保存，后端检测到 TUN 变化会自动重启内核生效）
+  root.querySelector("#cl-hero-tun")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget as HTMLButtonElement;
+    if (btn.disabled) return;
+    const cs = liveCoreStatus;
+    if (!cs) return;
+    const next = !cs.enable_tun;
+    const prevText = btn.textContent ?? "";
+    btn.disabled = true;
+    btn.textContent = "TUN 应用中…";
+    ui.toast("info", next ? "正在开启 TUN 全局接管…" : "正在关闭 TUN…", "内核将按新设置自动重启，约需几秒");
+    try {
+      await api.clashCoreSaveConfig({
+        binary_path: cs.binary_path,
+        expected_sha256: cs.sha256,
+        version: cs.version,
+        mixed_port: cs.mixed_port,
+        controller_port: cs.controller_port,
+        auto_port_fallback: cs.auto_port_fallback,
+        auto_start: cs.auto_start,
+        active_subscription_id: cs.active_subscription_id ?? null,
+        enable_tun: next,
+        tun_stack: cs.tun_stack,
+        dns_leak_guard: cs.dns_leak_guard,
+        enable_ipv6: cs.enable_ipv6,
+        allow_lan: cs.allow_lan,
+        sniffer_enabled: cs.sniffer_enabled,
+        unified_delay: cs.unified_delay,
+      });
+      liveCoreStatus = { ...cs, enable_tun: next };
+      ui.toast("info", next ? "TUN 全局接管已开启" : "TUN 已关闭", next ? "全部流量经虚拟网卡接管，无需再联动系统代理" : undefined);
+      await requestFullRender(ctx);
+    } catch (err) {
+      btn.textContent = prevText;
+      btn.disabled = false;
+      ui.toast("error", next ? "开启 TUN 失败" : "关闭 TUN 失败", errText(err));
+      await requestFullRender(ctx, false);
+    }
   });
 
   // GFWList 订阅卡片事件

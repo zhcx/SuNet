@@ -295,29 +295,57 @@ fn pick_port(preferred: u16, auto_fallback: bool) -> Result<u16> {
 }
 
 fn verify_config_with_core(bin: &Path, cfg_path: &Path) -> Result<()> {
-    let mut cmd = Command::new(bin);
-    cmd.args(["-t", "-d"])
-        .arg(paths::clash_dir())
-        .arg("-f")
-        .arg(cfg_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    let out = cmd
-        .output()
-        .map_err(|e| AppError::coded(E8004).with_detail(format!("执行内核校验失败：{e}")))?;
+    let run_once = || {
+        let mut cmd = Command::new(bin);
+        cmd.args(["-t", "-d"])
+            .arg(paths::clash_dir())
+            .arg("-f")
+            .arg(cfg_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.output()
+            .map_err(|e| AppError::coded(E8004).with_detail(format!("执行内核校验失败：{e}")))
+    };
+    let mut out = run_once()?;
+    if !out.status.success() {
+        // 瞬时失败（如运行中内核短暂占用文件）重试一次再判定
+        std::thread::sleep(Duration::from_millis(500));
+        out = run_once()?;
+    }
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stdout = String::from_utf8_lossy(&out.stdout);
-        let msg = if !stderr.trim().is_empty() {
-            stderr.trim()
-        } else {
-            stdout.trim()
+        let combined = format!("{stderr}{stdout}");
+        // mihomo 的启动 info 日志占据输出开头，真正的致命错误通常带 fatal/error
+        // 关键字且位于末尾：优先提取关键字行，否则取最后几行，避免截断丢失根因。
+        let key_line = combined
+            .lines()
+            .filter(|l| {
+                let low = l.to_ascii_lowercase();
+                low.contains("fatal") || low.contains("error") || low.contains("invalid")
+                    || low.contains("unsupported") || low.contains("failed")
+            })
+            .last()
+            .map(|l| l.trim().to_string());
+        let msg = match key_line {
+            Some(l) if !l.is_empty() => l,
+            _ => combined
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .rev()
+                .take(3)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join(" | "),
         };
+        log::error!(target: "clash", "Mihomo 配置校验完整输出：\n{combined}");
         return Err(AppError::coded(E8005)
-            .with_detail(format!("Mihomo 配置校验失败：{}", msg.chars().take(260).collect::<String>())));
+            .with_detail(format!("Mihomo 配置校验失败：{}", msg.chars().take(500).collect::<String>())));
     }
     Ok(())
 }

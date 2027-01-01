@@ -451,18 +451,19 @@ function tileClash(): string {
       <span class="tile-name">${esc(name)}</span>
       <span class="badge plain ${online ? "ok" : "err"}" style="font-size:10.5px">${online ? "在线" : ov?.status === "auth_error" ? "Secret错" : "离线"}</span>
       ${linkedHere ? `<span class="badge ok plain" style="font-size:10.5px">已联动</span>` : ""}
-      <span class="spacer"></span>
-      ${
-        ov
-          ? `<button class="icon-btn sm" id="q-cl-copy" title="${os.IS_MACOS ? "复制终端代理命令（Shell）" : "复制终端代理命令（PowerShell / Shell）"}">${ic("terminal", 13)}</button>`
-          : ""
-      }
-      ${
-        state.clash_prev_proxy_label
-          ? `<button class="sm ghost" id="q-cl-prev" title="恢复：${esc(state.clash_prev_proxy_label)}">原代理</button>`
-          : ""
-      }
-      <button class="sm ghost" id="q-cl-open" title="打开 Clash 控制中心">详情</button>
+      <span class="tile-top-actions">
+        ${
+          ov
+            ? `<button class="icon-btn sm" id="q-cl-copy" title="${os.IS_MACOS ? "复制终端代理命令（Shell）" : "复制终端代理命令（PowerShell / Shell）"}">${ic("terminal", 13)}</button>`
+            : ""
+        }
+        ${
+          state.clash_prev_proxy_label
+            ? `<button class="sm ghost" id="q-cl-prev" title="恢复：${esc(state.clash_prev_proxy_label)}">原代理</button>`
+            : ""
+        }
+        <button class="sm ghost" id="q-cl-open" title="打开 Clash 控制中心">详情</button>
+      </span>
     </div>
     <div class="cl-quick-row">
       <div class="segmented" role="group" aria-label="Clash 模式">
