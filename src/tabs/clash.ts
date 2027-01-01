@@ -2098,12 +2098,15 @@ export async function renderClash(root: HTMLElement, ctx: TabCtx): Promise<void>
   const connsP =
     subTab === "connections" ? api.clashConnections(null).catch(() => null) : Promise.resolve(null);
   const ovViewP = subTab === "overrides" ? api.clashOverridesGet().catch(() => null) : Promise.resolve(null);
+  // 内核状态供首屏 hero 的 TUN 徽标/一键开关使用，与当前子页无关，每次加载都要拉取
+  // （本地命令只读内存态与配置，开销极小）；core 子页的其余数据仍按需拉取。
+  const coreStatusP = api.clashCoreStatus().catch(() => null);
   const coreP =
     subTab === "core"
       ? Promise.all([
           api.clashSubsList().catch(() => [] as ClashSubscription[]),
           api.clashGfwlistStatus().catch(() => null),
-          api.clashCoreStatus().catch(() => null),
+          coreStatusP,
           api.clashSceneList().catch(() => [[], false] as [ClashSceneRule[], boolean]),
           api.clashGeoAssetsStatus().catch(() => [] as GeoAssetItem[]),
         ])
@@ -2116,7 +2119,7 @@ export async function renderClash(root: HTMLElement, ctx: TabCtx): Promise<void>
         )
       : Promise.resolve(null);
 
-  const [instances, ovSettled, pacRes, probeRes, provRes, connsRes, ovViewRes, coreRes, traceRes] =
+  const [instances, ovSettled, pacRes, probeRes, provRes, connsRes, ovViewRes, coreRes, coreStatusRes, traceRes] =
     await Promise.all([
       instancesP,
       overviewP.then(
@@ -2129,9 +2132,16 @@ export async function renderClash(root: HTMLElement, ctx: TabCtx): Promise<void>
       connsP,
       ovViewP,
       coreP,
+      coreStatusP,
       traceP,
     ]);
   if (seq !== renderSeq) return;
+
+  // 首屏 hero（TUN 状态）依赖内核状态：无条件采纳本次拉取结果
+  if (coreStatusRes) {
+    coreStatus = coreStatusRes;
+    liveCoreStatus = coreStatusRes;
+  }
 
   liveInstances = instances;
   const active = instances.find((i) => i.is_active) ?? instances[0];

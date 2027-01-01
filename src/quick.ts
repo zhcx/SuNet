@@ -372,6 +372,8 @@ function render(): void {
 
   const metaBadges: string[] = [];
   if (s.prand.is_elevated) metaBadges.push(`<span class="badge ok plain">已提权</span>`);
+  else if (os.IS_MACOS && s.prand.helper_installed)
+    metaBadges.push(`<span class="badge ok plain" title="${os.HELPER_TITLE}">已授权</span>`);
   if (s.runtime.dirty) metaBadges.push(`<span class="badge warn plain">已改系统配置</span>`);
   if (s.runtime.lock_contended) metaBadges.push(`<span class="badge warn plain">另一进程写入中</span>`);
   if (v.ro) metaBadges.push(`<span class="badge err plain">只读</span>`);

@@ -8,6 +8,8 @@ use serde::Serialize;
 #[derive(Serialize, Clone, Debug)]
 pub struct PrivilegeState {
     pub is_elevated: bool,
+    /// macOS 常驻 helper 的对应字段；Windows 无此概念，恒为 false
+    pub helper_installed: bool,
     /// 恒为 true —— HKCU 用户 hive 默认可写
     pub can_write_proxy: bool,
     pub can_write_hosts: bool,
@@ -44,6 +46,7 @@ pub fn detect() -> PrivilegeState {
     let elevated = is_elevated();
     PrivilegeState {
         is_elevated: elevated,
+        helper_installed: false,
         can_write_proxy: true,
         can_write_hosts: elevated,
         can_write_dns: elevated,

@@ -52,6 +52,9 @@ export const NORMAL_TITLE = IS_MACOS
   ? "仅在你主动点击后弹一次系统授权框；不会常驻管理员进程"
   : "代理开关无需权限；仅在修改 hosts / DNS 时弹一次 UAC";
 
+/** macOS 已安装常驻 helper 时的徽章提示 */
+export const HELPER_TITLE = "常驻授权 helper 已安装：修改代理 / hosts / DNS 不再弹授权框，也不需要常驻管理员界面进程";
+
 export const SWITCH_TOAST_HINT = IS_MACOS
   ? "含 hosts / DNS 的方案会弹一次授权框"
   : "含 hosts / DNS 的方案会弹出一次 UAC";

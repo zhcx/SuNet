@@ -158,6 +158,10 @@ function renderHeader(): void {
     badge.className = "badge ok";
     badge.textContent = "已提权";
     badge.title = os.ELEVATED_TITLE;
+  } else if (os.IS_MACOS && state.prand.helper_installed) {
+    badge.className = "badge ok";
+    badge.textContent = "已授权";
+    badge.title = os.HELPER_TITLE;
   } else {
     badge.className = "badge plain";
     badge.textContent = "普通权限";

@@ -442,6 +442,8 @@ export interface SilentElevationStatus {
 
 export interface PrivilegeState {
   is_elevated: boolean;
+  /** macOS：常驻授权 helper 已安装（改网络配置不再弹授权框）；Windows 恒为 false */
+  helper_installed: boolean;
   can_write_proxy: boolean;
   can_write_hosts: boolean;
   can_write_dns: boolean;

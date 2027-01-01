@@ -12,6 +12,9 @@ use serde::Serialize;
 #[derive(Serialize, Clone, Debug)]
 pub struct PrivilegeState {
     pub is_elevated: bool,
+    /// 常驻授权 helper 是否已安装（安装后改网络配置不再弹授权框）。
+    /// Windows 没有对应概念，恒为 false。
+    pub helper_installed: bool,
     pub can_write_proxy: bool,
     pub can_write_hosts: bool,
     pub can_write_dns: bool,
@@ -25,11 +28,13 @@ pub fn is_elevated() -> bool {
 
 pub fn detect() -> PrivilegeState {
     let elevated = is_elevated();
+    let helper_installed = crate::helper::available();
     // 非 root 时看提权通道：常驻 helper 已安装（无需每次输密码）即可写；
     // 即便没装，也能用 osascript 授权框完成，所以通道始终视为可用（代价是要输密码）。
-    let channel = elevated || crate::helper::available() || crate::helper::osascript_available();
+    let channel = elevated || helper_installed || crate::helper::osascript_available();
     PrivilegeState {
         is_elevated: elevated,
+        helper_installed,
         can_write_proxy: channel,
         can_write_hosts: channel,
         can_write_dns: channel,
