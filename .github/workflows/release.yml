@@ -263,18 +263,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
+          # 重发版兼容：同名 Release（发布态或草稿态）整体删除后重建。
+          # 旧方案"逐资产删除 + 切草稿"在 tag 被强移时会踩中 GitHub release
+          # 状态过渡窗口，资产删除接口返回 404 直接挂掉整个 job；且残留资产
+          # 仍可能与新包重名。整删重建对任何 release 状态幂等；删除失败仅
+          # 告警不阻塞（若真残留，后续 upload --clobber 会按名覆盖兜底）。
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            # 先删旧资产再切草稿：切为草稿后 /releases/tags/{tag} REST 接口会返回 404
-            gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].id' |
-              while read -r id; do
-                [ -n "$id" ] && gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${id}"
-              done
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft \
-              --title "速网 SuNet $TAG" --notes-file release-notes.md
-          else
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
-              --title "速网 SuNet $TAG" --notes-file release-notes.md
+            gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes || \
+              echo "::warning::旧 Release 删除失败，若残留同名资产将由 --clobber 覆盖"
           fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "速网 SuNet $TAG" --notes-file release-notes.md
 
       - name: 生成 SHA256 校验文件并上传资产
         env:
